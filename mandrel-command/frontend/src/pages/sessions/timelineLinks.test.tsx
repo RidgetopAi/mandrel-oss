@@ -23,7 +23,6 @@ vi.mock('./hooks', async () => {
   return {
     ...actual,
     useSessionDetail: (...args: unknown[]) => mockDetail(...args),
-    useEndSession: () => ({ mutate: vi.fn(), isPending: false, error: null, reset: vi.fn() }),
   };
 });
 
@@ -108,7 +107,7 @@ function renderStreamCard() {
   act(() => {
     root.render(
       <MemoryRouter>
-        <StreamCard row={ROW} status="live" onEdit={() => {}} />
+        <StreamCard row={ROW} status="live" />
       </MemoryRouter>,
     );
   });

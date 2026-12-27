@@ -248,7 +248,7 @@ describeDb('ProjectService.deleteProject — the Command UI delete is gated, not
 
     expect(outcome.deleted).toBe(true);
     expect(spy).toHaveBeenCalledTimes(1);
-    const [tool, args, actor] = spy.mock.calls[0] as [string, any, string];
+    const [tool, args, actor] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(tool).toBe('project_delete');
     // `confirm` is RELAYED, never defaulted to true here — the caller's explicit intent is
     // the only thing that can confirm a destructive cascade.
@@ -264,7 +264,7 @@ describeDb('ProjectService.deleteProject — the Command UI delete is gated, not
 
     await ProjectService.deleteProject(projectId, false);
 
-    const [, args, actor] = spy.mock.calls[0] as [string, any, string | undefined];
+    const [, args, actor] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(args).toEqual({ project: projectId, confirm: false });
     expect(actor).toBeUndefined();
   });

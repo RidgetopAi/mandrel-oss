@@ -39,14 +39,27 @@
 
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import {
+  readCreatedAtRow,
+  readDeclaredSupersessionClosure,
+  readDecisionMetaRow,
+  readDownstreamOutcomeStatuses,
+  readImplementingTaskStatuses,
+  readSupersedingEdges,
+} from '../repos/trustReadsRepo.js';
 // The degraded-fallback warn (nit N3) — a silent degrade is a systemic failure nobody can see.
 import { logger } from '../utils/logger.js';
-import { TRUST_CONFIG, type TrustConfig } from '../config/trustConfig.js';
+import {
+  TRUST_CONFIG,
+  OUTCOME_TARGET_TYPE_VOCABULARY,
+  type TrustConfig,
+} from '../config/trustConfig.js';
 // The SINGLE source of the belief-adjudicator provenance label (a past incident — never
 // re-literal 'auto:belief-adjudicator'). An auto-minted `supersedes` edge carries this in
 // links.created_by; anything else on a `supersedes` edge is a DECLARED (human/link/write-time)
 // supersession. Reused here to split supersession consequence by provenance (BL-4).
 import { BELIEF_EDGE_CREATED_BY } from '../config/beliefConfig.js';
+import { OUTCOME_OUT_EDGE_TYPES } from '@mandrel/contracts';
 import {
   computeTrust,
   emptySupersessionGuardAudit,
@@ -104,10 +117,9 @@ export { emptySupersessionGuardAudit } from './trustModel.js';
 /** The OUT edge types that point a record at the downstream work whose ground-truth
  *  outcome it inherits (the moat path). A record that informs a decision/task, or that a
  *  decision was decided_by / learned_from, ladders up to that record's outcome.
- *
- *  EXPORTED so the trust-integrity contract test can assert its membership directly (the
- *  authoritative list, not a copy). */
-export const OUTCOME_OUT_EDGE_TYPES = ['informs', 'decided_by', 'learned_from'] as const;
+ *  Declared once in @mandrel/contracts; re-exported so the trust-integrity contract test
+ *  can assert its membership directly. */
+export { OUTCOME_OUT_EDGE_TYPES };
 
 /** The IN edge types that point AT a DECISION from the work that IMPLEMENTED it (SK3).
  *  The OUT walk above is DIRECTIONAL, and that is the gap it leaves:
@@ -139,6 +151,23 @@ if ((OUTCOME_OUT_EDGE_TYPES as readonly string[]).includes('related_to')) {
   );
 }
 
+/** The ONLY record types a trust outcome may be read from (downstream ground truth). A
+ *  CONTEXT is deliberately absent: a context SPINE (a branch whose anchor is a context) is
+ *  informed BY its members (`informs` → spine, branchPosition.ts) and a context has no
+ *  outcome_status / completion to credit. Hand-rolled SQL happened to exclude it; this makes
+ *  it a stated, load-time-enforced invariant. EXPORTED for trustExcludesRelatedTo.contract.test.ts. */
+export const OUTCOME_TARGET_TYPES = OUTCOME_TARGET_TYPE_VOCABULARY;
+export type OutcomeTargetType = (typeof OUTCOME_TARGET_TYPES)[number];
+
+// ── HARD TRUST INVARIANT (context spines earn no outcome credit, an earlier task / D1a) ──
+// Same fail-fast shape as the related_to guard above.
+if ((OUTCOME_TARGET_TYPES as readonly string[]).includes('context')) {
+  throw new Error(
+    "TRUST INVARIANT VIOLATION: 'context' must NOT be in OUTCOME_TARGET_TYPES — " +
+      'a context spine carries no outcome; members `informs` it and that must move no trust.'
+  );
+}
+
 // ── HARD TRUST INVARIANT (task-source edge minting, an earlier change Q2) ───────────────
 // `depends_on` is task→task SCHEDULING STRUCTURE, not outcome evidence. Task A depending
 // on task B says NOTHING about whether B's outcome is A's evidence — a task routinely
@@ -167,6 +196,17 @@ if ((OUTCOME_OUT_EDGE_TYPES as readonly string[]).includes('subtask_of')) {
   );
 }
 
+// ── HARD TRUST INVARIANT (worked-here edges) ───────────────────
+// `worked_on` records that a caller standing on a branch meaningfully UPDATED a record. That
+// is activity, not evidence: touching a record says nothing about whether its outcome was
+// good. Same fail-fast shape as the guards above.
+if ((OUTCOME_OUT_EDGE_TYPES as readonly string[]).includes('worked_on')) {
+  throw new Error(
+    "TRUST INVARIANT VIOLATION: 'worked_on' must NOT be in OUTCOME_OUT_EDGE_TYPES — " +
+      'it is an activity trace, not evidence. A worked-here edge must move no trust.'
+  );
+}
+
 // ── HARD TRUST INVARIANT (SK3 IN-edge inheritance) ──────────
 // The reverse walk inherits along the SAME evidence bar as the forward one, so the three
 // non-evidence types guarded above (a weak inferred association, scheduling structure,
@@ -190,12 +230,10 @@ export interface RecordRef {
   /**
    * The record's own created/decision date (for freshness). OPTIONAL: when the caller
    * doesn't have it in hand (e.g. smart_search's generic result items), trustForRecord
-   * self-fetches it (and a decision's own outcome_status/superseded_by) from the DB. The
+   * self-fetches it (and a decision's own outcome_status) from the DB. The
    * recall handlers that already have the date SHOULD pass it (one fewer round-trip).
    */
   createdAt?: Date | string;
-  /** For a decision record: its own superseded_by column (a direct supersession signal). */
-  supersededBy?: string | null;
   /**
    * For a DECISION record: its OWN outcome_status. A decision IS scored directly by the
    * loop (the GAP1 Evaluator sets this), so its own outcome is the strongest ground-truth
@@ -213,8 +251,8 @@ export interface RecordRef {
  * decisions/tasks → aggregate THEIR ground-truth (decision.outcome_status primary,
  * task.status secondary). For a DECISION, ALSO walk IN edges from tasks (the tasks
  * decided_by it — the work that implemented it) and fold their statuses in the same way.
- * Supersession: a `supersedes` edge pointing AT this record (reverse), OR (for a decision)
- * its own superseded_by column.
+ * Supersession: a `supersedes` edge pointing AT this record (reverse); the decision's own
+ * superseded_by column is never consulted.
  *
  * Round-trips: two for the outward outcomes (a join from links → the two outcome tables),
  * one more for the reverse task walk ON DECISIONS ONLY, and one for supersession; all
@@ -231,47 +269,32 @@ export async function trustForRecord(
   // handlers that already have createdAt skip this round-trip.
   let createdAt = ref.createdAt;
   let ownOutcomeStatus = ref.ownOutcomeStatus;
-  let supersededBy = ref.supersededBy;
   if (createdAt === undefined || (ref.type === 'decision' && ownOutcomeStatus === undefined)) {
     const meta = await fetchRecordMeta(ref.id, ref.type, pool);
     if (createdAt === undefined) createdAt = meta?.createdAt ?? new Date(0); // missing → maximally stale
     if (ref.type === 'decision') {
       if (ownOutcomeStatus === undefined) ownOutcomeStatus = meta?.outcomeStatus ?? null;
-      if (supersededBy === undefined || supersededBy === null) supersededBy = meta?.supersededBy ?? null;
     }
   }
   const ageDays = ageInDays(createdAt);
 
-  // ── OUTCOME: downstream decision outcomes (primary) ──────────────────────────
-  // Edges: this record → (decision) via informs/decided_by/learned_from. Join to the
-  // decision and read its outcome_status. Exclude archived downstream rows (a retired
-  // decision is not live ground-truth).
-  const decisionOutcomes = (
-    await pool.query(
-      `SELECT td.outcome_status AS status
-         FROM links l
-         JOIN technical_decisions td ON td.id = l.to_id
-        WHERE l.from_id = $1
-          AND l.to_type = 'decision'
-          AND l.edge_type = ANY($2)
-          AND td.archived_at IS NULL`,
-      [ref.id, OUTCOME_OUT_EDGE_TYPES as unknown as string[]]
-    )
-  ).rows;
-
-  // ── OUTCOME: downstream task completion (secondary) ──────────────────────────
-  const taskOutcomes = (
-    await pool.query(
-      `SELECT t.status AS status
-         FROM links l
-         JOIN tasks t ON t.id = l.to_id
-        WHERE l.from_id = $1
-          AND l.to_type = 'task'
-          AND l.edge_type = ANY($2)
-          AND t.archived_at IS NULL`,
-      [ref.id, OUTCOME_OUT_EDGE_TYPES as unknown as string[]]
-    )
-  ).rows;
+  // ── OUTCOME: downstream outcomes (decision = primary, task = secondary) ───────
+  // ONE query per type in OUTCOME_TARGET_TYPES, with the target type BOUND ($3) rather than
+  // inlined — so the set of types that can carry an outcome is exactly the exported const
+  // and nothing else. Edges: this record → (decision|task) via informs/decided_by/learned_from.
+  // Join to the target and read its status; exclude archived downstream rows (a retired
+  // decision/task is not live ground-truth).
+  const outcomeRows: Record<OutcomeTargetType, Array<{ status: string }>> = { decision: [], task: [] };
+  for (const toType of OUTCOME_TARGET_TYPES) {
+    outcomeRows[toType] = await readDownstreamOutcomeStatuses(
+      pool,
+      ref.id,
+      OUTCOME_OUT_EDGE_TYPES as unknown as string[],
+      toType
+    );
+  }
+  const decisionOutcomes = outcomeRows.decision;
+  const taskOutcomes = outcomeRows.task;
 
   // ── OUTCOME: IMPLEMENTING tasks, walked in REVERSE (SK3) ───
   // Only for a DECISION, and only from a TASK: `decided_by` is stored task → decision, so
@@ -287,18 +310,7 @@ export async function trustForRecord(
   // cancelled implementing task contributes no sample rather than a zero.
   const implementingTaskOutcomes =
     ref.type === 'decision'
-      ? (
-          await pool.query(
-            `SELECT t.status AS status
-               FROM links l
-               JOIN tasks t ON t.id = l.from_id
-              WHERE l.to_id = $1
-                AND l.from_type = 'task'
-                AND l.edge_type = ANY($2)
-                AND t.archived_at IS NULL`,
-            [ref.id, OUTCOME_IN_EDGE_TYPES as unknown as string[]]
-          )
-        ).rows
+      ? await readImplementingTaskStatuses(pool, ref.id, OUTCOME_IN_EDGE_TYPES as unknown as string[])
       : [];
 
   const outcomes: OutcomeSample[] = [
@@ -317,24 +329,14 @@ export async function trustForRecord(
   // A newer record `supersedes`/`possibly_supersedes` THIS one → this is the to_id (reverse
   // walk). We split the CONSEQUENCE by provenance (one query returns edge_type + created_by):
   //   - DECLARED (hard cap → superseded/abstain): a `supersedes` edge whose created_by is NOT
-  //     the belief adjudicator (a human / the `link` tool / a write-time declaration), OR a
-  //     decision's own superseded_by column.
+  //     the belief adjudicator (a human / the `link` tool / a write-time declaration), (no column fallback).
   //   - SOFT (demote, never abstain/drop): an AUTO `supersedes` edge (created_by = the belief
   //     adjudicator), OR ANY `possibly_supersedes` edge (BL-3 is auto-only by construction).
   // Declared WINS if both are present (the pure math enforces precedence).
   // BL-5: also pull the superseding record id (from_id) + the edge metadata (confidence /
   // reason[] / rationale / …) so we can build the RECEIPT. ORDER BY created_at DESC so, when
   // several edges of a tier collide, the FIRST one iterated is the most-recent (the tiebreak).
-  const supRows = (
-    await pool.query(
-      `SELECT from_id, edge_type, created_by, metadata
-         FROM links
-        WHERE to_id = $1
-          AND edge_type IN ('supersedes', 'possibly_supersedes')
-        ORDER BY created_at DESC`,
-      [ref.id]
-    )
-  ).rows;
+  const supRows = await readSupersedingEdges(pool, ref.id);
 
   let supersededDeclared = false;
   let supersededSoft = false;
@@ -397,14 +399,8 @@ export async function trustForRecord(
     }
   }
 
-  // A decision also carries its own superseded_by column — a DIRECT, DECLARED signal. When no
-  // declared EDGE carried a receipt, the column IS the receipt (id only; no edge metadata).
-  if (supersededBy) {
-    supersededDeclared = true;
-    if (declaredReceipt === null) {
-      declaredReceipt = { supersededBy, tier: 'declared', confidence: null, reason: null };
-    }
-  }
+  // Supersession is read from the DECLARED EDGE only. A decision's own superseded_by column is
+  // a pointer, not a receipt: a pointer with no declared edge does not supersede anything.
   // Declared WINS (precedence): pass the declared receipt when hard, else the soft one, else
   // none. computeTrust forwards this verbatim onto Trust.supersession for the winning tier.
   const supersessionReceipt: SupersessionReceipt | null = supersededDeclared
@@ -581,35 +577,7 @@ async function loadDeclaredSupersessionAdjacency(
   maxHops: number,
   pool: Pool
 ): Promise<Map<string, string[]>> {
-  const rows = (
-    await pool.query(
-      `WITH RECURSIVE declared AS (
-         SELECT l.from_id,
-                l.to_id,
-                1 AS depth,
-                ARRAY[l.from_id, l.to_id] AS path,
-                false AS closes_cycle
-           FROM links l
-          WHERE l.from_id = $1
-            AND l.edge_type = 'supersedes'
-            AND l.provenance_class = 'declared'
-          UNION ALL
-         SELECT l.from_id,
-                l.to_id,
-                d.depth + 1,
-                d.path || l.to_id,
-                (l.to_id = ANY(d.path))
-           FROM declared d
-           JOIN links l ON l.from_id = d.to_id
-          WHERE l.edge_type = 'supersedes'
-            AND l.provenance_class = 'declared'
-            AND d.depth < $2
-            AND NOT d.closes_cycle
-       )
-       SELECT DISTINCT from_id, to_id FROM declared`,
-      [seed, maxHops + 1]
-    )
-  ).rows;
+  const rows = await readDeclaredSupersessionClosure(pool, seed, maxHops + 1);
 
   const adjacency = new Map<string, string[]>();
   for (const r of rows) {
@@ -710,12 +678,10 @@ function ageInDays(createdAt: Date | string, now: Date = new Date()): number {
 interface RecordMeta {
   createdAt: Date | null;
   outcomeStatus?: string | null;
-  supersededBy?: string | null;
 }
 
 /**
- * Self-fetch a record's freshness date (and, for a decision, its own outcome_status +
- * superseded_by) when the caller didn't pass them. Parameterized; the date column differs
+ * Self-fetch a record's freshness date (and, for a decision, its own outcome_status) when the caller didn't pass them. Parameterized; the date column differs
  * per entity (contexts/tasks: created_at; decisions: decision_date). Returns null on a
  * missing/unreadable row so the caller falls back to a conservative default.
  */
@@ -726,20 +692,15 @@ async function fetchRecordMeta(
 ): Promise<RecordMeta | null> {
   try {
     if (type === 'decision') {
-      const r = await pool.query(
-        `SELECT decision_date AS created_at, outcome_status, superseded_by
-           FROM technical_decisions WHERE id = $1`,
-        [id]
-      );
+      const r = await readDecisionMetaRow(pool, id);
       if (r.rows.length === 0) return null;
       return {
         createdAt: r.rows[0].created_at ?? null,
         outcomeStatus: r.rows[0].outcome_status ?? null,
-        supersededBy: r.rows[0].superseded_by ?? null,
       };
     }
     const table = type === 'task' ? 'tasks' : 'contexts';
-    const r = await pool.query(`SELECT created_at FROM ${table} WHERE id = $1`, [id]);
+    const r = await readCreatedAtRow(pool, table, id);
     if (r.rows.length === 0) return null;
     return { createdAt: r.rows[0].created_at ?? null };
   } catch {

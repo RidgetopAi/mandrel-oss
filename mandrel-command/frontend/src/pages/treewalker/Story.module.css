@@ -340,3 +340,69 @@
   outline: 2px solid var(--teal);
   outline-offset: 2px;
 }
+
+/* ---- worked here ---- */
+.worked {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+.workedHead {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--tx);
+}
+.workedNote {
+  font-size: 0.74rem;
+  color: var(--tx-4);
+}
+.workedList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.workedRow {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--s1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.workedLink {
+  color: var(--tx);
+  font-size: 0.84rem;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.workedLink:hover {
+  color: var(--teal);
+  text-decoration: underline;
+}
+.workedType {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--tx-4);
+}
+.workedChanges {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.76rem;
+  color: var(--tx-2);
+}
+.workedAt {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--tx-4);
+  margin-right: var(--sp-2);
+}

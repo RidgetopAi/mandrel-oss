@@ -67,6 +67,7 @@ vi.mock('../services/projectCascade.js', async (importOriginal) => {
 
 import { db } from '../config/database.js';
 import { projectHandler } from '../handlers/project.js';
+import { runWithProjectScope } from '../services/effectiveProjectScope.js';
 // T6c reads the ROUTE's structuredContent — the machine channel the Command UI backend
 // consumes over HTTP. The handler alone cannot prove that contract.
 import { projectRoutes } from '../routes/project.routes.js';
@@ -306,17 +307,14 @@ describe('project delete gate: blast radius comes from the schema', () => {
     expect(nonEmpty.deleted).toBe(false);
     expect(nonEmpty.message).toContain('analytics_events');
 
-    // ACTIVE-PROJECT refusal. The default session slot is process-global and shared with
-    // every other file in this single-fork suite, so it is captured and restored exactly.
-    const priorCurrent = await projectHandler.getCurrentProjectId();
-    try {
-      projectHandler.setCurrentProject(victim.id);
-      const active = await projectHandler.deleteProject(victim.name, true);
+    // ACTIVE-PROJECT refusal: the project is the call's effective scope (a binding).
+    {
+      const active = await runWithProjectScope({ connectionId: 'f352-active', projectBinding: victim.id }, () =>
+        projectHandler.deleteProject(victim.name, true)
+      );
       expect(active.deleted).toBe(false);
       expect(active.message).toContain('currently active project');
       expect(active.message).toContain('analytics_events');
-    } finally {
-      if (priorCurrent) projectHandler.setCurrentProject(priorCurrent);
     }
 
     // LAST-PROJECT refusal is driven through the same renderer; assert on the shape the
@@ -386,12 +384,11 @@ describe('project delete gate: blast radius comes from the schema', () => {
       [victim.id]
     );
 
-    // The route reads the CONNECTION-scoped slot; drive it through the same default slot
-    // the other tests use, captured and restored exactly (shared, process-global).
-    const priorCurrent = await projectHandler.getCurrentProjectId();
-    try {
-      projectHandler.setCurrentProject(victim.id);
-      const response: any = await projectRoutes.handleDelete({ project: victim.name });
+    // The route reads the call's effective scope; bind the call to the victim.
+    {
+      const response: any = await runWithProjectScope({ connectionId: 'f352-active', projectBinding: victim.id }, () =>
+        projectRoutes.handleDelete({ project: victim.name })
+      );
 
       expect(response.structuredContent.action).toBe('delete_refused');
       expect(response.structuredContent.deleted).toBe(false);
@@ -403,8 +400,6 @@ describe('project delete gate: blast radius comes from the schema', () => {
       expect(response.structuredContent.message).toContain('analytics_events');
       expect(Object.keys(response.structuredContent.counts.byTable)).toContain('analytics_events');
       expect(await projectExists(victim.id)).toBe(true);
-    } finally {
-      if (priorCurrent) projectHandler.setCurrentProject(priorCurrent);
     }
 
     await projectHandler.deleteProject(victim.name, true);
@@ -435,14 +430,12 @@ describe('project delete gate: blast radius comes from the schema', () => {
 
     // 2. FUTILE — active project. Asserted on the CONFIRMED call, because that is the one
     //    that proves confirming does not help.
-    const priorCurrent = await projectHandler.getCurrentProjectId();
-    try {
-      projectHandler.setCurrentProject(victim.id);
-      const active = await projectHandler.deleteProject(victim.name, true);
+    {
+      const active = await runWithProjectScope({ connectionId: 'f352-active', projectBinding: victim.id }, () =>
+        projectHandler.deleteProject(victim.name, true)
+      );
       expect(active.deleted).toBe(false);
       expect(active.reason).toBe('active_project');
-    } finally {
-      if (priorCurrent) projectHandler.setCurrentProject(priorCurrent);
     }
 
     // 3. The retryable one really is retryable — the label is not decoration.

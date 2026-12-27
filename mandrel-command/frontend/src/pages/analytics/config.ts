@@ -11,6 +11,8 @@
  * Analytics.wiring.test.ts / charts.guards.test.ts.
  */
 
+import type { ActorKind } from '@mandrel/contracts';
+
 /** The pivot range segmented control (mock `.fseg`). Drives every read's window. */
 export const RANGE_OPTIONS = [
   { value: 7, label: '7d' },
@@ -225,8 +227,8 @@ export const ACTOR_ACTIVITY = {
    *
    * A top-N cut answers "how many bars" — the wrong question. Measured in a browser at
    * `topN: 8` against prod (reports/artifacts/actor-bars-<id>/01-…png): the chart
-   * drew FOUR sub-pixel bars (`anonymous`, `builder-a7e9f00d`, `builder-<id>`,
-   * `builder-<id>`) sitting ABOVE an "Other (7 actors)" row. Four invisible bars plus
+   * drew FOUR sub-pixel bars (`anonymous` and three generated agent actors)
+   * sitting ABOVE an "Other (7 actors)" row. Four invisible bars plus
    * an Other bucket is strictly worse than a bigger Other bucket: they cost four rows of
    * height, carry no readable length, and imply the roll-up threshold is somewhere it is
    * not. The honest question is "is this bar VISIBLE", which is a question about SHARE.
@@ -276,7 +278,7 @@ export const ACTOR_ACTIVITY = {
   minHeight: 150,
   /**
    * Category-axis gutter. Wider than the shared 72px default because a generated actor
-   * slug (`builder-a7e9f00d`) is 16 characters and the shared axis middle-elides rather
+   * slug (an agent family prefix plus an 8-character id) is 16 to 18 characters and the shared axis middle-elides rather
    * than clipping — too narrow a gutter is legible but uninformative.
    */
   categoryWidth: 124,
@@ -296,7 +298,7 @@ export type ActorGroupId = (typeof ACTOR_ACTIVITY.groups)[number]['id'];
  * classification is how the same actor ends up two colours on one screen.
  */
 export function groupIdForKind(
-  kind: 'human' | 'agent' | 'automation' | null | undefined,
+  kind: ActorKind | null | undefined,
 ): ActorGroupId | null {
   if (kind === 'human' || kind === 'agent') return 'user_driven';
   if (kind === 'automation') return 'automated';
@@ -310,7 +312,7 @@ export function groupIdForKind(
  * was deleted rather than reused here.
  */
 export function tintVarForKind(
-  kind: 'human' | 'agent' | 'automation' | null | undefined,
+  kind: ActorKind | null | undefined,
 ): string {
   const id = groupIdForKind(kind);
   return ACTOR_ACTIVITY.groups.find((g) => g.id === id)?.tintVar ?? ACTOR_MUTED_TINT;

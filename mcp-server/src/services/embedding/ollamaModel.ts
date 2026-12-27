@@ -9,8 +9,12 @@
 
 import { EmbeddingError, EmbeddingErrorType, EmbeddingVector, RetryConfig } from './types.js';
 import { executeWithRetry } from './retry.js';
-import { OLLAMA_ENDPOINT } from '../../config/embeddingConfig.js';
+import { OLLAMA_ENDPOINT, ollamaRequestTimeoutMs, ollamaKeepAlive, ollamaMaxConcurrent } from '../../config/embeddingConfig.js';
+import { Semaphore } from './semaphore.js';
 import { logger } from '../../utils/logger.js';
+
+/** Per-process gate on in-flight embed requests; the cap is read from config at each acquire. */
+const embedGate = new Semaphore(ollamaMaxConcurrent);
 
 /**
  * Generate an embedding via Ollama. `text` MUST already have the model's role prefix
@@ -22,34 +26,47 @@ export async function generateOllamaEmbedding(
   retryConfig: RetryConfig
 ): Promise<EmbeddingVector> {
   return executeWithRetry(async () => {
-    let resp: Response;
-    try {
-      resp = await fetch(`${OLLAMA_ENDPOINT}/api/embeddings`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: modelId, prompt: text }),
-      });
-    } catch (err) {
-      // Network / daemon-down → retryable.
-      throw new EmbeddingError(
-        `Ollama request failed (endpoint ${OLLAMA_ENDPOINT}): ${(err as Error).message}`,
-        EmbeddingErrorType.NETWORK_ERROR,
-        true,
-        err as Error
-      );
-    }
-
-    if (!resp.ok) {
-      const bodyText = await resp.text().catch(() => '');
-      const retryable = resp.status >= 500 || resp.status === 429;
-      throw new EmbeddingError(
-        `Ollama returned HTTP ${resp.status} for model ${modelId}: ${bodyText.slice(0, 200)}`,
-        retryable ? EmbeddingErrorType.RESOURCE_EXHAUSTED : EmbeddingErrorType.API_ERROR,
-        retryable
-      );
-    }
-
-    const json = (await resp.json()) as { embedding?: number[] };
+    const timeoutMs = ollamaRequestTimeoutMs();
+    const json = await embedGate.run(async () => {
+      const signal = AbortSignal.timeout(timeoutMs);
+      let resp: Response;
+      try {
+        resp = await fetch(`${OLLAMA_ENDPOINT}/api/embeddings`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: modelId, prompt: text, keep_alive: ollamaKeepAlive() }),
+          signal,
+        });
+        if (!resp.ok) {
+          const bodyText = await resp.text().catch(() => '');
+          const retryable = resp.status >= 500 || resp.status === 429;
+          throw new EmbeddingError(
+            `Ollama returned HTTP ${resp.status} for model ${modelId}: ${bodyText.slice(0, 200)}`,
+            retryable ? EmbeddingErrorType.RESOURCE_EXHAUSTED : EmbeddingErrorType.API_ERROR,
+            retryable
+          );
+        }
+        return (await resp.json()) as { embedding?: number[] };
+      } catch (err) {
+        if (err instanceof EmbeddingError) throw err;
+        if (signal.aborted) {
+          // Not retryable: the shared Ollama is hung or overloaded; retrying stacks more waiting on it.
+          throw new EmbeddingError(
+            `Ollama embed timed out after ${timeoutMs}ms (endpoint ${OLLAMA_ENDPOINT}, model ${modelId}; MANDREL_OLLAMA_REQUEST_TIMEOUT_MS)`,
+            EmbeddingErrorType.TIMEOUT,
+            false,
+            err as Error
+          );
+        }
+        // Network / daemon-down → retryable.
+        throw new EmbeddingError(
+          `Ollama request failed (endpoint ${OLLAMA_ENDPOINT}): ${(err as Error).message}`,
+          EmbeddingErrorType.NETWORK_ERROR,
+          true,
+          err as Error
+        );
+      }
+    });
     const embedding = json.embedding;
 
     if (!embedding || embedding.length === 0) {

@@ -69,7 +69,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
 import { contextRoutes } from '../routes/context.routes.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { extractIdTokens, queryLooksLikeId } from '../utils/idResolver.js';
 import { SEARCH_ID_MAX_QUERY_TOKENS } from '../config/searchConfig.js';

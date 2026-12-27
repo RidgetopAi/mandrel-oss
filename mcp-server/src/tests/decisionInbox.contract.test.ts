@@ -33,11 +33,12 @@ import { validateToolArguments } from '../middleware/validation.js';
 import { createDecisionsRestRouter } from '../api/decisionsRestRoutes.js';
 import express from 'express';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { inCtxScope, principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const PROJ_NAME = `decision-inbox-${STAMP}`;
 const CONN = `decision-inbox-conn-${STAMP}`;
-const CTX = { connectionId: CONN };
+const CTX = principalCtx(CONN);
 
 let projectId: string;
 
@@ -58,7 +59,7 @@ async function viaPublicTool(
   handler: (a: any, ctx: typeof CTX) => Promise<any>,
 ) {
   const validated = validateToolArguments(toolName, rawArgs);
-  return handler(validated, CTX);
+  return inCtxScope(CTX, () => handler(validated, CTX));
 }
 
 async function rowCount(): Promise<number> {
@@ -530,6 +531,66 @@ describe('decision inbox', () => {
       const row = (await db.query('SELECT answer_status, answer_note FROM technical_decisions WHERE id = $1', [id])).rows[0];
       expect(row.answer_status).toBe('discussing');
       expect(row.answer_note).toBe('need more context');
+    }, 30000);
+
+    // ── W3.4: the REST routes run through routeExecutor with a 'rest' CallContext, so the
+    // identity guards apply. A header-less short-id write that names no project is refused.
+    async function openDecisionRow(label: string): Promise<{ id: string; short: string }> {
+      const recordResp = await viaPublicTool(
+        'decision_record',
+        {
+          decisionType: 'database', title: `Inbox REST-${label} ${STAMP}`, description: 'd', rationale: 'r',
+          impactLevel: 'medium', projectId,
+          answerStatus: 'open', question: 'REST: which datastore?', options: wellFormedOptions(),
+        },
+        (a, c) => decisionsRoutes.handleRecord(a, c)
+      );
+      const id = idFromRecordText(textOf(recordResp));
+      return { id, short: id.slice(0, 8) };
+    }
+    const answerStatusOf = async (id: string): Promise<string> =>
+      (await db.query('SELECT answer_status FROM technical_decisions WHERE id = $1', [id])).rows[0].answer_status;
+
+    test('POST /:short/answer with no projectId and no X-Connection-ID is refused by the identity guard', async () => {
+      const { id, short } = await openDecisionRow('guard-answer');
+      const res = await fetch(`${restBaseUrl}/api/decisions/${short}/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ option: 'postgres' }),
+      });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      const body = await res.json();
+      expect(body.ok).toBe(false);
+      expect(body.message).toContain('PROJECT_AMBIENT_WRITE_UNIDENTIFIED');
+      expect(await answerStatusOf(id)).toBe('open');
+    }, 30000);
+
+    test('POST /:short/discuss with no projectId and no X-Connection-ID is refused by the identity guard', async () => {
+      const { id, short } = await openDecisionRow('guard-discuss');
+      const res = await fetch(`${restBaseUrl}/api/decisions/${short}/discuss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'unidentified' }),
+      });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      const body = await res.json();
+      expect(body.ok).toBe(false);
+      expect(body.message).toContain('PROJECT_AMBIENT_WRITE_UNIDENTIFIED');
+      expect(await answerStatusOf(id)).toBe('open');
+    }, 30000);
+
+    test('positive control: the same short-id discuss naming the decision\'s projectId succeeds', async () => {
+      const { id, short } = await openDecisionRow('guard-control');
+      const res = await fetch(`${restBaseUrl}/api/decisions/${short}/discuss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'identified by project', projectId }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok).toBe(true);
+      expect(body.decision.answerStatus).toBe('discussing');
+      expect(await answerStatusOf(id)).toBe('discussing');
     }, 30000);
   });
 });

@@ -18,6 +18,7 @@ export type {
 
 // Core utilities
 export { validateInput } from './validation.js';
+export { sanitizeForEmbedding } from './sanitize.js';
 export { calculateCosineSimilarity, validateEmbedding } from './similarity.js';
 export { normalizeEmbedding, applyTargetDimensions } from './normalize.js';
 

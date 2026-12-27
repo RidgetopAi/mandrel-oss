@@ -26,6 +26,7 @@ import { applyTargetDimensions } from './normalize.js';
 import { assertUsableEmbedding } from './degenerate.js';
 import { calculateCosineSimilarity, validateEmbedding } from './similarity.js';
 import { validateInput } from './validation.js';
+import { sanitizeForEmbedding } from './sanitize.js';
 import { activeEmbedder, activeEmbedderKey, applyPrefix, embeddingsAllowMock, embeddingVerifyStartupMode, EMBEDDING_MAX_TEXT_LENGTH } from '../../config/embeddingConfig.js';
 import { logger } from '../../utils/logger.js';
 
@@ -163,9 +164,11 @@ export class EmbeddingService {
     this.metrics.totalRequests++;
 
     try {
-      // Validate input
-      validateInput(request.text, this.maxTextLength);
-      const text = request.text.trim();
+      // Normalize what the EMBEDDER sees (ANSI escapes / control chars), then
+      // validate that. request.text — and so the stored content — is never modified.
+      const sanitized = sanitizeForEmbedding(request.text);
+      validateInput(sanitized, this.maxTextLength);
+      const text = sanitized.trim();
       const role: 'query' | 'document' = request.role ?? 'document';
 
       logger.info(`📝 Generating embedding for text (${text.length} chars, role=${role}): "${text.substring(0, 60)}..."`);

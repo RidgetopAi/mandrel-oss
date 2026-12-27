@@ -1,4 +1,5 @@
 import { decisionsHandler, normalizeOffset, DecisionOpenValidationError, DecisionInboxActionError } from '../handlers/decisions.js';
+import { opCall, noCurrentProjectMessage } from '../services/callerOpCall.js';
 import { serializeDecision } from '../services/serializers/decisionSerializer.js';
 import { projectHandler } from '../handlers/project.js';
 import { formatRecordRef } from '../config/commandUrlConfig.js';
@@ -25,6 +26,10 @@ import {
   type ReportedMintedEdge,
 } from '../services/links.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { SupersessionRefusedError } from '../services/decisionSupersession.js';
+import { db } from '../config/database.js';
+import { readDecisionWorkedOnBefore } from '../repos/decisionsRepo.js';
+import { recordWorkedOn, describeMeaningfulChanges, workedOnResponseLine, serializeWorkedOn } from '../services/workedOn.js';
 import {
   mintPositional,
   serializePositionalReport,
@@ -34,7 +39,6 @@ import {
 import { buildWriteEcho } from '../utils/projectEcho.js';
 import { trustForRecords, explainTrust, type RecordRef, type Trust } from '../services/trust.js';
 import { projectTrust } from '../services/altitudeProjection.js';
-
 /**
  * Technical Decisions Routes
  * Handles: decision_record, decision_search, decision_update, decision_stats
@@ -43,13 +47,11 @@ class DecisionsRoutes {
   /**
    * Resolve project ID using connection-scoped session state
    */
-  private async resolveProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string | undefined> {
+  private async resolveProjectId(argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
   /**
@@ -77,8 +79,7 @@ class DecisionsRoutes {
    * contributes ZERO to the total, so re-running a write cannot inflate it.
    *
    * THE ONE SOURCE THAT CANNOT BE ITEMIZED, AND WHERE IT GOES INSTEAD.
-   * `autoMintFromDecision` (metadata evidence → `learned_from`, `superseded_by` →
-   * `supersedes`) returns `{minted, attempted}` and no edge list, so its edges cannot
+   * `autoMintFromDecision` (metadata evidence → `learned_from`) returns `{minted, attempted}` and no edge list, so its edges cannot
    * appear as ledger rows without changing `services/links.ts`. They are NOT dropped: they
    * are in `linksMinted` and in `mintedBySource.decision`. That remainder is not left as a
    * sentence — `decisionEdgeReporting.contract.test.ts` executes the identity
@@ -126,7 +127,7 @@ class DecisionsRoutes {
    */
   async handleRecord(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       logger.info(`📝 Decision record request: ${args.decisionType} (project: ${projectId?.substring(0, 8)}...)`);
 
       const decision = await decisionsHandler.recordDecision({
@@ -158,7 +159,7 @@ class DecisionsRoutes {
         options: args.options,
         deadline: args.deadline,
         projectId: projectId,
-        connectionId: context?.connectionId
+        connectionId: context?.connectionId, actor: context?.actor, call: context?.call
       });
 
       // Auto-track decision_recorded activity in session (connection-scoped)
@@ -172,8 +173,7 @@ class DecisionsRoutes {
       // AUTO-MINT TYPED EDGES (T2a Q3 — near-free, at write-time). Two sources, both
       // robust (never throw; unresolvable refs skipped so a typo can't break the record):
       //   1. threading tags on the decision (task:/decision:/context:) → typed edges.
-      //   2. decision evidence/parent ids in metadata → `learned_from` edges, and any
-      //      supersededBy set at record time → a `supersedes` edge (mirrors the column).
+      //   2. decision evidence/parent ids in metadata → `learned_from` edges.
       const tagMintResult = await autoMintFromTags({
         fromId: decision.id,
         fromType: 'decision',
@@ -184,7 +184,6 @@ class DecisionsRoutes {
       const decisionMintResult = await autoMintFromDecision({
         decisionId: decision.id,
         metadata: decision.metadata,
-        supersededBy: decision.supersededBy,
         projectId,
         createdBy: 'auto:decision_record',
       });
@@ -209,7 +208,7 @@ class DecisionsRoutes {
       // (created_by 'auto:positional'); ≥2 task ids named in the body → TRUNK record
       // (reference edge to each, membership to none); no branch open → the
       // `branch_open <id8>` offer naming this decision's own id. Never throws.
-      const positionalSessionId = context?.connectionId || 'default-session';
+      const positionalSessionId = context?.connectionId;
       const positional = await mintPositional({
         recordId: decision.id,
         recordType: 'decision',
@@ -237,8 +236,7 @@ class DecisionsRoutes {
 
       // PROJECT VISIBILITY: ONE line naming the RESOLVED target project
       // (name + id8), with an extra hint when it's the DEFAULT (not switched this session).
-      const sessionId = context?.connectionId || 'default-session';
-      const projectEcho = await buildWriteEcho(projectId, sessionId, args.projectId != null);
+      const projectEcho = await buildWriteEcho(projectId, args.projectId != null);
 
       return {
         content: [{
@@ -371,7 +369,7 @@ class DecisionsRoutes {
   /**
    * Handle decision search requests
    */
-  async handleSearch(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleSearch(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       // FAIL LOUD on a reserved arg-name prefix typed into `query` (an earlier task — the
       // SWEEP half). decision_search shares context_search's degradation: the id-prefix arm
@@ -397,7 +395,7 @@ class DecisionsRoutes {
         };
       }
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       logger.info(`🔍 Decision search request (project: ${projectId?.substring(0, 8)}...)`);
 
       // ONE request object drives BOTH the page (searchDecisions) and the real total
@@ -494,7 +492,7 @@ class DecisionsRoutes {
       // machine channel.)
       const windowLine = returned < total
         ? `Showing ${offset + 1}-${offset + returned}` +
-          `${hasMore ? ` — ${total - (offset + returned)} more match: decision_search(offset=${offset + returned}, limit=${effectiveLimit})` : ''}\n`
+          `${hasMore ? ` — ${total - (offset + returned)} more match: ${opCall('decision_search', { offset: offset + returned, limit: effectiveLimit }, `(offset=${offset + returned}, limit=${effectiveLimit})`)}` : ''}\n`
         : '';
       const searchSummary = `Found ${total} technical decisions:\n${windowLine}\n`;
 
@@ -572,11 +570,11 @@ class DecisionsRoutes {
    * that the id may be wrong or a short id) when no row matches, so a tool-only caller
    * isn't left guessing.
    */
-  async handleGet(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleGet(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       // Resolve the connection's project for context (informational + reference for the
       // route-drift guard: args.projectId is forwarded, not silently dropped).
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       logger.info(
         `Decision get request: ${String(args.decisionId).substring(0, 8)}... ` +
         `(project ctx: ${projectId?.substring(0, 8) ?? 'none'})`
@@ -607,7 +605,7 @@ class DecisionsRoutes {
               type: 'text',
               text: `Decision not found: ${args.decisionId}\n\n` +
                     `The id may be wrong (a mistyped short id, or a stale full UUID).\n` +
-                    `   Use decision_search to find the decision and copy its ID.`
+                    `   Use ${opCall('decision_search')} to find the decision and copy its ID.`
             }],
             data: { found: false, decisionId: args.decisionId }
           };
@@ -625,7 +623,7 @@ class DecisionsRoutes {
             type: 'text',
             text: `Decision not found: ${args.decisionId}\n\n` +
                   `The id may be wrong (a mistyped short id, or a stale full UUID).\n` +
-                  `   Use decision_search to find the decision and copy its ID.`
+                  `   Use ${opCall('decision_search')} to find the decision and copy its ID.`
           }],
           data: { found: false, decisionId: args.decisionId }
         };
@@ -686,7 +684,7 @@ class DecisionsRoutes {
       // full UUID BEFORE we mutate. A short id is resolved with a parameterized prefix
       // match scoped to the current project (when set). Ambiguous / unknown ids surface
       // as actionable errors and DO NOT mutate (resolution throws before the UPDATE).
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       let resolvedId: string;
       try {
         resolvedId = isFullUuid(args.decisionId)
@@ -706,7 +704,7 @@ class DecisionsRoutes {
             content: [{
               type: 'text',
               text: `Decision not found: ${args.decisionId}\n\n` +
-                    `The id may be wrong. Use decision_search to find the decision and copy its ID.`
+                    `The id may be wrong. Use ${opCall('decision_search')} to find the decision and copy its ID.`
             }],
             isError: true,
             structuredContent: { ok: false, found: false },
@@ -738,7 +736,7 @@ class DecisionsRoutes {
               content: [{
                 type: 'text',
                 text: `supersededBy decision not found: ${args.supersededBy}\n\n` +
-                      `The id may be wrong. Use decision_search to find the superseding ` +
+                      `The id may be wrong. Use ${opCall('decision_search')} to find the superseding ` +
                       `decision and copy its ID. Nothing was updated.`
               }],
               isError: true,
@@ -749,8 +747,17 @@ class DecisionsRoutes {
         }
       }
 
+      // WORKED-HERE EDGES: stored values BEFORE the write, so a status /
+      // outcome change or an answer can be told from a re-send.
+      const workedOnBeforeRow = await readDecisionWorkedOnBefore(db, resolvedId);
+      const workedOnBefore = {
+        status: workedOnBeforeRow?.status,
+        outcomeStatus: workedOnBeforeRow?.outcome_status,
+        answerStatus: workedOnBeforeRow?.answer_status,
+      };
+
       const decision = await decisionsHandler.updateDecision({
-        decisionId: resolvedId,
+        decisionId: resolvedId, call: context?.call,
         status: args.status,
         outcomeStatus: args.outcomeStatus,
         outcomeNotes: args.outcomeNotes,
@@ -778,19 +785,11 @@ class DecisionsRoutes {
       // AUTO-MINT (T2a): supersession set on UPDATE mirrors a `supersedes` edge (the
       // common path — decision_update is how a decision gets retired). Also re-mint any
       // threading-tag edges if tags were edited. Robust: never throws (write already done).
-      const updateProjectId = await this.resolveProjectId(args.projectId, context);
-      // UNDER-REPORT FIX: BOTH of these results used to be DISCARDED — the
-      // calls were bare `await`s and the response carried no edge field of any kind. So
-      // retiring a decision via `supersededBy` minted the single most decision-relevant edge
-      // in the product and the tool that minted it said nothing at all. Same disease as
-      // an earlier change on the context side, in its most severe degree: not an under-count, a total
-      // silence. Capture them; report them below exactly as decision_record does.
+      const updateProjectId = await this.resolveProjectId(args.projectId);
+      // Both results are reported below, exactly as decision_record does.
       const updateDecisionMint = await autoMintFromDecision({
         decisionId: decision.id,
         metadata: args.metadata,
-        // The RESOLVED id — keeps the minted `supersedes` edge endpoint
-        // identical to what the superseded_by column now holds.
-        supersededBy: resolvedSupersededBy,
         projectId: updateProjectId,
         createdBy: 'auto:decision_update',
       });
@@ -805,12 +804,23 @@ class DecisionsRoutes {
             })
           : { minted: 0, attempted: 0, skips: [], edges: [] };
 
+      const updateWorkedOn = await recordWorkedOn({
+        recordId: decision.id,
+        recordType: 'decision',
+        projectId: updateProjectId,
+        sessionId: context?.connectionId,
+        actor: context?.actor,
+        changes: describeMeaningfulChanges('decision', workedOnBefore, args),
+      });
+      const workedOnLine = workedOnResponseLine(updateWorkedOn);
+
       // The ledger + total, built by the SAME helper decision_record uses so the two write
       // paths cannot report differently. decision_update has no `links` param and mints no
       // positional membership (it edits an existing record; it does not create one), so
       // `tags` is the only itemizable source here.
       const updateEdgesMinted = DecisionsRoutes.edgeLedger({ tags: updateTagMint });
-      const updateLinksMinted = updateTagMint.minted + updateDecisionMint.minted;
+      const supersessionMinted = decision.supersessionEdgeCreated ? 1 : 0;
+      const updateLinksMinted = updateTagMint.minted + updateDecisionMint.minted + supersessionMinted;
       const updateLedgerLines = DecisionsRoutes.ledgerLines(updateEdgesMinted);
 
       return {
@@ -829,10 +839,12 @@ class DecisionsRoutes {
                 (updateTagMint.skips.length > 0
                   ? `\nTag edges skipped:\n` +
                     updateTagMint.skips.map(s => `   • ${s.reason}`).join('\n')
-                  : ''),
+                  : '') +
+                (workedOnLine ? `\n${workedOnLine}` : ''),
         }],
         structuredContent: {
           action: 'updated',
+          positional: { workedOn: serializeWorkedOn(updateWorkedOn) },
           // ONE SERIALIZER: the whole edited record; the EDGE REPORT
           // rides `extras` in the same shape decision_record returns —
           // `mintedBySource.links`/`.positional` are structurally 0 here and emitted anyway.
@@ -843,7 +855,7 @@ class DecisionsRoutes {
               mintedBySource: {
                 links: 0,
                 tags: updateTagMint.minted,
-                decision: updateDecisionMint.minted,
+                decision: updateDecisionMint.minted + supersessionMinted,
                 positional: 0,
               },
               tagEdgeSkips: updateTagMint.skips,
@@ -852,6 +864,13 @@ class DecisionsRoutes {
         },
       };
     } catch (error) {
+      if (error instanceof SupersessionRefusedError) {
+        return {
+          content: [{ type: 'text', text: error.message }],
+          isError: true,
+          structuredContent: { ok: false, action: 'rejected', reason: error.reason },
+        };
+      }
       if (error instanceof DecisionOpenValidationError) {
         const resp = formatMcpError(error, 'decision_update');
         resp.structuredContent = { ok: false, code: error.code, field: error.field };
@@ -879,7 +898,7 @@ class DecisionsRoutes {
       try {
         resolvedId = isFullUuid(args.decisionId)
           ? args.decisionId
-          : await resolveEntityId('decision', args.decisionId, await this.resolveProjectId(args.projectId, context));
+          : await resolveEntityId('decision', args.decisionId, await this.resolveProjectId(args.projectId));
       } catch (e) {
         const handled = idErrorResponse(e, 'decision_answer', 'decision', args.decisionId, 'decision_search');
         if (handled) return handled;
@@ -887,7 +906,7 @@ class DecisionsRoutes {
       }
 
       const decision = await decisionsHandler.answerDecision(
-        resolvedId, args.option, args.note, context?.actor,
+        resolvedId, args.option, args.note, context?.actor, context,
       );
 
       const alternativesText = decision.alternativesConsidered.length > 0
@@ -930,14 +949,14 @@ class DecisionsRoutes {
       try {
         resolvedId = isFullUuid(args.decisionId)
           ? args.decisionId
-          : await resolveEntityId('decision', args.decisionId, await this.resolveProjectId(args.projectId, context));
+          : await resolveEntityId('decision', args.decisionId, await this.resolveProjectId(args.projectId));
       } catch (e) {
         const handled = idErrorResponse(e, 'decision_discuss', 'decision', args.decisionId, 'decision_search');
         if (handled) return handled;
         throw e;
       }
 
-      const decision = await decisionsHandler.discussDecision(resolvedId, args.note);
+      const decision = await decisionsHandler.discussDecision(resolvedId, args.note, context);
 
       return {
         content: [{
@@ -963,9 +982,9 @@ class DecisionsRoutes {
   /**
    * Handle decision stats requests
    */
-  async handleStats(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleStats(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       // SOFT-DELETE: archived rows are EXCLUDED by default so these counts
       // reconcile with decision_search. Same param name + meaning as decision_search.
       const includeArchived = args.includeArchived === true;
@@ -1038,10 +1057,10 @@ class DecisionsRoutes {
    * Resolve the project id, REQUIRING one (delete/restore are project-scoped — we must
    * never archive across projects). Throws an actionable error if no project is active.
    */
-  private async requireProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string> {
-    const projectId = await this.resolveProjectId(argsProjectId, context);
+  private async requireProjectId(argsProjectId: string | undefined, _context?: RouteContext): Promise<string> {
+    const projectId = await this.resolveProjectId(argsProjectId);
     if (!projectId) {
-      throw new Error('No current project set. Use project_switch to set an active project (or pass projectId).');
+      throw new Error(noCurrentProjectMessage());
     }
     return projectId;
   }
@@ -1068,12 +1087,12 @@ class DecisionsRoutes {
         throw e;
       }
 
-      const result = await decisionsHandler.archiveDecision(resolvedId, projectId);
+      const result = await decisionsHandler.archiveDecision(resolvedId, projectId, context);
       if (!result.found) {
         return {
           content: [{ type: 'text',
             text: `Decision not found: ${args.decisionId}\n\n` +
-                  `Use decision_search to find the decision and copy its ID.` }],
+                  `Use ${opCall('decision_search')} to find the decision and copy its ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
@@ -1082,7 +1101,7 @@ class DecisionsRoutes {
       return {
         content: [{ type: 'text',
           text: `Decision ${verb} (soft-delete) — ${result.id}\n` +
-                `Hidden from decision_search but NOT deleted. Restore with: decision_restore(decisionId="${result.id}")` }],
+                `Hidden from ${opCall('decision_search')} but NOT deleted. Restore with: ${opCall('decision_restore', { decisionId: String(result.id) }, `(decisionId="${result.id}")`)}` }],
         structuredContent: {
           action: 'archived',
           // ONE SERIALIZER: the archived record itself (archivedAt rides it).
@@ -1113,12 +1132,12 @@ class DecisionsRoutes {
         throw e;
       }
 
-      const result = await decisionsHandler.restoreDecision(resolvedId, projectId);
+      const result = await decisionsHandler.restoreDecision(resolvedId, projectId, context);
       if (!result.found) {
         return {
           content: [{ type: 'text',
             text: `Decision not found: ${args.decisionId}\n\n` +
-                  `Use decision_search(includeArchived:true) to see archived decisions and copy an ID.` }],
+                  `Use ${opCall('decision_search', { includeArchived: true }, '(includeArchived:true)')} to see archived decisions and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };

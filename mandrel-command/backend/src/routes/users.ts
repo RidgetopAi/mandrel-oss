@@ -7,7 +7,6 @@ import { ProjectAccessService } from '../services/projectAccess';
 import { UserPreferencesService, isValidTheme } from '../services/userPreferences';
 import { isValidUuid } from '../utils/uuid';
 import { AuthenticatedRequest } from '../types/auth';
-import { db as pool } from '../database/connection';
 import { logger } from '../config/logger';
 import { declareAnyAuthenticatedMayWrite } from '../middleware/authz';
 
@@ -345,10 +344,9 @@ router.get('/preferences', authenticateToken,
  * PATCH /api/users/preferences
  * Update the CURRENT user's preferences: `theme` and/or `defaultProjectId`.
  *
- * `defaultProjectId` (an earlier epic §A) is a UUID, or `null` to clear. It replaces the
- * instance-wide `projects.metadata.is_primary` flag as the UI's default-project source:
- * that flag was global (one user clearing it cleared everyone's) and was carried as a
- * project NAME, so a rename broke it. This is per-user and stores the id.
+ * `defaultProjectId` (an earlier epic §A) is a UUID, or `null` to clear. It is per-user and
+ * stores the id; the retired instance-wide `projects.metadata.is_primary` flag is no longer
+ * read or written, and this write touches principals only.
  *
  * SETTING IT IS AN AUTHORIZATION DECISION, not a preference write. The project must
  * exist AND the requesting user must be allowed to scope work to it — checked through
@@ -504,13 +502,13 @@ router.post('/revoke-sessions', authenticateToken,
     // device was lost". The ONLY thing that keeps a device signed in is a row in
     // `auth_tokens`: `authenticateToken` -> `AuthService.validateSession(tokenId)`
     // gates on `expires_at > NOW() AND invalidated_at IS NULL`. Nothing in the
-    // authentication path reads the `sessions` table below — that is WORK/ANALYTICS
-    // state. So closing `sessions` rows revokes exactly nothing; until this call was
-    // added, every issued JWT stayed accepted for the rest of its 24h TTL while the
-    // response said "All sessions revoked successfully."
+    // authentication path reads the `sessions` table — that is WORK/ANALYTICS state,
+    // which this route leaves exactly as it is (the idle reaper closes those). Until
+    // this call was added, every issued JWT stayed accepted for the rest of its 24h
+    // TTL while the response said "All sessions revoked successfully."
     //
     // Any future edit that removes this call re-opens that hole silently: the
-    // analytics UPDATE would still succeed and the message would still reassure.
+    // message would still reassure.
     // Guarded by revokeSessionsInvalidatesTokens.db.test.ts, which replays a captured
     // JWT against a real authenticated route and requires a 401.
     //
@@ -528,82 +526,14 @@ router.post('/revoke-sessions', authenticateToken,
     // is cut off when it is not is the bug this task fixed — do not "handle" it here.
     await AuthService.invalidateAllUserSessions(userId);
 
-    // ---------------------------------------------------------------------------
-    // 2. ANALYTICS BOOKKEEPING — NOT the security action.
-    //
-    // Closing the user's open work sessions keeps session analytics honest (their
-    // `sessions` rows would otherwise sit 'active' forever after a sign-out-
-    // everywhere). It grants and revokes no access whatsoever. It runs AFTER the
-    // credential revocation and its failure is reported separately (see below) so it
-    // can never be mistaken for, or stand in for, the security outcome.
-    //
-    // CLOCK DOMAINS: `ended_at` must NOT come from the
-    // Postgres clock here. `sessions.started_at` is written from the NODE clock
-    // (SessionRepo.create binds `params.startTime`; callers pass `new Date()`), and
-    // the DB enforces
-    //     CONSTRAINT reasonable_session_duration
-    //       CHECK (ended_at IS NULL OR ended_at >= started_at)
-    // so a DB-clock `NOW()` compares two different clocks with NO time gate. This route can
-    // fire on a session minted milliseconds ago, so the instant the Postgres clock lags
-    // the app clock the UPDATE violates the CHECK and the request 500s. That is latent
-    // only while app and Postgres share one host clock; it goes live when the DB moves
-    // off-box, a tenant container's clock drifts, or NTP corrects the unlucky way.
-    //
-    // The idle reaper `timeout_inactive_sessions()` has the SAME defect, and its 1-2h idle
-    // gate is NOT a safety property: the gate only holds while the Node-ahead skew is
-    // SMALLER than the idle threshold. At a skew larger than the threshold, a row is
-    // selected (its last_activity_at really is old) while its started_at is still in the
-    // DB's future — measured: `timeout_inactive_sessions('2 hours')` raises the same
-    // violation. That is fixed by migration 072 (floored ended_at), not by this route.
-    // Do not read the gated sweeps as "safe" — read them as "fails later".
-    //
-    // Instead, close each session at a time the session ITSELF already recorded, in the
-    // domain it was recorded in — migration 051:40's "honest close time, not now()".
-    // The GREATEST floor is load-bearing, not belt-and-braces: `last_activity_at` is a
-    // MIXED-domain column (app clock at SessionRepo.create, but CURRENT_TIMESTAMP/NOW()
-    // on every later touch — the update_session_activity trigger and SessionRepo's
-    // reactivate/touch paths), so under a Node-ahead skew it can sit BELOW started_at
-    // and a bare COALESCE would violate the very same CHECK. GREATEST makes ended_at
-    // >= started_at true by construction, for any clock offset in either direction.
-    //
-    // The CHECK is correct and is what surfaced this class — never widen or drop it.
-    //
-    // Best-effort BY DESIGN, and reported: the credentials are already revoked by the
-    // time this runs, so a bookkeeping failure must not make the response say
-    // "Failed to revoke sessions" — that message would be false, and the user would
-    // believe a lost device still has access. Both statements the response makes have
-    // to be true, so the security outcome and the bookkeeping outcome are reported
-    // separately rather than collapsed into one status code.
-    let analyticsSessionsClosed = true;
-    try {
-      await pool.query(
-        `UPDATE sessions
-         SET status = 'inactive',
-             ended_at = GREATEST(started_at, COALESCE(last_activity_at, started_at))
-         WHERE user_id = $1 AND status = 'active'`,
-        [userId]
-      );
-    } catch (analyticsError) {
-      analyticsSessionsClosed = false;
-      // Log the MESSAGE, not the raw driver error object: a pg error carries the
-      // failing statement and its bound parameters, so dumping it whole puts row data
-      // (and anything a future caller binds) into the log file.
-      logger.error('Revoke-sessions: credentials WERE revoked but the analytics sessions update failed', {
-        userId,
-        error: analyticsError instanceof Error ? analyticsError.message : String(analyticsError)
-      });
-    }
-
     res.json({
       success: true,
-      message: 'All sessions revoked successfully. Please log in again.',
-      data: { analyticsSessionsClosed }
+      message: 'All sessions revoked successfully. Please log in again.'
     });
   } catch (error) {
-    // Same `.message`-only treatment as the analytics catch above: this handler now
-    // receives a pg error BY DESIGN (the credential revocation is deliberately not
-    // wrapped, so its failure lands here), and a raw pg error carries the failing
-    // statement plus its bound parameters.
+    // `.message` only: this handler receives a pg error BY DESIGN (the credential
+    // revocation is deliberately not wrapped, so its failure lands here), and a raw pg
+    // error carries the failing statement plus its bound parameters.
     logger.error('Error revoking sessions', {
       error: error instanceof Error ? error.message : String(error)
     });

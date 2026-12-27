@@ -26,8 +26,17 @@
 
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
-import { logger } from '../utils/logger.js';
+import { logger } from '../utils/logger.js'; import { opCall } from './callerOpCall.js';
 import { getLinks } from './links.js';
+import {
+  findContextsByRefTag,
+  findAnchorIdHits,
+  loadContextsForHydration,
+  loadDecisionsForHydration,
+  loadTasksForHydration,
+  loadMentionIdRows,
+  loadMentionedByRows,
+} from '../repos/recallThreadReadsRepo.js';
 import { trustForRecords, type RecordRef } from './trust.js';
 import type { Trust } from './trustModel.js';
 import { type TrustBand } from '../config/trustConfig.js';
@@ -246,23 +255,11 @@ export async function resolveAnchor(
   // ── ref:<slug> → the context carrying that exact tag ──────────────────────────
   if (raw.toLowerCase().startsWith('ref:')) {
     const slug = raw; // keep the full `ref:<slug>` — that's exactly what's stored in tags
-    const params: any[] = [slug];
-    let sql =
-      `SELECT id FROM contexts WHERE tags @> ARRAY[$1]::text[] AND archived_at IS NULL`;
-    if (projectId) {
-      params.push(projectId);
-      sql += ` AND project_id = $${params.length}`;
-    }
-    // `id DESC` makes "newest wins" DECIDABLE. Two contexts stamped in the
-    // same instant tie on created_at, and this LIMIT then picks one arbitrarily — so a cold
-    // session booting on `ref:resume` could land on a different handoff depending on which
-    // row was written first. Same tiebreaker the handoff head resolver already uses.
-    sql += ` ORDER BY created_at DESC, id DESC LIMIT 2`;
-    const rows = (await pool.query(sql, params)).rows;
+    const rows = await findContextsByRefTag(pool, slug, projectId);
     if (rows.length === 0) {
       throw new AnchorUnresolvableError(
         `No context is tagged "${slug}". A ref pointer resolves to the context carrying that ` +
-          `exact tag. Check the slug, or use context_search to find the record and pass its id.`
+          `exact tag. Check the slug, or use ${opCall('context_search')} to find the record and pass its id.`
       );
     }
     // A ref pointer (e.g. ref:resume) is MOVING by design — newest wins. Multiple matches
@@ -281,29 +278,12 @@ export async function resolveAnchor(
 
   // Try each entity table by prefix (full uuid → exact). Collect ALL hits so we can report
   // ambiguity honestly (a short id colliding across types/rows is a real, surfaceable case).
-  const TABLES: { type: EdgeNodeType; table: string }[] = [
-    { type: 'context', table: 'contexts' },
-    { type: 'decision', table: 'technical_decisions' },
-    { type: 'task', table: 'tasks' },
-  ];
-  const hits: ResolvedAnchor[] = [];
-  for (const { type, table } of TABLES) {
-    const params: any[] = [isFull ? raw.toLowerCase() : hexOnly];
-    let where = isFull ? `id::text = $1` : `id::text LIKE $1 || '%'`;
-    if (projectId) {
-      params.push(projectId);
-      where += ` AND project_id = $${params.length}`;
-    }
-    const rows = (
-      await pool.query(`SELECT id::text AS id FROM ${table} WHERE ${where} LIMIT 5`, params)
-    ).rows;
-    for (const r of rows) hits.push({ id: r.id, type });
-  }
+  const hits: ResolvedAnchor[] = await findAnchorIdHits(pool, isFull, raw, hexOnly, projectId);
 
   if (hits.length === 0) {
     throw new AnchorUnresolvableError(
       `No context/decision/task matches "${raw}" in this project. ` +
-        `Use context_search / decision_search / task_list to find it and copy its 🆔 ID.`
+        `Use ${opCall('context_search')} / ${opCall('decision_search')} / ${opCall('task_list')} to find it and copy its 🆔 ID.`
     );
   }
   if (hits.length > 1) {
@@ -354,13 +334,7 @@ export async function hydrateNodes(
   // contexts: no title column → derive a label from content; content body is `content`.
   // A context has no lifecycle status; `context_type` is its kind (error/completion/…).
   if (byType.context.length) {
-    const rows = (
-      await pool.query(
-        `SELECT id::text AS id, content, created_at, context_type, metadata
-           FROM contexts WHERE id = ANY($1::uuid[])`,
-        [byType.context]
-      )
-    ).rows;
+    const rows = await loadContextsForHydration(pool, byType.context);
     for (const r of rows) {
       const body = (r.content ?? '') as string;
       out.set(r.id, {
@@ -378,14 +352,7 @@ export async function hydrateNodes(
   }
   // decisions: title is `title`; the "content" we surface is the rationale (fallback desc).
   if (byType.decision.length) {
-    const rows = (
-      await pool.query(
-        `SELECT id::text AS id, title, rationale, description, decision_date,
-                status, outcome_status, implementation_status, updated_at, metadata
-           FROM technical_decisions WHERE id = ANY($1::uuid[])`,
-        [byType.decision]
-      )
-    ).rows;
+    const rows = await loadDecisionsForHydration(pool, byType.decision);
     for (const r of rows) {
       out.set(r.id, {
         title: r.title ?? null,
@@ -402,14 +369,7 @@ export async function hydrateNodes(
   }
   // tasks: title is `title`; content is the description.
   if (byType.task.length) {
-    const rows = (
-      await pool.query(
-        `SELECT id::text AS id, title, description, created_at,
-                status, updated_at, metadata
-           FROM tasks WHERE id = ANY($1::uuid[])`,
-        [byType.task]
-      )
-    ).rows;
+    const rows = await loadTasksForHydration(pool, byType.task);
     for (const r of rows) {
       out.set(r.id, {
         title: r.title ?? null,
@@ -524,18 +484,7 @@ async function loadMentionIds(
   pool: Pool
 ): Promise<Set<string>> {
   if (anchor.type !== 'task') return new Set();
-  const rows = (
-    await pool.query(
-      `SELECT DISTINCT r.from_id::text AS id
-         FROM links r
-         JOIN links m ON m.from_id = r.from_id
-                     AND m.edge_type = 'informs'
-                     AND m.to_type = 'task'
-                     AND m.to_id <> $1::uuid
-        WHERE r.to_id = $1::uuid AND r.edge_type = 'related_to' AND r.created_by = $2`,
-      [anchor.id, config.mentionCreatedBy]
-    )
-  ).rows as { id: string }[];
+  const rows = await loadMentionIdRows(pool, anchor.id, config.mentionCreatedBy);
   return new Set(rows.map((r) => r.id));
 }
 
@@ -659,23 +608,23 @@ async function traverse(
           edges.push({ from, to, type: ce.edgeType });
         }
 
-        // CYCLE-SAFE: a connection to an ALREADY-ADMITTED node (prior level / anchor) is
-        // recorded as an edge (above) but NEVER re-enqueued — a self-loop / back-edge can't
-        // recurse.
+        // CYCLE-SAFE: an ALREADY-ADMITTED node is recorded as an edge (above), never re-enqueued.
         if (nodes.has(ce.connectedId)) continue;
 
         const weight = readEdgeWeight(ce.metadata, config);
+        const mintedAt = Number.isFinite(Date.parse(ce.createdAt)) ? Date.parse(ce.createdAt) : null;
         const prio = edgeTypePriority(ce.edgeType, config);
         const existing = candidateIndex.get(ce.connectedId);
         if (existing !== undefined) {
-          // Reached again THIS level via another edge → keep the HIGHER-priority reaching edge
-          // (its edge-type/weight is what ranks the candidate). Same node, so title is stable.
+          // Reached again THIS level: keep the higher-priority reaching edge; among equals, the newer mint.
           const cur = candidates[existing];
           const curPrio = edgeTypePriority(cur.edgeType, config);
           const curW = cur.weight ?? Number.NEGATIVE_INFINITY;
-          if (prio > curPrio || (prio === curPrio && (weight ?? Number.NEGATIVE_INFINITY) > curW)) {
+          const w = weight ?? Number.NEGATIVE_INFINITY;
+          if (prio > curPrio || (prio === curPrio && (w > curW || (w === curW && (mintedAt ?? -Infinity) > (cur.mintedAt ?? -Infinity))))) {
             cur.edgeType = ce.edgeType;
             cur.weight = weight;
+            cur.mintedAt = mintedAt;
           }
           continue;
         }
@@ -684,6 +633,7 @@ async function traverse(
           id: ce.connectedId,
           edgeType: ce.edgeType,
           weight,
+          mintedAt,
           order: discovery++,
           payload: {
             id: ce.connectedId,
@@ -726,9 +676,7 @@ async function traverse(
       }
     }
 
-    // ADMIT under the cap. When every candidate FITS, admit in raw discovery order — identical
-    // to the pre-fix walk. Only when the cap BITES do we prioritize so the highest-value nodes
-    // survive (the rest become the honest "N more" overflow).
+    // ADMIT under the cap: raw discovery order when all fit; prioritize only when the cap BITES.
     const remaining = Math.max(0, config.maxNodes - nodes.size);
     const admitOrder =
       candidates.length <= remaining ? candidates : prioritizeFrontier(candidates, config);
@@ -1038,19 +986,11 @@ export async function gatherMentionedBy(
   pool: Pool = db
 ): Promise<{ entries: MentionedByEntry[]; total: number }> {
   if (anchorType !== 'task') return { entries: [], total: 0 };
-  const rows = (
-    await pool.query(
-      `SELECT r.from_id::text AS id, r.from_type AS type, m.to_id::text AS task_id
-         FROM links r
-         JOIN links m ON m.from_id = r.from_id
-                     AND m.edge_type = 'informs'
-                     AND m.to_type = 'task'
-                     AND m.to_id <> $1::uuid
-        WHERE r.to_id = $1::uuid AND r.edge_type = 'related_to'
-        ORDER BY m.created_at ASC, m.id ASC`,
-      [anchorId]
-    )
-  ).rows as { id: string; type: EdgeNodeType; task_id: string }[];
+  const rows = (await loadMentionedByRows(pool, anchorId)) as {
+    id: string;
+    type: EdgeNodeType;
+    task_id: string;
+  }[];
   if (rows.length === 0) return { entries: [], total: 0 };
 
   const tasksOf = new Map<string, { type: EdgeNodeType; taskIds: string[] }>();

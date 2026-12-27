@@ -69,12 +69,15 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { db } from '../config/database.js';
+import { readBoundProject } from '../repos/boundProjectRepo.js';
 import { isValidUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import {
   configuredBinding,
   type ConfiguredBinding,
 } from '../config/projectBindingConfig.js';
+import type { ScopedTokenRole } from '../config/punchTokenRoleConfig.js';
+import type { CallContext } from '../identity/callContext.js';
 import { noteToolActivity } from './session/activityTouch.js';
 
 /**
@@ -88,19 +91,12 @@ export interface ProjectScopeContext {
   /** The RAW `X-Mandrel-Project` value the transport read off this request, if any. */
   projectBinding?: string;
   /**
-   * The DERIVED actor for this call (T4). Originally diagnostics only; as of
-   * an earlier task it is ALSO the flag-gated resolution input for the actor-keyed
-   * current-project rung: with MANDREL_ACTOR_PROJECT_STATE_ENABLED on,
-   * `projectHandler.getCurrentProjectId` consults `actor_project_defaults` keyed by this
-   * value (after the binding, before the connection slot), and `switchProject` persists it.
-   * With the flag off (the shipped default) it is exactly the T4 diagnostic it always was.
+   * The DERIVED actor for this call (T4). Diagnostics, and the handle
+   * the principal-keyed current-project rows are keyed by (see actorProjectKey).
    *
-   * It is here rather than plumbed through `switchProject → setCurrentProject` because the
-   * ONE line that records a scope move (`handlers/project.ts:setCurrentProject`) is reached
-   * from two paths with different signatures, and the log line is what let us attribute
-   * both prod captures — it named the slot key and the manual flag, but not WHO. Threading
-   * a parameter through both paths to serve a log line is how a signature acquires a
-   * diagnostic argument forever; the ambient scope already spans exactly the right lifetime.
+   * It is here rather than plumbed through `switchProject` as a parameter: threading
+   * one through to serve a log line is how a signature acquires a diagnostic argument forever;
+   * the ambient scope already spans exactly the right lifetime.
    */
   actor?: string;
   /**
@@ -112,6 +108,34 @@ export interface ProjectScopeContext {
    * acquires a permanent passenger; the ambient scope already spans exactly this call.
    */
   loopId?: string;
+  /**
+   * The SCOPED role of the credential behind this call (migration 114
+   * D6): `worker` | `critic` for a role-scoped API token; undefined for full tokens, OAuth,
+   * static bearers, stdio and in-process callers. Read ONLY by the punch write path
+   * (config/punchTokenRoleConfig.ts), via `ambientTokenRole()`.
+   */
+  tokenRole?: ScopedTokenRole;
+  /**
+   * The credential's OWN identity for a scoped token (its owner principal), set exactly when
+   * `tokenRole` is. The punch write path stamps build.actor / verdict.actor from it instead of
+   * from the X-Actor-ID-derived actor. Read via `ambientTokenPrincipal()`.
+   */
+  tokenPrincipal?: string;
+  /**
+   * The X-Connection-ID the client actually DECLARED for this call — never a
+   * transport substitute (an Mcp-Session-Id, 'stdio'). Read ONLY by session
+   * keying in resolver mode 'connection', via `ambientDeclaredConnectionId()`; ambient for the
+   * same reason as `loopId`: the lifecycle choke point is reached from a dozen call sites that
+   * carry only the transport connection id. See RouteContext.declaredConnectionId.
+   */
+  declaredConnectionId?: string;
+  /** W3.2 punch 8 (shadow): the CallContext the transport built for this call. Read by nothing. */
+  call?: CallContext;
+  /**
+   * True for an op that must not advance `last_activity_at` through the read-path touch
+   * (config/sessionConfig.ts ACTIVITY_TOUCH_EXEMPT_OPS — the session heartbeat).
+   */
+  suppressActivityTouch?: boolean;
 }
 
 const scopeStore = new AsyncLocalStorage<ProjectScopeContext>();
@@ -135,7 +159,7 @@ export function runWithProjectScope<T>(ctx: ProjectScopeContext, fn: () => T): T
     // is a connection's FIRST action, and that call is the one that CREATES the session
     // row — whose `last_activity_at` is fresh by construction. So there is no gap, and
     // running first avoids attaching a handler to the caller's promise.
-    noteToolActivity(ctx.connectionId);
+    if (!ctx.suppressActivityTouch) noteToolActivity(ctx.connectionId);
     return fn();
   });
 }
@@ -191,11 +215,8 @@ export async function boundProjectInForce(): Promise<BoundProject | null> {
     // Same identifier rule as projectHandler.getProject: a UUID matches `id`, anything else
     // matches `name`. Parameterised; never interpolated.
     const field = isValidUuid(binding.identifier) ? 'id' : 'name';
-    const result = await db.query(
-      `SELECT id, name FROM projects WHERE ${field} = $1 LIMIT 1`,
-      [binding.identifier]
-    );
-    if (result.rows.length === 0) {
+    const row = await readBoundProject(db, field, binding.identifier);
+    if (!row) {
       logger.warn(
         `project-scope: binding '${binding.identifier}' (${binding.originLabel}) resolves to no ` +
           `project — falling through to the interactive project for this connection`
@@ -203,8 +224,8 @@ export async function boundProjectInForce(): Promise<BoundProject | null> {
       return null;
     }
     return {
-      id: result.rows[0].id,
-      name: result.rows[0].name,
+      id: row.id,
+      name: row.name,
       originLabel: binding.originLabel,
       origin: binding.origin,
     };
@@ -216,4 +237,20 @@ export async function boundProjectInForce(): Promise<BoundProject | null> {
     );
     return null;
   }
+}
+
+
+/** The scoped token role of the call in force, or undefined (see ProjectScopeContext.tokenRole). */
+export function ambientTokenRole(): ScopedTokenRole | undefined {
+  return scopeStore.getStore()?.tokenRole;
+}
+
+/** The scoped token's own identity (see ProjectScopeContext.tokenPrincipal), or undefined. */
+export function ambientTokenPrincipal(): string | undefined {
+  return scopeStore.getStore()?.tokenPrincipal;
+}
+
+/** The connection id the current call's client DECLARED (X-Connection-ID), if any. */
+export function ambientDeclaredConnectionId(): string | undefined {
+  return scopeStore.getStore()?.declaredConnectionId;
 }

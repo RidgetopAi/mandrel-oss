@@ -82,7 +82,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       });
     });
 
-    const result = await McpService.callTool('aidis_ping', { message: 'contract regression' });
+    const result = await McpService.callTool('aidis_ping', { message: 'contract regression' }, undefined, undefined);
     expect(result.success).toBe(true);
     expect(result.data).toContain('AIDIS Pong! Message');
   });
@@ -105,7 +105,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       );
     });
 
-    const result = await McpService.callTool('context_search', { query: 'x', projectId: 'p' });
+    const result = await McpService.callTool('context_search', { query: 'x', projectId: 'p' }, undefined, undefined);
     expect(result.success).toBe(true);
     // Structured rows returned — NOT the prose text.
     expect(result.data).toEqual(rows);
@@ -124,13 +124,13 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       );
     });
 
-    const result = await McpService.callTool('context_store', { content: 'hi' });
+    const result = await McpService.callTool('context_store', { content: 'hi' }, undefined, undefined);
     expect(result.success).toBe(true);
     expect(result.data).toEqual(stored); // data sibling wins → no shape change
   });
 
   it('reads structuredContent for the former TEXT_PARSE_TOOLS — no regex parser runs', async () => {
-    // The six bespoke text parsers (naming_* / decision_search / decision_stats /
+    // The six bespoke text parsers (decision_search / decision_stats /
     // project_insights) are DELETED. A former prose tool whose response carries
     // structuredContent and no `data` sibling must resolve the STRUCTURED fields;
     // the numbers in the rendered text must never be re-derived by regex. The prose
@@ -150,7 +150,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       );
     });
 
-    const result = await McpService.callTool('decision_stats', {});
+    const result = await McpService.callTool('decision_stats', {}, undefined, undefined);
     expect(result.success).toBe(true);
     expect(result.data).toEqual(structured);
   });
@@ -170,7 +170,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       );
     });
 
-    const result = await McpService.callTool('naming_stats', {});
+    const result = await McpService.callTool('context_unknown_probe', {}, undefined, undefined);
     expect(result.success).toBe(true);
     expect(result.data).toBe(prose);
   });
@@ -181,7 +181,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end(JSON.stringify({ success: false, error: 'MCP validation failed: test error' }));
     });
 
-    const result = await McpService.callTool('mandrel_ping', {});
+    const result = await McpService.callTool('mandrel_ping', {}, undefined, undefined);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/MCP validation failed/);
   });
@@ -208,7 +208,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       }));
     });
 
-    const result = await McpService.callTool('project_switch', { project: 'riverbend' });
+    const result = await McpService.callTool('project_switch', { project: 'example-project' }, undefined, undefined);
     expect(result.success).toBe(true);
     expect(result.data).toBe(prose);
     // The specific regression: the raw envelope must NOT be what the caller reads.
@@ -233,12 +233,15 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
     };
 
     handlers.push(serve(200));
-    const at200 = await McpService.callTool('context_store', { content: 'x' });
+    const at200 = await McpService.callTool('context_store', { content: 'x' }, undefined, undefined);
     handlers.push(serve(400));
-    const at400 = await McpService.callTool('context_store', { content: 'x' });
+    const at400 = await McpService.callTool('context_store', { content: 'x' }, undefined, undefined);
 
-    expect(at400).toEqual(at200);
+    expect(at400.data).toEqual(at200.data);
     expect(at400.data).toEqual({ ok: false });
+    // The refusal rides alongside `data`, carrying each status and the same message.
+    expect(at200.refusal).toEqual({ status: 200, message: 'actor required for a write' });
+    expect(at400.refusal).toEqual({ status: 400, message: 'actor required for a write' });
   });
 
   it('still rejects a genuine transport/auth failure — `error` and NO `result` (fail closed)', async () => {
@@ -247,7 +250,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end(JSON.stringify({ error: 'Unauthorized' }));
     });
 
-    const result = await McpService.callTool('mandrel_ping', {});
+    const result = await McpService.callTool('mandrel_ping', {}, undefined, undefined);
     expect(result.success).toBe(false);
     // The status is the only signal left when no tool answer is present, so it is reported.
     expect(result.error).toMatch(/HTTP 401/);
@@ -259,7 +262,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end('<html>Bad Gateway</html>');
     });
 
-    const result = await McpService.callTool('mandrel_ping', {});
+    const result = await McpService.callTool('mandrel_ping', {}, undefined, undefined);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/HTTP 502/);
     expect(result.error).toMatch(/Bad Gateway/);
@@ -271,7 +274,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end(JSON.stringify({ message: 'SERVER DOWN' }));
     });
 
-    const result = await McpService.callTool('mandrel_ping', {});
+    const result = await McpService.callTool('mandrel_ping', {}, undefined, undefined);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/HTTP 500/);
   });
@@ -289,9 +292,9 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end(JSON.stringify({ success: true, result: { data: { id: 'ctx-1' } } }));
     });
 
-    const result = await McpService.callTool('context_store', { content: 'hi' }, 'operator');
+    const result = await McpService.callTool('context_store', { content: 'hi' }, 'sam', undefined);
     expect(result.success).toBe(true);
-    expect(seenActor).toBe('operator');
+    expect(seenActor).toBe('sam');
   });
 
   it('trims the actor before forwarding it', async () => {
@@ -302,8 +305,8 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.end(JSON.stringify({ success: true, result: { data: { id: 'ctx-1' } } }));
     });
 
-    await McpService.callTool('context_store', { content: 'hi' }, '  operator  ');
-    expect(seenActor).toBe('operator');
+    await McpService.callTool('context_store', { content: 'hi' }, '  sam  ', undefined);
+    expect(seenActor).toBe('sam');
   });
 
   it('omits X-Actor-ID when the actor is absent or blank (pure agent / no-user path unchanged)', async () => {
@@ -315,7 +318,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, result: { data: { ok: true } } }));
     });
-    await McpService.callTool('context_search', { query: 'x' });
+    await McpService.callTool('context_search', { query: 'x' }, undefined, undefined);
     expect(hadHeaderNoActor).toBe(false);
 
     // A whitespace-only actor is treated as absent (same trim guard as the wired seam).
@@ -325,53 +328,7 @@ describe('McpService contract interaction', () => { // db-gate-exempt: contract-
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, result: { data: { ok: true } } }));
     });
-    await McpService.callTool('context_search', { query: 'x' }, '   ');
-    expect(hadHeaderBlankActor).toBe(false);
-  });
-
-  // callMcpEndpoint (the SECOND proxy seam — session_pin / set-primary) must forward the
-  // actor with the SAME guard as callTool, so the attribution class is whole.
-  it('callMcpEndpoint forwards X-Actor-ID when an actor is supplied', async () => {
-    let seenActor: string | undefined | string[] = 'UNSET';
-    handlers.push((req, res) => {
-      seenActor = req.headers['x-actor-id'];
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, result: {} }));
-    });
-
-    await McpService.callMcpEndpoint('/mcp/tools/session_pin', 'POST', { arguments: {} }, 'operator');
-    expect(seenActor).toBe('operator');
-  });
-
-  it('callMcpEndpoint trims the actor before forwarding it', async () => {
-    let seenActor: string | undefined | string[] = 'UNSET';
-    handlers.push((req, res) => {
-      seenActor = req.headers['x-actor-id'];
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, result: {} }));
-    });
-
-    await McpService.callMcpEndpoint('/mcp/tools/session_pin', 'POST', { arguments: {} }, '  operator  ');
-    expect(seenActor).toBe('operator');
-  });
-
-  it('callMcpEndpoint omits X-Actor-ID when the actor is absent or blank', async () => {
-    let hadHeaderNoActor = true;
-    handlers.push((req, res) => {
-      hadHeaderNoActor = 'x-actor-id' in req.headers;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, result: {} }));
-    });
-    await McpService.callMcpEndpoint('/mcp/tools/session_pin', 'POST', { arguments: {} });
-    expect(hadHeaderNoActor).toBe(false);
-
-    let hadHeaderBlankActor = true;
-    handlers.push((req, res) => {
-      hadHeaderBlankActor = 'x-actor-id' in req.headers;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, result: {} }));
-    });
-    await McpService.callMcpEndpoint('/mcp/tools/session_pin', 'POST', { arguments: {} }, '   ');
+    await McpService.callTool('context_search', { query: 'x' }, '   ', undefined);
     expect(hadHeaderBlankActor).toBe(false);
   });
 });

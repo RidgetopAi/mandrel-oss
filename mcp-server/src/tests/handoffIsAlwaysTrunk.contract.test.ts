@@ -85,6 +85,7 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { TRUNK_CONTEXT_TYPE } from '../services/handoffSupersession.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `p1-handoff-conn-${STAMP}`;
@@ -111,11 +112,11 @@ let autoSpineId = '';
 let handoffFromAuto = '';
 
 async function viaTool(tool: string, args: any): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: CONN });
+  return routeExecutor(tool, args, principalCtx(CONN));
 }
 /** The same wire, on the connection whose position is AUTO-opened rather than declared. */
 async function viaAutoTool(tool: string, args: any): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: AUTO_CONN });
+  return routeExecutor(tool, args, principalCtx(AUTO_CONN));
 }
 
 /** The human-readable response body — the channel an agent actually reads. */
@@ -155,7 +156,7 @@ describe('P1 — a handoff is trunk material by TYPE, on the real wire', () => {
         [PROJ_NAME],
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     spineId = (await viaTool('task_create', { title: `p1 spine ${STAMP}`, type: 'general' }))
       .structuredContent.task.id;
@@ -200,7 +201,7 @@ describe('P1 — a handoff is trunk material by TYPE, on the real wire', () => {
     //     its first task_create AUTO-OPENS a position (R1, origin='auto'), and the handoff
     //     is written from there. Nothing here calls branch_open — the position is a
     //     byproduct of ordinary work, which is the common case, not the careful one.
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: AUTO_CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(AUTO_CONN));
     autoSpineId = (
       await viaAutoTool('task_create', { title: `p1 auto spine ${STAMP}`, type: 'general' })
     ).structuredContent.task.id;

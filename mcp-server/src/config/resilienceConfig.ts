@@ -38,6 +38,14 @@ function envInt(name: string, fallback: number): number {
   return Number.isInteger(v) && v > 0 ? v : fallback;
 }
 
+/** Read a zero-or-positive integer env var, else `fallback` (ignores negative/garbage). */
+function envNonNegInt(name: string, fallback: number): number {
+  const raw = process.env[name]; // env-read: via-callers
+  if (raw === undefined || raw === '') return fallback;
+  const v = Number(raw);
+  return Number.isInteger(v) && v >= 0 ? v : fallback;
+}
+
 /** Read a non-empty string env var, else `fallback`. */
 function envStr(name: string, fallback: string): string {
   const raw = process.env[name]; // env-read: via-callers
@@ -122,12 +130,33 @@ export interface ResilienceConfig {
   /**
    * The batchSize passed to the re-embed engine. NOTE (accurate to the engine): in
    * reembedBackfill this is the PROGRESS-LOG cadence (`done % batchSize` → a progress line),
-   * NOT a hard row cap — a sweep re-embeds ALL currently-NULL rows it finds, oldest-first.
+   * NOT a row cap (that is workerMaxRowsPerSweep).
    * Single-flight guarantees sweeps never overlap, so even a large heal runs to completion
    * once (then subsequent sweeps are no-ops). A transient still-failing row simply retries on
    * the next sweep. DEFAULT 100. env: MANDREL_REEMBED_WORKER_BATCH_SIZE
    */
   workerBatchSize: number;
+  /**
+   * PER-ROW RETRY BACKOFF CAP, in sweeps. A row that fails to embed is not
+   * retried at full rate forever: after its n-th CONSECUTIVE failure the worker skips it for
+   * min(2^(n-1) - 1, this) sweeps — 0, 1, 3, 7, 15, … — so the first failure still retries on
+   * the very next sweep (a transient blip costs nothing) while a poison row decays to one
+   * attempt per `this × workerIntervalMinutes`. The state is in-process (no column — the NULL
+   * stays the needs-reembed marker): a restart or an edit to the row's embed text resets it.
+   * DEFAULT 96 (= 24 h at the 15-minute default interval). 0 = retry every sweep (the
+   * earlier behaviour). env: MANDREL_REEMBED_BACKOFF_MAX_SKIPPED_SWEEPS
+   */
+  backoffMaxSkippedSweeps: number;
+  /**
+   * PER-SWEEP ROW CAP (W1.6). The most rows ONE worker sweep re-embeds, summed
+   * across every registered table, oldest-first. Exists so the first sweep after deploy does not
+   * re-embed the ~17k UNKNOWN (pre-migration-122, both hashes NULL) contexts at once: the backlog
+   * drains gradually, `cap` rows per `workerIntervalMinutes`. Rows skipped by retry backoff do not
+   * consume the cap. Applies to the worker only — the one-shot CLI (scripts/reembed-gemma.ts) is
+   * uncapped. DEFAULT 500 (~17k rows in ~9 h at the 15-minute interval).
+   * env: MANDREL_REEMBED_WORKER_MAX_ROWS_PER_SWEEP
+   */
+  workerMaxRowsPerSweep: number;
 }
 
 export const RESILIENCE_CONFIG: ResilienceConfig = {
@@ -140,4 +169,6 @@ export const RESILIENCE_CONFIG: ResilienceConfig = {
   workerEnabled: envBool('MANDREL_REEMBED_WORKER_ENABLED', true),
   workerIntervalMinutes: envInt('MANDREL_REEMBED_WORKER_INTERVAL_MINUTES', 15),
   workerBatchSize: envInt('MANDREL_REEMBED_WORKER_BATCH_SIZE', 100),
+  backoffMaxSkippedSweeps: envNonNegInt('MANDREL_REEMBED_BACKOFF_MAX_SKIPPED_SWEEPS', 96),
+  workerMaxRowsPerSweep: envInt('MANDREL_REEMBED_WORKER_MAX_ROWS_PER_SWEEP', 500),
 };

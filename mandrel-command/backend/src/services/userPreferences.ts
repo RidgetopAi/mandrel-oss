@@ -1,5 +1,5 @@
 /**
- * userPreferences — the per-user preference row on `admin_users` (theme +
+ * userPreferences — the per-user preference row on `principals` (theme +
  * default_project_id). an earlier Epic §A.
  *
  * ── WHY A SERVICE AND NOT INLINE IN THE ROUTE ────────────────────────────────────────
@@ -68,7 +68,7 @@ export class UserPreferencesService {
   /** Read this user's preferences. `null` when the user row does not exist. */
   static async get(userId: string): Promise<UserPreferences | null> {
     const result = await pool.query(
-      'SELECT theme, default_project_id FROM admin_users WHERE id = $1',
+      'SELECT theme, default_project_id FROM principals WHERE id = $1',
       [userId]
     );
     if (result.rows.length === 0) {
@@ -140,13 +140,24 @@ export class UserPreferencesService {
     }
 
     values.push(userId);
-    const result = await pool.query(
-      `UPDATE admin_users
-          SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $${values.length}
-        RETURNING theme, default_project_id`,
-      values
-    );
+    const client = await pool.connect();
+    let result;
+    try {
+      await client.query('BEGIN');
+      result = await client.query(
+        `UPDATE principals
+            SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP
+          WHERE id = $${values.length}
+          RETURNING theme, default_project_id`,
+        values
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
 
     if (result.rows.length === 0) {
       return null;

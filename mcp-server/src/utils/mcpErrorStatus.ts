@@ -66,7 +66,7 @@ import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
  * Guarantee #2 above — mapping a JSON-RPC code to a 2xx is a COMPILE error, so a real
  * fault can never be silently swallowed as a success by a future edit to the table.
  */
-export type HttpErrorStatus = 400 | 403 | 404 | 409 | 500;
+export type HttpErrorStatus = 400 | 403 | 404 | 409 | 500 | 503;
 
 /**
  * THE STATUSES A POLICY REFUSAL MAY CARRY — 4xx only, by type.

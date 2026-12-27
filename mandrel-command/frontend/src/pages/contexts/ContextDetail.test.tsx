@@ -180,6 +180,49 @@ describe('ContextDetail — edit', () => {
   });
 });
 
+describe('ContextDetail — re-edit after save', () => {
+  it('re-opening Edit after a save seeds the form with the NEW content and tags, not the originals', async () => {
+    const EDITED = {
+      ...CTX,
+      content: 'EDITED first line - the operator Test of UI\n\nbody text',
+      tags: ['edited-tag'],
+    };
+    mockApi.contexts.get.mockResolvedValueOnce(CTX);
+    mockApi.contexts.update.mockResolvedValue(EDITED);
+    await mount();
+    await settle();
+    await act(async () => click(buttonByLabel('Edit context')));
+    await settle();
+    const ta = () => container.querySelector('textarea') as HTMLTextAreaElement;
+    const tagInput = () =>
+      container.querySelector('input[placeholder="tag-a, tag-b"]') as HTMLInputElement;
+    expect(ta().value).toBe(CTX.content);
+    // type a new value through React's controlled-input setter
+    const setVal = (el: HTMLTextAreaElement | HTMLInputElement, v: string) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
+      Object.getOwnPropertyDescriptor(proto.prototype, 'value')!.set!.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      setVal(ta(), EDITED.content);
+      setVal(tagInput(), 'edited-tag');
+    });
+    // after the save's invalidation the detail refetch returns the new record
+    mockApi.contexts.get.mockResolvedValue(EDITED);
+    await act(async () => click(buttonByText('Save changes')));
+    await settle();
+    expect(mockApi.contexts.update).toHaveBeenCalledWith(
+      CTX.id,
+      expect.objectContaining({ content: EDITED.content, tags: ['edited-tag'] }),
+    );
+    // back in read mode; click Edit AGAIN
+    await act(async () => click(buttonByLabel('Edit context')));
+    await settle();
+    expect(ta().value).toBe(EDITED.content);
+    expect(tagInput().value).toBe('edited-tag');
+  });
+});
+
 describe('ContextDetail — related (lazy) + metadata', () => {
   it('does not call related() until the Related section is expanded', async () => {
     await mount();

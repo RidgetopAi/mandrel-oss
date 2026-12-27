@@ -47,6 +47,7 @@ const EXISTING = {
   createdAt: '2026-10-01T10:00:00.000Z',
   lastUsedAt: null,
   expiresAt: null,
+  role: 'full' as const,
 };
 
 let container: HTMLDivElement;
@@ -151,6 +152,58 @@ describe('ApiTokensSection — list', () => {
   });
 });
 
+async function pickRole(label: string) {
+  await click(document.body.querySelector('button[aria-label="Token role"]') as HTMLButtonElement);
+  const opt = Array.from(document.body.querySelectorAll('[role="option"]')).find((o) =>
+    (o.textContent ?? '').trim().startsWith(label),
+  ) as HTMLElement | undefined;
+  if (!opt) throw new Error(`role option "${label}" not found`);
+  await click(opt);
+}
+
+describe('ApiTokensSection — role scope (an earlier decision D6)', () => {
+  it('offers full / worker / critic / read at create time, defaulting to full', async () => {
+    await mount();
+    const trigger = document.body.querySelector('button[aria-label="Token role"]') as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    expect(trigger.textContent).toContain('Full');
+    await click(trigger);
+    const labels = Array.from(document.body.querySelectorAll('[role="option"]')).map((o) => (o.textContent ?? '').trim());
+    expect(labels).toHaveLength(4);
+    expect(labels[0]).toMatch(/^Full/);
+    expect(labels[1]).toMatch(/^Worker/);
+    expect(labels[2]).toMatch(/^Critic/);
+    expect(labels[3]).toMatch(/^Read/);
+  });
+
+  it.each([
+    ['Worker', 'worker'],
+    ['Critic', 'critic'],
+    ['Read', 'read'],
+  ])('choosing %s sends that role with the create', async (label, role) => {
+    mock.create.mockResolvedValue({ plaintext: PLAINTEXT, token: { ...EXISTING, id: 'tok-r', name: 'scoped', role } });
+    await mount();
+    await typeName('scoped');
+    await pickRole(label);
+    await submitCreate();
+    expect(mock.create).toHaveBeenCalledWith('scoped', role);
+  });
+
+  it('shows each token\'s role in the list', async () => {
+    mock.list.mockResolvedValue([
+      EXISTING,
+      { ...EXISTING, id: 'tok-w', name: 'builder', prefix: 'mdl_Worker12', role: 'worker' },
+      { ...EXISTING, id: 'tok-c', name: 'reviewer', prefix: 'mdl_Critic12', role: 'critic' },
+      { ...EXISTING, id: 'tok-ro', name: 'gatekeeper', prefix: 'mdl_Readonl12', role: 'read' },
+    ]);
+    await mount();
+    expect((await waitFor(() => rowWith('old laptop'), 'full row')).textContent).toContain('full');
+    expect((await waitFor(() => rowWith('builder'), 'worker row')).textContent).toContain('worker');
+    expect((await waitFor(() => rowWith('reviewer'), 'critic row')).textContent).toContain('critic');
+    expect((await waitFor(() => rowWith('gatekeeper'), 'read row')).textContent).toContain('read');
+  });
+});
+
 describe('ApiTokensSection — create shows the token ONCE', () => {
   it('create → modal with the token → Copy → "I\'ve stored it" drops it everywhere', async () => {
     mock.create.mockResolvedValue({
@@ -161,7 +214,7 @@ describe('ApiTokensSection — create shows the token ONCE', () => {
     await typeName('  loop on laptop  ');
     await submitCreate();
 
-    expect(mock.create).toHaveBeenCalledWith('loop on laptop');
+    expect(mock.create).toHaveBeenCalledWith('loop on laptop', 'full');
     const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog).not.toBeNull();
     const field = dialog.querySelector('input[aria-label="API token"]') as HTMLInputElement;

@@ -44,7 +44,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import {
   validateAndNormalizeTags,
   isThreadingTag,

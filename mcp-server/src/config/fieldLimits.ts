@@ -67,6 +67,8 @@
  * trustConfig.ts) — deliberately not tangled in here.
  */
 
+import { TAG_LIMITS } from '@mandrel/contracts';
+
 /** Read a positive-integer env var, falling back to `fallback` on missing/garbage. */
 function envInt(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
@@ -343,14 +345,13 @@ export const TRANSIENT_LIMITS = {
   },
   /** A tag element; contexts/tasks/decisions.tags are unbounded text[] — no column bound. */
   tagLength: {
-    max: 50,
-    why: 'Tags are handles, not prose. text[] column is unbounded, so this is a pure ' +
-      'anti-abuse/legibility guard that keeps the tag grammar scannable.',
+    max: TAG_LIMITS.tagLength.max,
+    why: TAG_LIMITS.tagLength.why,
   },
   /** Max tags per record. */
   tagCount: {
-    max: 20,
-    why: 'Anti-abuse fan-out guard, well above the ~5-8 tags a real record carries.',
+    max: TAG_LIMITS.tagCount.max,
+    why: TAG_LIMITS.tagCount.why,
   },
   /** mandrel_ping message — echoed back, never stored. */
   pingMessage: {
@@ -369,7 +370,7 @@ export const TRANSIENT_LIMITS = {
   },
   /** task_list `phase` filter — matched against the tags array as any separator/case spelling of `phase<sep><phase>` (config/phaseTagConfig.ts). */
   phaseFilter: {
-    max: 50,
+    max: TAG_LIMITS.tagLength.max,
     why: 'Matched against a tag, so it inherits the tag length guard.',
   },
   /** get_recommendations `context` — an input prompt, never persisted. */
@@ -403,6 +404,16 @@ export const TRANSIENT_LIMITS = {
     max: 500,
     why: 'A repo-relative path or a test id, not a spec. Merged into tasks.metadata.punch ' +
       '(jsonb — no column length); bounded the same as punchDoneWhen.',
+  },
+  /**
+   * `punch.doneWhen[].owner` — a short word ('lane' | 'human'). The wire schema
+   * only bounds its size; the VALUE is judged by services/taskPunchCompleteness.ts so a bad
+   * owner is refused naming `doneWhen[<i>].owner` on every write path, not as a generic zod error.
+   */
+  punchOwner: {
+    max: 64,
+    why: 'A short word (lane|human); merged into tasks.metadata.punch (jsonb — no column length). ' +
+      'Size-bounded only on the wire; the value is checked by the shared clause validator.',
   },
   /**
    * `punch.touches[]` — a repo-relative path/glob the change will edit.

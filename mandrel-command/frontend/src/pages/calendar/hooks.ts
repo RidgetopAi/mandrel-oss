@@ -25,6 +25,7 @@
  * `scope()` (from `usePageProject`) pins `X-Project-ID` per request; it throws rather than
  * falling back, so both queries are gated on the page's `ready`.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useQuery } from '@tanstack/react-query';
 import type { AxiosRequestConfig } from 'axios';
 import { api } from '../../api';
@@ -49,7 +50,7 @@ export function useMomentumSeries(args: {
 }) {
   const { fromKey, toKey, project, scope, enabled, tz } = args;
   return useQuery<MomentumSeriesPoint[]>({
-    queryKey: ['calendar', 'momentum', fromKey, toKey, project ?? null, tz ?? null],
+    queryKey: queryKeys.calendar.momentum(fromKey, toKey, project ?? null, tz ?? null),
     enabled,
     queryFn: () =>
       api.momentumSeries.get({ from: fromKey, to: toKey, project: project as string, tz }, scope()),
@@ -66,7 +67,7 @@ export function useCalendarTasks(args: {
 }) {
   const { projectId, scope, enabled } = args;
   return useQuery<TaskEntity[]>({
-    queryKey: ['calendar', 'tasks', CALENDAR_CONFIG.taskListLimit, projectId ?? null],
+    queryKey: queryKeys.calendar.tasks(CALENDAR_CONFIG.taskListLimit, projectId ?? null),
     enabled,
     queryFn: async () => {
       const res = await api.tasks.list(

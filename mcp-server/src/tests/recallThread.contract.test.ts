@@ -44,6 +44,7 @@ import { validateToolArguments } from '../middleware/validation.js';
 import { buildThread } from '../services/recallThread.js';
 import { THREAD_CONFIG, type ThreadConfig } from '../config/threadConfig.js';
 import { trustForRecord } from '../services/trust.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-conn-${STAMP}`;
@@ -58,7 +59,7 @@ const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function storeContext(content: string, tags?: string[]): Promise<string> {
@@ -88,7 +89,7 @@ describe('recall_thread (T3) — traverse + trust + narrate, one call', () => {
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
   // THIS SUITE RUNS UNPOSITIONED — restored explicitly, not assumed.
   // Auto-open means a task_create / decision_record in any earlier case leaves this shared
@@ -99,7 +100,7 @@ describe('recall_thread (T3) — traverse + trust + narrate, one call', () => {
   // again rather than re-baselining every count around a second mechanism.
   // Auto-open's own behaviour is contracted in autoOpenPositions.contract.test.ts.
   beforeEach(async () => {
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
   });
 
 

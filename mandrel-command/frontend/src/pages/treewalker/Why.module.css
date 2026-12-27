@@ -217,3 +217,53 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* the record card's title / id8 open the record itself (/r/<id>) */
+.recordLink {
+  color: inherit;
+  text-decoration: none;
+}
+.recordLink:hover {
+  text-decoration: underline;
+}
+.recordLink:focus-visible {
+  outline: 2px solid var(--role, var(--teal));
+  outline-offset: 2px;
+  border-radius: var(--r-1, 3px);
+}
+
+.whyPage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.walkBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.walkPos {
+  font-size: 0.8rem;
+  color: var(--tx-2);
+  text-align: center;
+  min-width: 0;
+}
+.walkStep {
+  font-size: 0.8rem;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-1, 4px);
+  color: var(--teal);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.walkStep:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+.walkDisabled {
+  color: var(--tx-3);
+  opacity: 0.5;
+  cursor: not-allowed;
+}

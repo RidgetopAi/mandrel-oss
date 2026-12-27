@@ -44,7 +44,6 @@
  * Runs inside the CI gate disposable migrated Postgres (Stage 1).
  */
 
-import { runScopedTmpPath } from './helpers/runScopedTmp.js';
 import { describe, test, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -66,6 +65,7 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
+import { ensureTestPrincipal, inCtxScope, principalCtx } from './helpers/principalCtx.js';
 import { projectHandler } from '../handlers/project.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { resolveInstructions, buildWriteEcho } from '../utils/projectEcho.js';
@@ -102,21 +102,23 @@ const SRC_DIR = resolve(__dirname, '..');
  * Pinned per file (not merely counted `> 0`) so that adding one is a two-file diff — a
  * decision, not a drift (a past incident #7).
  *
- *   handlers/project.ts (3)
- *     • getCurrentProjectId's own fall-through when nothing is bound
- *     • initializeSession — rung-3 machinery: it DECIDES what to write into the human slot
+ *   handlers/project.ts (1)
  *     • getInteractiveProject's own resolution
  *   services/projectSwitchValidator.ts (6)
  *     the switch machinery: source/rollback capture and the post-switch assertions that the
  *     INTERACTIVE slot actually moved. Reading the effective scope there would let a binding
  *     satisfy "the switch landed" while rung 3 silently failed to update.
+ *   services/projectSwitchPort.ts (2)
+ *     the port's declaration of those two rung-3 accessors, the contract the switch validator
+ *     drives the handler through.
  *   routes/project.routes.ts (1)
  *     project_current's provenance block, which exists precisely to show rung 3 ALONGSIDE the
  *     effective scope so the two are legible rather than conflated.
  */
 const RUNG3_CALL_SITE_PIN: Readonly<Record<string, number>> = Object.freeze({
-  'handlers/project.ts': 3,
+  'handlers/project.ts': 1,
   'services/projectSwitchValidator.ts': 6,
+  'services/projectSwitchPort.ts': 2,
   'routes/project.routes.ts': 1,
 });
 
@@ -130,7 +132,7 @@ const EXPECTED_ACCESSOR_DEFINITIONS = 4;
  * (properly classified) call site, bump this in the same commit.
  *
  * 42 -> 43: the request-log project attribution (server/MandrelMcpServer.ts `loggingProjectId`)
- * stopped reaching into `projectHandler['sessionStates']` binding-blind and now resolves the
+ * stopped reaching into an in-memory map binding-blind and now resolves the
  * EFFECTIVE scope through the accessor — so it became a classified call site rather than an
  * unaudited side door. That is the pin doing its job: a new read is a two-file decision.
  *
@@ -142,8 +144,15 @@ const EXPECTED_ACCESSOR_DEFINITIONS = 4;
  * a hook-injected briefing must describe the BOUND project, never the interactive slot.
  * 45 -> 44: the code-scan routes module was removed with its
  *   one project-scope call site.
+ * 44 -> 47: an earlier task added the count-free getCurrentProjectResolved accessor (its
+ *   own name token, its getCurrentProjectId read, and resolveProject's isActive read) — an
+ *   EFFECTIVE-scope accessor, so the guard tracks it like getCurrentProject.
+ * 47 -> 48: the task-attachment ops' route resolves the ambient project like every task write.
+ * 45 -> 42: the effective-scope lookups moved below the handler (services/projectLookup.ts, under
+ *   names that carry none of these tokens), so their former callers in services/utils no longer
+ *   name an accessor; the switch port adds its two rung-3 declarations.
  */
-const EXPECTED_TOTAL_CALL_SITES = 44;
+const EXPECTED_TOTAL_CALL_SITES = 42;
 
 /** Every .ts file under src/, EXCLUDING tests — tests legitimately mention the accessors. */
 function sourceFiles(dir: string = SRC_DIR, acc: string[] = []): string[] {
@@ -224,8 +233,8 @@ function corpusOf(files: Record<string, string>): Map<string, string> {
 /** A minimal corpus that SHOULD be clean, so each probe below mutates exactly one thing. */
 function cleanCorpus(): Map<string, string> {
   return corpusOf({
-    'routes/a.routes.ts': `${MARK_EFF}\nconst p = await projectHandler.getCurrentProjectId(sid);\n`,
-    'services/b.ts': `${MARK_R3}\nconst q = await handler.getInteractiveProjectId(sid);\n`,
+    'routes/a.routes.ts': `${MARK_EFF}\nconst p = await projectHandler.getCurrentProjectId();\n`,
+    'services/b.ts': `${MARK_R3}\nconst q = await handler.getInteractiveProjectId();\n`,
   });
 }
 const CLEAN_PIN = Object.freeze({ 'services/b.ts': 1 });
@@ -238,7 +247,7 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
 
   test('MUTATION 1: a NEW UNCLASSIFIED getCurrentProjectId call site is RED', () => {
     const c = cleanCorpus();
-    c.set('routes/new.routes.ts', 'const x = await projectHandler.getCurrentProjectId(sid);\n');
+    c.set('routes/new.routes.ts', 'const x = await projectHandler.getCurrentProjectId();\n');
     const r = auditProjectScope(c, CLEAN_PIN, 0, 3);
     expect(r.violations.some((v) => v.includes('UNCLASSIFIED'))).toBe(true);
     expect(r.violations.some((v) => v.includes('routes/new.routes.ts:1'))).toBe(true);
@@ -247,8 +256,8 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
   test('MUTATION 2: a call site moved off the binding-aware accessor (marker unchanged) is RED', () => {
     // This is the acceptance criterion "strip binding-awareness from any one call site".
     const c = corpusOf({
-      'routes/a.routes.ts': `${MARK_EFF}\nconst p = await projectHandler.getInteractiveProjectId(sid);\n`,
-      'services/b.ts': `${MARK_R3}\nconst q = await handler.getInteractiveProjectId(sid);\n`,
+      'routes/a.routes.ts': `${MARK_EFF}\nconst p = await projectHandler.getInteractiveProjectId();\n`,
+      'services/b.ts': `${MARK_R3}\nconst q = await handler.getInteractiveProjectId();\n`,
     });
     const r = auditProjectScope(c, CLEAN_PIN, 0, 2);
     expect(r.violations.some((v) => v.includes('CLASS/TOKEN MISMATCH'))).toBe(true);
@@ -256,7 +265,7 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
 
   test('MUTATION 3: a NEW rung-3 read breaks the literal pin even though it is classified', () => {
     const c = cleanCorpus();
-    c.set('services/sneaky.ts', `${MARK_R3}\nconst q = await h.getInteractiveProject(sid);\n`);
+    c.set('services/sneaky.ts', `${MARK_R3}\nconst q = await h.getInteractiveProject();\n`);
     const r = auditProjectScope(c, CLEAN_PIN, 0, 3);
     expect(r.violations.some((v) => v.includes('rung-3 PIN BROKEN in services/sneaky.ts'))).toBe(
       true
@@ -272,8 +281,8 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
   test('MUTATION 5: a corpus whose ONLY occurrences are in COMMENTS is RED (prose ≠ coverage)', () => {
     const c = corpusOf({
       'docs/note.ts':
-        '/**\n * We resolve via projectHandler.getCurrentProjectId(sessionId) here.\n */\n' +
-        '// and getInteractiveProjectId(sid) is the human path\n',
+        '/**\n * We resolve via projectHandler.getCurrentProjectId() here.\n */\n' +
+        '// and getInteractiveProjectId() is the human path\n',
     });
     const r = auditProjectScope(c, {}, 0, 0);
     // Nothing in CODE ⇒ zero sites ⇒ the self-check fires. A text-only match would have
@@ -285,7 +294,7 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
   test('MUTATION 6: an AMBIGUOUS marker block (two classes) is RED', () => {
     const c = corpusOf({
       'routes/amb.ts':
-        `${MARK_EFF}\n${MARK_R3}\nconst p = await projectHandler.getCurrentProjectId(sid);\n`,
+        `${MARK_EFF}\n${MARK_R3}\nconst p = await projectHandler.getCurrentProjectId();\n`,
     });
     const r = auditProjectScope(c, {}, 0, 1);
     expect(r.violations.some((v) => v.includes('AMBIGUOUS'))).toBe(true);
@@ -293,7 +302,7 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
 
   test('MUTATION 7: a bare class label with no REASON does not classify (marker needs a why)', () => {
     const c = corpusOf({
-      'routes/lazy.ts': '// PROJECT-SCOPE: effective\nconst p = await h.getCurrentProjectId(s);\n',
+      'routes/lazy.ts': '// PROJECT-SCOPE: effective\nconst p = await h.getCurrentProjectId();\n',
     });
     const r = auditProjectScope(c, {}, 0, 1);
     expect(r.violations.some((v) => v.includes('UNCLASSIFIED'))).toBe(true);
@@ -303,7 +312,7 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
     const c = corpusOf({
       'services/shadow.ts':
         '/** PROJECT-SCOPE: accessor-definition — a second copy of the accessor. */\n' +
-        'async getCurrentProjectId(sid) { return null; }\n',
+        'async getCurrentProjectId() { return null; }\n',
     });
     const r = auditProjectScope(c, {}, 1, 1);
     expect(r.violations.some((v) => v.includes('ACCESSOR DEFINED OUTSIDE'))).toBe(true);
@@ -321,14 +330,14 @@ describe('PART B — the guard’s own self-checks are mutation-probed', () => {
   test('the marker cannot be smuggled in from ABOVE an unrelated statement', () => {
     const c = corpusOf({
       'routes/gap.ts':
-        `${MARK_EFF}\nconst unrelated = 1;\nconst p = await h.getCurrentProjectId(sid);\n`,
+        `${MARK_EFF}\nconst unrelated = 1;\nconst p = await h.getCurrentProjectId();\n`,
     });
     const r = auditProjectScope(c, {}, 0, 1);
     expect(r.violations.some((v) => v.includes('UNCLASSIFIED'))).toBe(true);
   });
 
   test('blankComments does not treat `//` inside a string literal as a comment', () => {
-    const blanked = blankComments(`const u = 'http://x'; const p = h.getCurrentProjectId(s);\n`);
+    const blanked = blankComments(`const u = 'http://x'; const p = h.getCurrentProjectId();\n`);
     expect(blanked).toContain('getCurrentProjectId');
   });
 });
@@ -356,13 +365,17 @@ const CALL_ACTOR = 'choke-point-test';
 
 async function call(tool: string, args: any, conn: string, binding?: string): Promise<any> {
   return routeExecutor(tool, validateToolArguments(tool, args), {
-    connectionId: conn,
+    ...principalCtx(conn, CALL_ACTOR),
     projectBinding: binding,
-    actor: CALL_ACTOR,
   });
 }
 
+/** The interactive project the principal behind `conn` holds, read inside the scope a request has. */
+const interactiveOf = (conn: string) =>
+  inCtxScope(principalCtx(conn, CALL_ACTOR), () => projectHandler.getInteractiveProjectId());
+
 beforeAll(async () => {
+  await ensureTestPrincipal();
   boundId = (
     await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'bound') RETURNING id`, [
       BOUND_PROJECT,
@@ -402,7 +415,7 @@ async function connectionWithRung3OnTheWrongProject(label: string): Promise<stri
   const conn = `${label}-${STAMP}`;
   await call('project_switch', { project: OTHER_PROJECT }, conn);
   // PRE-CONDITION, asserted rather than assumed: rung 3 really is on the other project.
-  expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+  expect(await interactiveOf(conn)).toBe(otherId);
   return conn;
 }
 
@@ -499,7 +512,7 @@ describe('PART C — every surface a bound client can ask agrees with where its 
     expect(current.structuredContent.project.id).toBe(boundId);
     expect(current.structuredContent.bindingOrigin).toBe('env');
     // rung 3 is untouched by the binding — it still holds what project_switch set.
-    expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+    expect(await interactiveOf(conn)).toBe(otherId);
     ActiveSessionStore.clear(conn);
   });
 
@@ -562,7 +575,7 @@ describe('PART D — the two FUNCTIONAL bugs: the branch position round-trip und
     // the first. It silently went stale the moment position keying started scoping the
     // connection identity by actor, and reported a FUNCTIONAL bug in a product that was
     // fine. Compose it from the single source instead.
-    const sessionKey = composePositionKey({ connectionId: conn, actor: CALL_ACTOR });
+    const sessionKey = composePositionKey({ connectionId: conn, actor: CALL_ACTOR, principalId: await ensureTestPrincipal() });
 
     // 1. WHICH SLOT the durable row went into — read at the store, so the assertion
     //    observes the project key itself rather than trusting the tool that wrote it.
@@ -570,9 +583,8 @@ describe('PART D — the two FUNCTIONAL bugs: the branch position round-trip und
     expect(await readPosition(otherId, sessionKey)).toBeNull();
 
     // 2. Re-establish rung 3 on the wrong project so the differential below is deterministic.
-    projectHandler.clearSessionCache();
     await call('project_switch', { project: OTHER_PROJECT }, conn);
-    expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+    expect(await interactiveOf(conn)).toBe(otherId);
 
     // 2a. UNBOUND on the same connection reads the position keyed by rung 3 → finds nothing
     //     (the wrong-slot read, reproduced deliberately).
@@ -605,53 +617,10 @@ describe('PART E — the connect-time instructions string names the BOUND projec
 
     // UNBOUND control: the same connection with no binding still gets the rung-3 project, so
     // this test is measuring the binding and not just "the string contains a project name".
-    const unbound = await runWithProjectScope({ connectionId: conn }, () =>
-      resolveInstructions(conn)
-    );
+    const unbound = await inCtxScope(principalCtx(conn, CALL_ACTOR), () => resolveInstructions(conn));
     expect(unbound).toContain(OTHER_PROJECT);
 
     ActiveSessionStore.clear(conn);
-  });
-
-  /**
-   * THE SIDE EFFECT, which is the part the binding short-circuit exists for.
-   *
-   * `initializeSession` AUTO-SELECTS `metadata.is_primary` and WRITES it into the connection's
-   * rung-3 state, so merely RENDERING the connect hint used to pin a project onto a fresh
-   * connection. This must be measured on a connection that has NEVER switched — on one that
-   * HAS, `initializeSession` takes its "respect the manual override" branch and mutates
-   * nothing, so the assertion would pass for the wrong reason (measured: with the
-   * short-circuit removed, a switched connection's rung 3 is still untouched).
-   */
-  test('rendering the hint for a bound client does NOT pin anything into rung 3', async () => {
-    const fresh = `connect-fresh-${STAMP}`;
-    // A primary project must exist for initializeSession to have something to auto-pin,
-    // otherwise this test could pass simply because there was nothing to select.
-    await db.query(`UPDATE projects SET metadata = '{"is_primary": true}'::jsonb WHERE id = $1`, [
-      otherId,
-    ]);
-    try {
-      expect(await projectHandler.getInteractiveProjectId(fresh)).toBeNull();
-
-      const bound = await runWithProjectScope(
-        { connectionId: fresh, projectBinding: BOUND_PROJECT },
-        () => resolveInstructions(fresh)
-      );
-      expect(bound).toContain(BOUND_PROJECT);
-
-      // The bound client's rung-3 slot is still EMPTY — the binding did not write to it.
-      expect(await projectHandler.getInteractiveProjectId(fresh)).toBeNull();
-
-      // CONTROL, so this is not a claim about "nothing ever pins": the SAME call with no
-      // binding does pin the primary project, which is the behaviour the short-circuit skips.
-      const unboundConn = `connect-fresh-unbound-${STAMP}`;
-      await runWithProjectScope({ connectionId: unboundConn }, () =>
-        resolveInstructions(unboundConn)
-      );
-      expect(await projectHandler.getInteractiveProjectId(unboundConn)).toBe(otherId);
-    } finally {
-      await db.query(`UPDATE projects SET metadata = '{}'::jsonb WHERE id = $1`, [otherId]);
-    }
   });
 });
 
@@ -686,7 +655,6 @@ describe('PART F — a real initialize over the transport carries the BOUND proj
       `127.0.0.1:${testPort},localhost:${testPort},127.0.0.1,localhost`
     );
     vi.stubEnv('MANDREL_AIDIS_MCP_PORT', String(testPort));
-    vi.stubEnv('AIDIS_PORT_REGISTRY', runScopedTmpPath('mandrel-chokepoint-port-registry.json'));
     vi.stubEnv('AIDIS_SKIP_BACKGROUND', 'true');
     vi.stubEnv('AIDIS_SKIP_STDIO', 'true');
 
@@ -735,7 +703,7 @@ describe('PART F — a real initialize over the transport carries the BOUND proj
     // Put rung 3 on the WRONG project first, so falling through to it is a REAL failure mode
     // rather than a coin toss between two projects that were never distinguished.
     await call('project_switch', { project: OTHER_PROJECT }, conn);
-    expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+    expect(await interactiveOf(conn)).toBe(otherId);
 
     const bound = await instructionsFor({
       'X-Connection-ID': conn,
@@ -752,7 +720,7 @@ describe('PART F — a real initialize over the transport carries the BOUND proj
 
     // CONTROL on the same connection, same transport, no binding header: it names rung 3.
     // Without this the assertion above could be satisfied by any string mentioning a project.
-    const unbound = await instructionsFor({ 'X-Connection-ID': conn });
+    const unbound = await instructionsFor({ 'X-Connection-ID': conn, 'X-Actor-ID': CALL_ACTOR });
     expect(unbound).toContain(OTHER_PROJECT);
     expect(unbound).not.toContain(BOUND_PROJECT);
     // The unbound advice is unchanged — the caveat is added FOR the bound client, not by
@@ -767,7 +735,7 @@ describe('PART F — a real initialize over the transport carries the BOUND proj
  * PART G — the WRITE ECHO, the surface that reports a write back to the client that made it.
  * (Reviewer nit N5.)
  *
- * `buildWriteEcho` decided "was this a DEFAULT target?" from `getSessionInfo().manualOverride`
+ * `buildWriteEcho` decided "was this a DEFAULT target?" from the retired manual-override flag
  * — a flag a BINDING never sets, because a binding deliberately does not touch rung 3. So on
  * any path where the route did not pass `explicit`, a bound client's write was labelled
  * "⚠️ default project (not switched this session); project_switch if this is wrong": a surface
@@ -815,7 +783,7 @@ describe('PART G — the write echo reports a bound write as BOUND, never as "de
 
     const line = await runWithProjectScope(
       { connectionId: conn, projectBinding: BOUND_PROJECT },
-      () => buildWriteEcho(boundId, conn, /* explicit */ false)
+      () => buildWriteEcho(boundId, /* explicit */ false)
     );
     expect(line).toContain(BOUND_PROJECT);
     expect(line).toContain(BOUND_PROJECT_HINT);
@@ -828,7 +796,7 @@ describe('PART G — the write echo reports a bound write as BOUND, never as "de
     // wrong reason.
     const neverSwitched = `echo-latent-fresh-${STAMP}`;
     const unbound = await runWithProjectScope({ connectionId: neverSwitched }, () =>
-      buildWriteEcho(otherId, neverSwitched, /* explicit */ false)
+      buildWriteEcho(otherId, /* explicit */ false)
     );
     expect(unbound).toContain(OTHER_PROJECT);
     expect(unbound).toContain(DEFAULT_PROJECT_HINT);

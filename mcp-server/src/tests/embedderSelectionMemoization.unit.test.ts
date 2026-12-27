@@ -34,7 +34,7 @@
 import { describe, test, expect, afterAll } from 'vitest';
 
 // STATIC import, deliberately: this is the import that USED to poison the value. Whatever
-// the suite's ambient MANDREL_EMBEDDER is (the CI gate pins minilm), it is captured here — and
+// the suite's ambient MANDREL_EMBEDDER is (the CI harness still pins minilm; the code default is gemma), it is captured here — and
 // every assertion below must hold regardless.
 import {
   activeEmbedderKey,
@@ -117,18 +117,18 @@ describe('embedder selection reads the environment at point of use', () => {
   // A memoizing implementation and a correct one agree on the happy values and disagree
   // here, because these are the ones that take the FALLBACK branch.
 
-  test('ABSENT (unset) selects minilm at point of use, not a stale snapshot', () => {
+  test('ABSENT (unset) selects gemma at point of use, not a stale snapshot', () => {
     withEmbedder(undefined, () => {
       expect(process.env.MANDREL_EMBEDDER).toBeUndefined();
-      expect(activeEmbedderKey()).toBe('minilm');
-      expect(activeEmbeddingColumn()).toBe(embedders().minilm.column);
+      expect(activeEmbedderKey()).toBe('gemma');
+      expect(activeEmbeddingColumn()).toBe(embedders().gemma.column);
     });
   });
 
-  test('EMPTY string selects minilm (envStr treats "" as unset)', () => {
+  test('EMPTY string selects gemma (envStr treats "" as unset)', () => {
     withEmbedder('', () => {
-      expect(activeEmbedderKey()).toBe('minilm');
-      expect(activeEmbeddingColumn()).toBe(embedders().minilm.column);
+      expect(activeEmbedderKey()).toBe('gemma');
+      expect(activeEmbeddingColumn()).toBe(embedders().gemma.column);
     });
   });
 

@@ -21,16 +21,30 @@
  */
 
 import { z } from 'zod';
+import { receivedTypeName } from './zodIntrospect.js';
+
+type Issue = z.core.$ZodIssue;
+
+/** Read the caller's value at an issue path (zod 4 issues carry no `received`). */
+function valueAtPath(root: unknown, path: ReadonlyArray<PropertyKey>): unknown {
+  let cur: any = root;
+  for (const key of path) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = cur[key as any];
+  }
+  return cur;
+}
+
 
 /** A placeholder value used to build a corrected-call EXAMPLE for a field. */
-function exampleValueForIssue(issue: z.ZodIssue): unknown {
+function exampleValueForIssue(issue: Issue): unknown {
   // Enum / union-of-literals → first allowed value (the most useful, copy-pasteable hint).
-  if (issue.code === z.ZodIssueCode.invalid_enum_value) {
-    const opts = (issue as z.ZodInvalidEnumValueIssue).options;
+  if (issue.code === 'invalid_value') {
+    const opts = (issue as z.core.$ZodIssueInvalidValue).values;
     if (Array.isArray(opts) && opts.length > 0) return opts[0];
   }
-  if (issue.code === z.ZodIssueCode.invalid_type) {
-    const expected = (issue as z.ZodInvalidTypeIssue).expected;
+  if (issue.code === 'invalid_type') {
+    const expected = (issue as z.core.$ZodIssueInvalidType).expected;
     switch (expected) {
       case 'string':
         return 'value';
@@ -59,20 +73,23 @@ function exampleValueForIssue(issue: z.ZodIssue): unknown {
  * only carries the BAD keys, so this context has to be supplied by the caller.
  */
 function describeIssue(
-  issue: z.ZodIssue,
+  issue: Issue,
   requiredParams?: readonly string[],
+  input?: unknown,
 ): { field: string; line: string } {
   const field = issue.path.length > 0 ? issue.path.join('.') : '(root)';
 
   switch (issue.code) {
-    case z.ZodIssueCode.invalid_enum_value: {
-      const enumIssue = issue as z.ZodInvalidEnumValueIssue;
-      const opts = enumIssue.options;
-      const received = enumIssue.received;
+    case 'invalid_value': {
+      const enumIssue = issue as z.core.$ZodIssueInvalidValue;
+      const opts = enumIssue.values;
+      // zod 4 issues carry no `received`: read the caller's value back off the input by path.
+      const received = valueAtPath(input, issue.path);
       // A schema-supplied errorMap (e.g. config/contextTypes.ts) carries a HINT the caller
       // needs beyond the allowed list. Detect "custom" structurally — compare against what
       // zod's own default map would have said for this exact issue — never by matching text.
-      const defaultMessage = z.defaultErrorMap(enumIssue, { data: received, defaultError: '' }).message;
+      const localized = z.core.config().localeError?.(enumIssue as any) as unknown;
+      const defaultMessage = typeof localized === 'string' ? localized : (localized as { message?: string } | undefined)?.message;
       const hint = enumIssue.message && enumIssue.message !== defaultMessage ? ` ${enumIssue.message}` : '';
       return {
         field,
@@ -81,18 +98,19 @@ function describeIssue(
           `Allowed values: ${opts.map((o) => JSON.stringify(o)).join(', ')}.${hint}`,
       };
     }
-    case z.ZodIssueCode.invalid_type: {
-      const it = issue as z.ZodInvalidTypeIssue;
-      if (it.received === 'undefined') {
+    case 'invalid_type': {
+      const it = issue as z.core.$ZodIssueInvalidType;
+      const got = receivedTypeName(valueAtPath(input, issue.path));
+      if (got === 'undefined') {
         return { field, line: `'${field}' is required (expected ${it.expected}) but was missing.` };
       }
       return {
         field,
-        line: `'${field}' must be a ${it.expected} (got ${it.received}).`,
+        line: `'${field}' must be a ${it.expected} (got ${got}).`,
       };
     }
-    case z.ZodIssueCode.unrecognized_keys: {
-      const keys = (issue as z.ZodUnrecognizedKeysIssue).keys;
+    case 'unrecognized_keys': {
+      const keys = (issue as z.core.$ZodIssueUnrecognizedKeys).keys;
       // Mirror the invalid_enum_value branch (which lists the ALLOWED values inline): name the
       // params that ARE required, so a wrong guess self-corrects in ONE retry instead of forcing
       // a discover round-trip (a past incident — fix the class: the strict-key error was the ONE
@@ -110,25 +128,25 @@ function describeIssue(
           `(a typo or a param from a different tool is the usual cause).`,
       };
     }
-    case z.ZodIssueCode.too_small: {
-      const ts = issue as z.ZodTooSmallIssue;
-      const what = ts.type === 'string' ? 'characters' : ts.type === 'array' ? 'items' : '';
+    case 'too_small': {
+      const ts = issue as z.core.$ZodIssueTooSmall;
+      const what = ts.origin === 'string' ? 'characters' : ts.origin === 'array' ? 'items' : '';
       return {
         field,
         line: `'${field}' is too small (minimum ${ts.minimum}${what ? ' ' + what : ''}).`,
       };
     }
-    case z.ZodIssueCode.too_big: {
-      const tb = issue as z.ZodTooBigIssue;
-      const what = tb.type === 'string' ? 'characters' : tb.type === 'array' ? 'items' : '';
+    case 'too_big': {
+      const tb = issue as z.core.$ZodIssueTooBig;
+      const what = tb.origin === 'string' ? 'characters' : tb.origin === 'array' ? 'items' : '';
       return {
         field,
         line: `'${field}' is too big (maximum ${tb.maximum}${what ? ' ' + what : ''}).`,
       };
     }
-    case z.ZodIssueCode.invalid_string: {
-      const is = issue as z.ZodInvalidStringIssue;
-      if (is.validation === 'uuid') {
+    case 'invalid_format': {
+      const is = issue as z.core.$ZodIssueInvalidStringFormat;
+      if (is.format === 'uuid' || is.format === 'guid') {
         return {
           field,
           line:
@@ -136,9 +154,9 @@ function describeIssue(
             `to look up the record and copy its full id.`,
         };
       }
-      return { field, line: `'${field}' is not a valid ${String(is.validation)}.` };
+      return { field, line: `'${field}' is not a valid ${String(is.format)}.` };
     }
-    case z.ZodIssueCode.custom: {
+    case 'custom': {
       // .refine() failures already carry an actionable, hand-written message. When the
       // refine targets a SPECIFIC field (path is non-empty, e.g. the uuid-or-short-id
       // validator on 'taskId'/'decisionId'), prefix the field name so the message names
@@ -167,17 +185,18 @@ export function formatZodErrorMessage(
   toolName: string,
   error: z.ZodError,
   requiredParams?: readonly string[],
+  input?: unknown,
 ): string {
-  const described = error.issues.map((issue) => describeIssue(issue, requiredParams));
+  const described = error.issues.map((issue) => describeIssue(issue, requiredParams, input));
   const summary = described.map((d) => d.line).join('; ');
 
   // Build a corrected-call EXAMPLE from the first issue that has a buildable value.
   let example = '';
   const firstFixable = error.issues.find(
     (i) =>
-      i.code === z.ZodIssueCode.invalid_enum_value ||
-      i.code === z.ZodIssueCode.invalid_type ||
-      i.code === z.ZodIssueCode.invalid_string,
+      i.code === 'invalid_value' ||
+      i.code === 'invalid_type' ||
+      i.code === 'invalid_format',
   );
   if (firstFixable && firstFixable.path.length > 0) {
     const field = firstFixable.path.join('.');

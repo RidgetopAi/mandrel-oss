@@ -161,6 +161,23 @@ export const projectSchemas = {
     required: ['sessions', 'total']
   },
 
+  LatestSessionResponse: {
+    type: 'object',
+    properties: {
+      session: {
+        type: 'object',
+        nullable: true,
+        properties: {
+          project_id: { type: 'string', format: 'uuid' },
+          project_name: { type: 'string' },
+          started_at: { type: 'string', format: 'date-time', nullable: true }
+        },
+        required: ['project_id', 'project_name']
+      }
+    },
+    required: ['session']
+  },
+
   ProjectStats: {
     type: 'object',
     properties: {

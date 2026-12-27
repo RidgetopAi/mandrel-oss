@@ -35,88 +35,16 @@ import {
   ACTOR_RESERVED_DELIMITER_REPLACEMENT,
   compositeActorEnabled,
 } from './actorIdentityConfig.js';
+import {
+  ACTOR_ANONYMOUS,
+  ACTOR_PREFIX_RULES,
+  BUILTIN_ACTOR_KINDS,
+  normalizeActor as normalizeActorShared,
+  type ActorKind,
+} from '@mandrel/contracts';
 
-/** The three principal kinds an actor can classify to. */
-export type ActorKind = 'human' | 'agent' | 'automation';
-
-/**
- * The flagged fallback actor stamped when NO actor is derivable (transition only). It is
- * COUNTED (sessions_created_anonymous_actor) so coverage is measurable before Phase 2
- * depends on actor resolution.
- *
- * Classifies as 'agent' (an earlier decision / ref:session-boundary). It USED to be
- * 'automation', on the reasoning that "header-less callers — curl, scripts, un-configured
- * clients — are overwhelmingly non-interactive". That reasoning is TRUE ON OUR BOX and FALSE
- * ON A CUSTOMER TENANT, where `anonymous` IS the customer's own agent doing interactive work:
- * same code, opposite population. The consequence of getting it wrong is real — 'automation'
- * triggers the same-UTC-day rollover (resolveSession.ts step (c)), so every unconfigured
- * customer's session SPLIT at 00:00 UTC (8pm EST) mid-work.
- *
- * THE PRINCIPLE: INTERACTIVE IS THE DEFAULT; AUTOMATION IS THE ENUMERATED OPT-IN. Machinery
- * declares itself — tick/deploy-smoke/cron are enumerated below, and a tenant can enumerate
- * its own via MANDREL_ACTOR_REGISTRY_EXTRA="theirbot:automation". A caller that declares
- * nothing gets the interactive (non-day-rolling) boundary, which is the safe default: the
- * failure mode of wrongly treating machinery as interactive is a slightly long-lived session;
- * the failure mode of wrongly treating a human's agent as machinery is a severed session.
- *
- * 'agent' rather than 'human' because a header-less MCP client is SOMEBODY'S AGENT, and it
- * agrees with resolveDefaultKind()'s existing 'agent' default for unknown actors — so the
- * anonymous path and the unknown-actor path classify the SAME way instead of drifting apart
- * (one rule, not two copies that diverge).
- */
-export const ACTOR_ANONYMOUS = 'anonymous';
-
-/**
- * The built-in actor → kind map. Values (keys) are ALREADY normalized (normalizeActor is
- * idempotent on them). First-party principals only; unknown actors fall to the pattern
- * rules then the default in classifyActor().
- *
- * EXPORTED (additively) because it is the ONE enumeration of first-party principals and a
- * second service now needs to name it as its source rather than invent a list. The Command
- * backend cannot `import` it — the two are separate services with no shared package, and
- * `mandrel-command/backend/Dockerfile` copies only `backend/` into the runtime image, so
- * this file does not exist at that process's runtime. Its mirror is therefore pinned to
- * THIS declaration by a drift guard that reads this file off disk
- * (`mandrel-command/backend/src/__tests__/actorRegistryDrift.test.ts`).
- */
-export const BUILTIN_ACTOR_KINDS: Record<string, ActorKind> = {
-  // Humans — arrive via the authenticated Command UI / interactive clients.
-  operator: 'human',
-  carol: 'human',
-  // Agents — the Riverbend specialist roster (builder-<id8> handled by prefix rule below).
-  coordinator: 'agent',
-  reviewer: 'agent',
-  researcher: 'agent',
-  'ops-bot': 'agent',
-  auditor: 'agent',
-  builder: 'agent',
-  // The header-less fallback: somebody's agent until it declares otherwise (see ACTOR_ANONYMOUS
-  // above). Interactive is the DEFAULT — deliberately NOT in the automation block below, so it
-  // does NOT get the same-UTC-day rollover.
-  [ACTOR_ANONYMOUS]: 'agent',
-  // Automation — non-interactive machinery, ENUMERATED (the opt-in). These KEEP the same-UTC-day
-  // rollover: they run hourly and never go idle long enough for the idle closer to fire, so the
-  // day-roll is their only session boundary. Do not "simplify" it away.
-  tick: 'automation',
-  'deploy-smoke': 'automation',
-  cron: 'automation',
-  // The alert sink that drains the coordinator's notification queue. Registered 2026-08-10:
-  // it was the LARGEST unregistered token consumer on prod (35.4M of 30d
-  // tokens, 43.6%) and classified to the DEFAULT kind rather than to automation, so the
-  // Analytics user-vs-automation split counted the single biggest machine as unknown.
-  'coordinator-alert-sink': 'automation',
-};
-
-/**
- * Prefix rules for parametric actor families (checked after an exact registry hit).
- * e.g. `builder-<id>` → agent. Ordered; first match wins.
- *
- * Exported for the same reason as BUILTIN_ACTOR_KINDS above — see that note.
- */
-export const ACTOR_PREFIX_RULES: ReadonlyArray<{ prefix: string; kind: ActorKind }> = [
-  { prefix: 'builder-', kind: 'agent' },
-  { prefix: 'reviewer-', kind: 'agent' },
-];
+export type { ActorKind };
+export { ACTOR_ANONYMOUS, BUILTIN_ACTOR_KINDS, ACTOR_PREFIX_RULES };
 
 /**
  * The default kind for an actor that matches neither the registry nor a prefix rule.
@@ -145,14 +73,24 @@ function resolveDefaultKind(): ActorKind {
  * DECLARED SEGMENT only, before composition — that is sanitizeDeclaredActor() below.
  */
 export function normalizeActor(input?: string | null): string | null {
-  if (input === undefined || input === null) return null;
-  const normalized = String(input)
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return normalized === '' ? null : normalized;
+  return normalizeActorShared(input);
+}
+
+/**
+ * The actor AS DECLARED, for DISPLAY / link-building only.
+ *
+ * Identity uses normalizeActor() (lowercased). A link into an external system needs the id as
+ * the client sent it (Amp thread ids start `T-`), so the lifecycle service records the trimmed
+ * raw string beside the key. It is kept ONLY when it normalizes to exactly the stamped `key`
+ * (so it can never disagree with the identity it decorates — e.g. a composite or a value the
+ * stamp path rewrote returns null rather than a misleading label), and only when it differs
+ * from the key (nothing to preserve otherwise). Returns null otherwise. Never used for keying.
+ */
+export function declaredActorForDisplay(raw: string | null | undefined, key: string | null | undefined): string | null {
+  if (raw === undefined || raw === null || !key) return null;
+  const trimmed = String(raw).trim();
+  if (trimmed === '' || trimmed === key) return null;
+  return normalizeActor(trimmed) === key ? trimmed : null;
 }
 
 /**

@@ -34,6 +34,7 @@ vi.mock('../api', () => ({
       getResumeThread: vi.fn(),
       getBranches: vi.fn(async () => ({ branches: [], total: 0, cap: 30 })),
       getWhy: vi.fn(),
+      getTrunk: vi.fn(),
     },
   },
 }));
@@ -66,6 +67,8 @@ const PROJECT_B = 'bbbbbbbb-2222-4222-8222-222222222222';
 import TreeWalker from './TreeWalker';
 import { api } from '../api';
 import { VIEW_REGISTRY } from './treewalker/config';
+import { buildNavHref } from '../utils/navIdLinkify';
+import { mapFixture, MAP_FIXTURE_IDS } from './treewalker/mapBranches.fixture';
 
 const mockApi = api as unknown as {
   treewalker: { getThread: ReturnType<typeof vi.fn>; getResumeThread: ReturnType<typeof vi.fn>; getWhy: ReturnType<typeof vi.fn> };
@@ -87,6 +90,7 @@ const SAMPLE: ThreadGraph = {
   trunkAnchorId: TRUNK_HEAD,
   memberTotal: 2,
   truncated: false,
+  workedHere: [],
   nodes: [
     { id: 'b0000000-0000-4000-8000-000000000002', kind: 'task', title: 'command-redesign', trust: 'ok', isSpine: true, createdAt: '2026-10-24T15:00:00.000Z', inBranch: true, status: 'in_progress' },
     { id: 'a0000000-0000-4000-8000-000000000001', kind: 'handoff', title: '★ Handoff resume', trust: 'unproven', isCurrent: true, createdAt: '2026-10-25T15:00:00.000Z', inBranch: true },
@@ -104,6 +108,7 @@ const EMPTY: ThreadGraph = {
   trunkAnchorId: null,
   memberTotal: 0,
   truncated: false,
+  workedHere: [],
 };
 
 let container: HTMLDivElement;
@@ -296,13 +301,12 @@ describe('TreeWalker — branch selector in the compact header', () => {
   const branch = (spineId: string, name: string, members: number, named = true) => ({
     spineId, spineType: 'task', name, named, members, lastActiveAt: '2026-08-13T00:00:00Z', open: false, isTopLevel: true, sectionCount: 0,
   });
-  const select = () => container.querySelector<HTMLSelectElement>('[data-testid="tw-branch-select"]')!;
-  const choose = (value: string) => {
-    const el = select();
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, value);
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+  const select = () => container.querySelector<HTMLButtonElement>('[data-testid="tw-branch-select"]')!;
+  const openPanel = () => act(() => select().click());
+  const choose = (spineId: string) => {
+    if (!container.querySelector('[data-testid="tw-branch-panel"]')) openPanel();
+    const row = container.querySelector(`[data-testid="tw-branch-row"][data-spine-id="${spineId}"]`)!;
+    act(() => (row.querySelector('[data-testid="tw-branch-name"]') as HTMLElement).click());
   };
 
   it('lists every served branch with its member count, in served order; choosing one re-anchors', async () => {
@@ -315,8 +319,10 @@ describe('TreeWalker — branch selector in the compact header', () => {
     });
     mount(<TreeWalker />);
     await flush();
-    const opts = Array.from(select().querySelectorAll('option')).filter((o) => o.value);
-    expect(opts.map((o) => o.textContent)).toEqual(['phase2-derived-tiers · 7', 'older-branch · 2']);
+    openPanel();
+    const rows = Array.from(container.querySelectorAll('[data-testid="tw-branch-row"]'));
+    expect(rows.map((r) => r.querySelector('[data-testid="tw-branch-name"]')!.textContent)).toEqual(['phase2-derived-tiers', 'older-branch']);
+    expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining('7'), expect.stringContaining('2')]);
     // Not capped → no N of M notice.
     expect(container.querySelector('[data-testid="tw-branches-count"]')).toBeNull();
 
@@ -334,13 +340,13 @@ describe('TreeWalker — branch selector in the compact header', () => {
     expect(container.querySelector('[data-testid="tw-branches-count"]')?.textContent).toBe('1 of 41 branches');
   });
 
-  it('with no branches the selector is inert and says so', async () => {
+  it('with no branches the panel says so', async () => {
     mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
     mockApi.treewalker.getBranches.mockResolvedValue({ branches: [], total: 0, cap: 30, sinceDays: 45, unbranched: { unbranched: 0, total: 0, windowDays: 60 } });
     mount(<TreeWalker />);
     await flush();
-    expect(select().disabled).toBe(true);
-    expect(select().textContent).toMatch(/no branches yet/i);
+    openPanel();
+    expect(container.querySelector('[data-testid="tw-branch-panel"]')!.textContent).toMatch(/no branches yet/i);
   });
 });
 
@@ -449,6 +455,43 @@ describe('TreeWalker — the Why tab', () => {
   };
   const url = `/treewalker?view=why&record=${WHY.record.id}`;
 
+  describe('walk back / walk forward', () => {
+    const B = { id: 'f1000000-0000-4000-8000-0000000000b1', kind: 'context', title: 'Prev B', createdAt: '2026-10-24T10:00:00.000Z', trust: 'ok' };
+    const D = { id: 'f1000000-0000-4000-8000-0000000000d1', kind: 'context', title: 'Next D', createdAt: '2026-10-26T10:00:00.000Z', trust: 'ok' };
+    const open = async (walk: unknown) => {
+      mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getWhy.mockResolvedValue({ ...WHY, walk });
+      mount(<TreeWalker />, url);
+      await flush();
+    };
+    const q = (t: string) => container.querySelector(`[data-testid="${t}"]`) as HTMLElement | null;
+
+    it('links Walk back to prev and Walk forward to next, and renders "3 of 5"', async () => {
+      await open({ prev: B, next: D, position: 3, total: 5 });
+      const back = q('tw-why-walk-back') as HTMLAnchorElement;
+      const fwd = q('tw-why-walk-forward') as HTMLAnchorElement;
+      expect(back.getAttribute('href')).toContain(`record=${B.id}`);
+      expect(back.getAttribute('href')).toContain('view=why');
+      expect(fwd.getAttribute('href')).toContain(`record=${D.id}`);
+      expect(q('tw-why-walk-pos')!.textContent).toContain('3 of 5');
+      expect(q('tw-why-walk-pos')!.textContent).toContain('command-redesign');
+    });
+
+    it('disables Walk back at the first record: aria-disabled and no href', async () => {
+      await open({ prev: null, next: D, position: 1, total: 5 });
+      const back = q('tw-why-walk-back')!;
+      expect(back.getAttribute('aria-disabled')).toBe('true');
+      expect(back.hasAttribute('href')).toBe(false);
+      expect(q('tw-why-walk-forward')!.getAttribute('href')).toContain(`record=${D.id}`);
+    });
+
+    it('renders no step bar when walk is null', async () => {
+      await open(null);
+      expect(q('tw-why-walk')).toBeNull();
+      expect(q('tw-why-because')).not.toBeNull();
+    });
+  });
+
   it('opens Why for the record in the URL, scoped to the page project', async () => {
     mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
     mockApi.treewalker.getWhy.mockResolvedValue(WHY);
@@ -479,6 +522,35 @@ describe('TreeWalker — the Why tab', () => {
     expect(container.textContent).toContain('not by an edge');
   });
 
+  it("the 'This record' card links to the record itself (/r/<id>), named by its title", async () => {
+    mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+    mockApi.treewalker.getWhy.mockResolvedValue(WHY);
+    mount(<TreeWalker />, url);
+    await flush();
+    const card = container.querySelector('[data-testid="tw-why-record"]')!;
+    const link = card.querySelector('[data-testid="tw-why-open-record"]') as HTMLAnchorElement;
+    expect(link.tagName).toBe('A');
+    expect(link.getAttribute('href')).toBe(buildNavHref(WHY.record.id));
+    expect(link.textContent).toContain(WHY.record.title);
+  });
+
+  it('cause, spawned and series entries still link to Why, not to the record route', async () => {
+    mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+    mockApi.treewalker.getWhy.mockResolvedValue(WHY);
+    mount(<TreeWalker />, url);
+    await flush();
+    for (const sel of ['[data-testid="tw-why-because"]', '[data-testid="tw-why-spawned"]', '[data-testid="tw-why-series"]']) {
+      const links = Array.from(container.querySelectorAll(`${sel} a`)) as HTMLAnchorElement[];
+      expect(links.length).toBeGreaterThan(0);
+      for (const a of links) {
+        if (sel.includes('because') && a.getAttribute('data-testid') === 'tw-why-branch') continue;
+        expect(a.getAttribute('href')).toContain('view=why');
+        expect(a.getAttribute('href')).toContain('record=');
+        expect(a.getAttribute('href')).not.toContain('/r/');
+      }
+    }
+  });
+
   it('the branch link returns to Story on that branch', async () => {
     mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
     mockApi.treewalker.getWhy.mockResolvedValue(WHY);
@@ -497,5 +569,131 @@ describe('TreeWalker — the Why tab', () => {
     await flush();
     expect(container.querySelector('[data-testid="tw-why"]')!.textContent).toContain('Pick a record in Story');
     expect(mockApi.treewalker.getWhy).not.toHaveBeenCalled();
+  });
+  describe('no record picked: the branch spine is explained (anchor fallback)', () => {
+    const SPINE = 'b0000000-0000-4000-8000-000000000002';
+    const OTHER_SPINE = 'c0000000-0000-4000-8000-000000000003';
+    const REC = 'a0000000-0000-4000-8000-000000000001';
+
+    it('view=why&anchor=<spine> with no record reads Why for the spine and renders it', async () => {
+      mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getWhy.mockReset();
+      mockApi.treewalker.getWhy.mockResolvedValue(WHY);
+      mount(<TreeWalker />, `/treewalker?view=why&anchor=${SPINE}`);
+      await flush();
+      expect(mockApi.treewalker.getWhy.mock.calls[0][0]).toBe(SPINE);
+      expect(container.querySelector('[data-testid="tw-why-because"]')).not.toBeNull();
+      expect(container.textContent).not.toContain('Pick a record in Story');
+    });
+
+    it('an explicit record wins over the anchor; neither set shows the empty state', async () => {
+      mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getWhy.mockReset();
+      mockApi.treewalker.getWhy.mockResolvedValue(WHY);
+      mount(<TreeWalker />, `/treewalker?view=why&anchor=${SPINE}&record=${REC}`);
+      await flush();
+      expect(mockApi.treewalker.getWhy.mock.calls.map((c) => c[0])).toEqual([REC]);
+      act(() => root.unmount());
+      container.remove();
+
+      mockApi.treewalker.getWhy.mockClear();
+      mount(<TreeWalker />, '/treewalker?view=why');
+      await flush();
+      expect(container.querySelector('[data-testid="tw-why"]')!.textContent).toContain('Pick a record in Story');
+      expect(mockApi.treewalker.getWhy).not.toHaveBeenCalled();
+    });
+
+    it('changing the branch selector while on Why re-requests Why for the new spine', async () => {
+      mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+      mockApi.treewalker.getBranches.mockResolvedValue({
+        branches: [
+          { spineId: SPINE, spineType: 'task', name: 'one', named: true, members: 3, lastActiveAt: '2026-08-13T00:00:00Z', open: false, isTopLevel: true, sectionCount: 0 },
+          { spineId: OTHER_SPINE, spineType: 'task', name: 'two', named: true, members: 2, lastActiveAt: '2026-08-13T00:00:00Z', open: false, isTopLevel: true, sectionCount: 0 },
+        ],
+        total: 2,
+        cap: 30,
+      });
+      mockApi.treewalker.getWhy.mockReset();
+      mockApi.treewalker.getWhy.mockResolvedValue(WHY);
+      mount(<TreeWalker />, `/treewalker?view=why&anchor=${SPINE}`);
+      await flush();
+      expect(mockApi.treewalker.getWhy.mock.calls.at(-1)![0]).toBe(SPINE);
+      act(() => container.querySelector<HTMLButtonElement>('[data-testid="tw-branch-select"]')!.click());
+      act(() =>
+        (container.querySelector(`[data-spine-id="${OTHER_SPINE}"] [data-testid="tw-branch-name"]`) as HTMLElement).click(),
+      );
+      await flush();
+      expect(mockApi.treewalker.getWhy.mock.calls.at(-1)![0]).toBe(OTHER_SPINE);
+    });
+  });
+});
+
+describe('TreeWalker — Map wiring of the selected branch', () => {
+  it('passes the URL anchor through to MapView: that branch is selected, the rest dimmed', async () => {
+    const { branches, trunk } = mapFixture(Date.now());
+    const m = (api as unknown as { treewalker: { getBranches: ReturnType<typeof vi.fn>; getTrunk: ReturnType<typeof vi.fn> } }).treewalker;
+    m.getBranches.mockResolvedValue(branches);
+    m.getTrunk.mockResolvedValue(trunk);
+    mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+    mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+    mount(<TreeWalker />, `/treewalker?view=map&anchor=${MAP_FIXTURE_IDS.backstory}&mapScope=all`);
+    await flush();
+    const selected = container.querySelectorAll('[data-testid="tw-map-branch"][data-selected]');
+    expect(selected).toHaveLength(1);
+    expect(selected[0].getAttribute('data-spine-id')).toBe(MAP_FIXTURE_IDS.backstory);
+    expect(container.querySelectorAll('[data-testid="tw-map-branch"][data-dimmed]').length).toBe(branches.branches.length - 1);
+  });
+
+  it('with an anchor and no mapScope param the Map shows only that branch; no anchor shows all', async () => {
+    const { branches, trunk } = mapFixture(Date.now());
+    const m = (api as unknown as { treewalker: { getBranches: ReturnType<typeof vi.fn>; getTrunk: ReturnType<typeof vi.fn> } }).treewalker;
+    m.getBranches.mockResolvedValue(branches);
+    m.getTrunk.mockResolvedValue(trunk);
+    mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+    mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+    mount(<TreeWalker />, `/treewalker?view=map&anchor=${MAP_FIXTURE_IDS.backstory}`);
+    await flush();
+    const ids = [...container.querySelectorAll('[data-testid="tw-map-branch"]')].map((b) => b.getAttribute('data-spine-id'));
+    expect(ids).toEqual([MAP_FIXTURE_IDS.backstory]);
+    expect(container.querySelector('[data-testid="tw-map-scope-selected"]')!.getAttribute('aria-current')).toBe('true');
+  });
+});
+
+describe('TreeWalker — anchor-only links and the since range', () => {
+  const lastBranchesQuery = () => (api as unknown as { treewalker: { getBranches: ReturnType<typeof vi.fn> } }).treewalker.getBranches.mock.calls.at(-1)![1];
+
+  it('a URL with only anchor renders the header and Map as before, asking with no since', async () => {
+    const { branches, trunk } = mapFixture(Date.now());
+    const m = (api as unknown as { treewalker: { getBranches: ReturnType<typeof vi.fn>; getTrunk: ReturnType<typeof vi.fn> } }).treewalker;
+    m.getBranches.mockClear();
+    m.getBranches.mockResolvedValue(branches);
+    m.getTrunk.mockResolvedValue(trunk);
+    mockApi.treewalker.getThread.mockResolvedValue(SAMPLE);
+    mount(<TreeWalker />, `/treewalker?view=map&anchor=${MAP_FIXTURE_IDS.backstory}`);
+    await flush();
+    expect(container.querySelector('[data-testid="tw-header"]')).not.toBeNull();
+    expect(lastBranchesQuery().sinceDays).toBeUndefined();
+    const ids = [...container.querySelectorAll('[data-testid="tw-map-branch"]')].map((b) => b.getAttribute('data-spine-id'));
+    expect(ids).toEqual([MAP_FIXTURE_IDS.backstory]);
+  });
+
+  it('choosing 90 days writes since to the URL and the branches call uses it', async () => {
+    const { branches } = mapFixture(Date.now());
+    const m = (api as unknown as { treewalker: { getBranches: ReturnType<typeof vi.fn> } }).treewalker;
+    m.getBranches.mockResolvedValue(branches);
+    mockApi.treewalker.getResumeThread.mockResolvedValue(SAMPLE);
+    mount(<TreeWalker />);
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="tw-branch-select"]')!.click());
+    const range = container.querySelector<HTMLSelectElement>('[data-testid="tw-branch-range"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(range, '90');
+      range.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(lastBranchesQuery().sinceDays).toBe(90);
+    expect(container.querySelector<HTMLSelectElement>('[data-testid="tw-branch-range"]')!.value).toBe('90');
   });
 });

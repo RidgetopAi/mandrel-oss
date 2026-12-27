@@ -17,7 +17,7 @@ curl http://localhost:8080/health         # {"status":"healthy",...,"embeddings"
 ```bash
 docker compose logs --tail=100 mcp-server
 docker compose logs -f mcp-server         # follow
-docker compose logs postgres redis mandrel-command-backend mandrel-command-frontend
+docker compose logs postgres mandrel-command-backend mandrel-command-frontend
 ```
 
 Container logs are rotated by Docker. The server also writes log files in the `mcp_logs` volume
@@ -36,7 +36,7 @@ The server applies database migrations on start. **Back up first** (below), and 
 notes in the repository for anything that needs your attention.
 
 If you changed `MCP_AUTH_TOKEN` or any `.env` value by hand, `docker compose up -d` applies it.
-Your data lives in Docker volumes (`postgres_data`, `redis_data`, ...) and survives upgrades.
+Your data lives in Docker volumes (`postgres_data`, `mcp_data`, ...) and survives upgrades.
 
 ## Backup and restore of the database
 

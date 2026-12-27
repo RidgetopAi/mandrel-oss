@@ -25,6 +25,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { logger } from '../utils/logger.js';
 import { assertToolInputWithinLimit } from '../utils/toolInputLimit.js';
+import { callFromExtra } from '../identity/gatewayCall.js';
 import type { TransportRouteContext } from '../routes/index.js';
 
 /**
@@ -81,7 +82,7 @@ export function registerMcpHandlers(
   });
 
   // Tool execution — delegate to the shared executor (no tool logic here)
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: rawArgs } = request.params;
 
     try {
@@ -93,6 +94,9 @@ export function registerMcpHandlers(
       // which the low-level Server does not offer. Its McpError(-32602) is re-thrown verbatim
       // by the catch below.
       assertToolInputWithinLimit(name, args);
+      // W3.2 punch 9: the CallContext the gateway attached to THIS request (SDK extra.authInfo),
+      // never the session entry. Undefined on stdio, which has no authInfo.
+      const call = callFromExtra(extra);
       // Pass connectionId so HTTP sessions are isolated from stdio and each other.
       // `identified: true` — a connectionId is only non-empty here when the
       // caller's own Mcp-Session-Id (or X-Connection-ID) produced it, which IS a presented
@@ -102,7 +106,12 @@ export function registerMcpHandlers(
       return await deps.executeMcpTool(
         name,
         args,
-        connectionId ? { connectionId, identified: true } : undefined
+        connectionId || call
+          // Identity fields are left undeclared HERE on purpose: this layer has no request in
+          // hand; the remote transport's wrapper fills them from the live session entry.
+          // declaredConnectionId undefined: an Mcp-Session-Id is presented, never DECLARED.
+          ? { connectionId, identified: Boolean(connectionId), declaredConnectionId: undefined, actor: undefined, projectBinding: undefined, loopId: undefined, tokenRole: undefined, tokenPrincipal: undefined, call }
+          : undefined
       );
     } catch (error) {
       // SAME CLASS AS THE HTTP 500, one layer over: this catch used to

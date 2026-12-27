@@ -27,6 +27,7 @@ import {
   type CurrentStateInputNode,
 } from './currentStateCore.js';
 import { THREAD_CONFIG, type ThreadConfig } from '../config/threadConfig.js';
+import { callerSurface } from './callerOpCall.js';
 import {
   CURRENT_STATE_CONFIG,
   type CurrentStateConfig,
@@ -94,7 +95,8 @@ export async function buildCurrentState(
     stateConfig,
     threadConfig,
     artifactConfig,
-    gathered.edges
+    gathered.edges,
+    callerSurface()
   );
   return {
     ...state,

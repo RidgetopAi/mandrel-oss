@@ -27,6 +27,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-mb-conn-${STAMP}`;
@@ -41,7 +42,7 @@ let ctxM2: string;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 const link = (from: string, fromType: string, to: string, toType: string, edgeType: string) =>
   viaTool('link', { from, fromType, to, toType, edgeType });
@@ -51,7 +52,7 @@ describe('recall_thread mentionedBy', () => {
     const projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'mb contract') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     taskT = (await viaTool('task_create', { title: `mb-anchor-${STAMP}`, type: 'feature' })).structuredContent.task.id;
     taskV = (await viaTool('task_create', { title: `mb-V-${STAMP}`, type: 'feature' })).structuredContent.task.id;

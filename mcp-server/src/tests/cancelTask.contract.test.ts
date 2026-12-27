@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { AIDIS_TOOL_DEFINITIONS, categoryForTool } from '../config/toolDefinitions.js';
 import { outputZodSchemas } from '../config/outputSchemas.js';
 

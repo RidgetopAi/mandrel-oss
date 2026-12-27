@@ -4,19 +4,17 @@
  *
  * ── WHAT CHANGED AND WHY ─────────────────────────────────────────────────────────────
  * This context used to hold `defaultProject`: a project NAME, seeded by fetching
- * `/api/projects` and looking for the instance-wide `metadata.is_primary` flag, and
- * written by POSTing `set-primary` / `clear-primary`. Two defects were baked into that:
+ * `/api/projects` and looking for the instance-wide `metadata.is_primary` flag (no longer read or written), and
+ * written through two instance-level project endpoints (since deleted). Two defects were baked into that:
  *
  *   1. IT WAS NOT PER-USER. `is_primary` is a flag on the shared `projects` table, and
- *      `clearPrimary` clears it with no user scoping at all — one user clearing their
+ *      the clear call had no user scoping at all — one user clearing their
  *      default cleared it for EVERYONE on the instance.
  *   2. IT WAS A NAME. Renaming a project silently broke the saved default, because the
  *      stored string stopped resolving.
  *
  * Now it holds `defaultProjectId` — a UUID, read from and written to the per-user
- * `PATCH/GET /api/users/preferences`. The rename bug is gone by construction. The
- * instance-level `set-primary`/`clear-primary` endpoints are LEFT ALONE (they have
- * non-UI consumers, e.g. mcp-server bootstrap); this file simply stops depending on them.
+ * `PATCH/GET /api/users/preferences`. The rename bug is gone by construction.
  *
  * ── LOCALSTORAGE IS A CACHE, NEVER THE SOURCE OF TRUTH ───────────────────────────────
  * The stored value exists only so a reload paints the right project name before the
@@ -52,9 +50,20 @@ import { api } from '../api';
 
 const SETTINGS_STORAGE_KEY = 'aidis_user_settings';
 
+/**
+ * What the default-project READ said (D2). Valid once
+ * `loadingDefaultProject` is false:
+ *   • `loaded`     — the server returned an id, or the read failed but a cached id stands in;
+ *   • `none`       — the server answered and the user has no default;
+ *   • `unreadable` — the read failed and there is no cached id to stand in (could not measure).
+ */
+export type DefaultProjectState = 'loaded' | 'none' | 'unreadable';
+
 interface UseSettingsReturn {
   /** The user's default project as a UUID. `undefined` = none set. */
   defaultProjectId: string | undefined;
+  /** Three-state outcome of the default-project read; see {@link DefaultProjectState}. */
+  defaultProjectState: DefaultProjectState;
   /**
    * Display name for `defaultProjectId`, derived from the project list. `undefined`
    * when no default is set OR while the list is still loading — a consumer must render
@@ -107,6 +116,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
   const [settings, setSettings] = useState<UserSettings>(readStoredSettings);
   const [projects, setProjects] = useState<ProjectLite[]>([]);
   const [loadingDefaultProject, setLoadingDefaultProject] = useState(true);
+  const [readFailed, setReadFailed] = useState(false);
   const seededRef = useRef(false);
 
   // Persist to localStorage — CACHE ONLY (fast first paint on the next load).
@@ -155,6 +165,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     if (!isAuthenticated) {
       seededRef.current = false;
       setLoadingDefaultProject(true);
+      setReadFailed(false);
       return;
     }
     if (seededRef.current) {
@@ -181,6 +192,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
         if (cancelled) {
           return;
         }
+        setReadFailed(false);
         // The server WINS, including when it says null — that is how a default cleared
         // on another device stops resurrecting from this browser's cache.
         setSettings((prev) => {
@@ -195,6 +207,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
         // cached id is NOT cleared here, because a transient 5xx must not look like the
         // user deleting their own preference (C1 — an instrument has three states).
         logger.warn('Could not read user preferences; keeping cached default project', error);
+        setReadFailed(true);
       } finally {
         if (!cancelled) {
           setLoadingDefaultProject(false);
@@ -222,6 +235,8 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     const prefs = await api.users.updatePreferences({ defaultProjectId: projectId });
     // Trust the SERVER's echo, not the value we sent — the backend is what authorized it.
     setSettings((prev) => ({ ...prev, defaultProjectId: prefs.defaultProjectId ?? undefined }));
+    // The server just answered authoritatively; an earlier failed read no longer applies.
+    setReadFailed(false);
   }, []);
 
   const clearDefaultProject = useCallback(async () => {
@@ -239,8 +254,17 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     return projects.find((p) => p.id === settings.defaultProjectId)?.name;
   }, [projects, settings.defaultProjectId]);
 
+  // A failed read with a cached id is `loaded` (the cache stands in); a failed read with
+  // nothing cached is `unreadable`, deliberately distinct from the server saying `none`.
+  const defaultProjectState: DefaultProjectState = settings.defaultProjectId
+    ? 'loaded'
+    : readFailed
+      ? 'unreadable'
+      : 'none';
+
   const value: UseSettingsReturn = {
     defaultProjectId: settings.defaultProjectId,
+    defaultProjectState,
     defaultProjectName,
     setDefaultProjectId,
     clearDefaultProject,

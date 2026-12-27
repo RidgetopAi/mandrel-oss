@@ -84,6 +84,7 @@ export const reportError = async (
       // An operator-supplied sink (VITE_ERROR_ENDPOINT) may be a third-party collector on another
       // origin, so it must NOT be sent through our authenticated axios client. Keep raw fetch —
       // but check the response, so a rejecting sink is visible instead of silent.
+      // one-http-client-exception: operator-configured third-party sink (VITE_ERROR_ENDPOINT) that must not receive our bearer token
       const res = await fetch(REPORT_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

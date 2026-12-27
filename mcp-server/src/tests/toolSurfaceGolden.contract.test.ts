@@ -22,6 +22,50 @@
  *
  * ── DELIBERATE REGENERATIONS (the wire delta, called out) ───────────────────────────────
  *
+ * Reports v1 (1/4) — `report` is appended to CONTEXT_TYPES, so the context_store `type`
+ *   enum/description and the context_search type filter carry the new value. No tool
+ *   added/removed. Fixture 290496 -> 290560 bytes; 72 tools; tools/list compact 152681.
+ *   Measured with src/tests/regen-tool-surface-golden.ts.
+ *
+ * W3.5b — ADDS THREE TOOLS under the `task` gateway: `attachment_put` (write),
+ *   `attachment_get` (read), `attachment_delete` (write), the task-attachment ops that run
+ *   through the BlobStore port. 69 -> 72 tools; fixture 283590 -> 290524 bytes; tools/list compact
+ *   152661. Measured with src/tests/regen-tool-surface-golden.ts. Pure addition: no existing tool
+ *   moved or changed.
+ *
+ * 2026-11-08 · an earlier task (Sessions live 3a) — ADDS ONE TOOL:
+ *   `session_activity` (gateway session.activity), the loop's handoff/event write. 68 -> 69
+ *   tools. Measured with scripts/regen-tool-surface-golden.ts (WRITE=1). No other tool moved.
+ *
+ * 2026-11-08 · an earlier task (Sessions live 1/4) — ADDS ONE TOOL:
+ *   `session_heartbeat` (gateway session.heartbeat), the owner's proof-of-life. 67 -> 68 tools;
+ *   tools/list compact 145848 -> 146453 (+605); session_heartbeat standalone 0 -> 717 bytes.
+ *   Measured with scripts/regen-tool-surface-golden.ts (WRITE=1). No other tool moved.
+ *
+ * 2026-11-07 · an earlier task (D1b) — `branch_open` gains an optional
+ *   `purpose` string (inputSchema.properties: id, name, purpose, projectId) plus the changed
+ *   `branch_open` description/humanDescription prose. No tool added/removed. Fixture bytes
+ *   278727 -> 279411 (+684); 67 tools; tools/list compact 145848.
+ *
+ * 2026-11-07 · an earlier task — the punch clause `owner` param
+ *   (middleware/validation.ts punchDoneWhenClauseParam) goes from `enum [lane, human]` to a
+ *   size-bounded string (`maxLength` = named limit `punchOwner`), so a bad owner reaches the
+ *   shared clause validator (services/taskPunchCompleteness.ts) and is refused naming
+ *   `doneWhen[<i>].owner` on every write path. No tool added/removed; 3 tools moved
+ *   (task_create/task_update/task_bulk_update). MEASURED: fixture 279,045 -> 278,727 (-318).
+ *
+ * 2026-11-06 · an earlier task (P2b) — the `punch` param shape (middleware/
+ *   validation.ts punchParam) gains the canonical `build` {sha, actor, role} and `verdict`
+ *   {result, sha, actor, role} sub-objects. No tool added/removed (67 -> 67); 3 tools moved
+ *   (task_create/task_update/task_bulk_update, +48 bytes each in the punch schema). MEASURED:
+ *   fixture 278,877 -> 279,045 (+168).
+ *
+ * 2026-11-04 · an earlier task — named branches. branch_open's inputSchema
+ *   gained optional `name` and `id` is no longer required (at least one of the two, enforced by
+ *   a refine); its description and the `id` help text changed; every branch position shape in
+ *   an outputSchema gained nullable `branchName`. No tool added/removed (67 -> 67).
+ *   MEASURED: fixture 276,820 -> 278,654 (+1,834); tools/list compact 145,100 after.
+ *
  * 2026-10-22 · an earlier task — the golden is the DEFAULT-config (neutral)
  *   surface. context_store `tags`, decision_record `question` and task_create's description no
  *   longer hardcode Riverbend's vocabulary (the operator / the coordinator / needs-operator / the component and
@@ -1175,8 +1219,8 @@ describe('tool surface — byte-identical to the pre-refactor golden', () => {
   });
 });
 
-describe('op registry — the closed 67-op source of truth', () => {
-  test('registry has exactly 67 ops, all opIds unique', () => {
+describe('op registry — the closed 76-op source of truth', () => {
+  test('registry has exactly 76 ops, all opIds unique', () => {
     // 54 -> 57: the atomic task claim added task_claim/task_renew/task_release.
     // 57 -> 58: the first-class artifact reference added context_artifact —
     // resolve WHERE an accepted external artifact lives + its FAIL-CLOSED verification contract.
@@ -1209,8 +1253,18 @@ describe('op registry — the closed 67-op source of truth', () => {
     // decision (question + >=2 options, each with >=1 pro and >=1 con) is answered by picking
     // an option (folding the rest into alternatives_considered) or kicked back for discussion.
     // 72 -> 67: the five code-scan ops removed.
-    expect(OP_REGISTRY.length).toBe(67);
-    expect(new Set(ALL_OP_IDS).size).toBe(67);
+    // 67 -> 68: session heartbeat: session_heartbeat —
+    // session({action:'heartbeat'}), the owner's proof-of-life behind Live / Quiet / LOST.
+    // 68 -> 69: session activity: session_activity —
+    // session({action:'activity'}), the loop's handoff/event write onto an agent's session.
+    // 72 -> 73: context_bulk_delete — context({action:'bulk_delete'}), the Command backend's bulk
+    // archive, one unit of work and one op_events row per project.
+    // 73 -> 74: session_git_push — session({action:'git_push'}), the agent git push the Command backend
+    // delegates to, one unit of work and one op_events row.
+    // 74 -> 76: mandrel_feedback (discover.feedback) and branch_pin (graph.branch_pin), the two writes the
+    // Command backend's feedback and pin routes delegate to.
+    expect(OP_REGISTRY.length).toBe(76);
+    expect(new Set(ALL_OP_IDS).size).toBe(76);
   });
 
   test('every registered opId has a zod INPUT validator and an OUTPUT schema', () => {
@@ -1245,6 +1299,7 @@ describe('op registry — the closed 67-op source of truth', () => {
       context_artifact: 'context.artifact',
       context_delete: 'context.delete',
       context_restore: 'context.restore',
+      context_bulk_delete: 'context.bulk_delete',
       decision_record: 'decision.record',
       decision_search: 'decision.search',
       decision_get: 'decision.get',
@@ -1258,6 +1313,13 @@ describe('op registry — the closed 67-op source of truth', () => {
       session_start: 'session.start',
       session_end: 'session.end',
       session_status: 'session.status',
+      // an earlier Task — owner proof-of-life (heartbeat), Sessions live 1/4.
+      session_heartbeat: 'session.heartbeat',
+      // an earlier Task — loop handoff/event write (Sessions live 3a).
+      session_activity: 'session.activity',
+      session_git_push: 'session.git_push',
+      mandrel_feedback: 'discover.feedback',
+      branch_pin: 'graph.branch_pin',
       // session_pin is the one nested-action op: gateway 'session' with sub-actions
       // pin_set/pin_get/pin_clear. Represented as action:'pin' + gatewayActions map.
       session_pin: 'session.pin',
@@ -1277,6 +1339,10 @@ describe('op registry — the closed 67-op source of truth', () => {
       task_claim: 'task.claim',
       task_renew: 'task.renew',
       task_release: 'task.release',
+      // Task attachments, through the BlobStore port.
+      attachment_put: 'task.attachment_put',
+      attachment_get: 'task.attachment_get',
+      attachment_delete: 'task.attachment_delete',
       project_create: 'project.create',
       project_list: 'project.list',
       project_switch: 'project.switch',

@@ -39,6 +39,7 @@ import {
   RECORD_CREATED_AT_COLUMN,
   type ReprojectRecordType,
 } from '../config/reprojectConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `reproject-conn-${STAMP}`;
@@ -62,13 +63,13 @@ function parseId(resp: any): string {
 /** The FULL public path: validate, then dispatch. */
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /** Create a context in `project`, returning its id. */
 async function makeContext(project: string, content: string): Promise<string> {
-  await routeExecutor('project_switch', { project }, { connectionId: CONN });
-  await routeExecutor('branch_close', {}, { connectionId: CONN });
+  await routeExecutor('project_switch', { project }, principalCtx(CONN));
+  await routeExecutor('branch_close', {}, principalCtx(CONN));
   const resp = await viaTool('context_store', { content, type: 'code', projectId: project });
   return parseId(resp);
 }
@@ -255,7 +256,7 @@ describe('project_move_record — reproject a record, preserving identity', () =
     const spine = await makeContext(projectA, `membership spine ${STAMP}`);
     // NOT makeContext: it closes the position first (so every other case starts unpositioned),
     // and a membership only mints for a write made WHILE standing on the branch.
-    await routeExecutor('branch_open', { id: spine }, { connectionId: CONN });
+    await routeExecutor('branch_open', { id: spine }, principalCtx(CONN));
     const member = parseId(
       await viaTool('context_store', {
         content: `membership member ${STAMP}`,
@@ -263,7 +264,7 @@ describe('project_move_record — reproject a record, preserving identity', () =
         projectId: projectA,
       }),
     );
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
 
     const bm = await db.query(
       `SELECT project_id::text AS project_id FROM branch_memberships WHERE record_id = $1`,
@@ -328,15 +329,15 @@ describe('project_move_record — reproject a record, preserving identity', () =
 
   // ── TASKS AND DECISIONS, not just contexts ───────────────────────────────────────
   test('C6: a task and a decision move by the same op, keeping id and created_at', async () => {
-    await routeExecutor('project_switch', { project: projectA }, { connectionId: CONN });
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectA }, principalCtx(CONN));
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
 
     const taskResp = await viaTool('task_create', {
       title: `reproject task ${STAMP}`,
       projectId: projectA,
     });
     const taskId = parseId(taskResp);
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
     const decResp = await viaTool('decision_record', {
       decisionType: 'process',
       title: `reproject decision ${STAMP}`,
@@ -346,7 +347,7 @@ describe('project_move_record — reproject a record, preserving identity', () =
       projectId: projectA,
     });
     const decId = parseId(decResp);
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
 
     for (const [type, table, id] of [
       ['task', 'tasks', taskId],
@@ -405,7 +406,7 @@ describe('project_move_record — reproject a record, preserving identity', () =
     const id = await makeContext(projectC, `cross-project short id ${STAMP}`);
     const short = id.replace(/-/g, '').slice(0, 8);
     // The caller's connection is left pointing at C's neighbour; the op must not need it.
-    await routeExecutor('project_switch', { project: projectA }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectA }, principalCtx(CONN));
     const resp = await viaTool('project_move_record', {
       recordType: 'context',
       recordId: short,

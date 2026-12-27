@@ -6,23 +6,23 @@
 # next to it.
 
 # --- Deps (STAGE D) ------------------------------------------------------------------------------
-# Each dir gets `npm ci --include=dev` from its own package-lock.json. The repo root is NOT
-# installed: its package.json only carries runtime deps for ops scripts, and no stage below
-# resolves a module from the root node_modules.
+# Each dir gets `npm ci --include=dev` from its own package-lock.json. The repo root is the npm
+# workspaces root: its one package-lock.json installs the four workspaces (packages/contracts,
+# mcp-server, mandrel-command/backend, mandrel-command/frontend); mcp-server and mandrel-command
+# have no lockfile of their own. adapters and loop are not workspace members and keep their own.
 OSS_GATE_NPM_ROOTS=(
-  mcp-server
-  mandrel-command   # npm workspaces root: installs frontend, backend, shared
+  .                 # npm workspaces root: installs contracts, mcp-server, backend, frontend
   adapters
   loop              # reference Punch List loop (client of the public tool API)
 )
 
 # --- Type-check (STAGE T) ------------------------------------------------------------------------
-# "<dir>|<command>" — run in <dir>. shared has no type-check script; tsc --noEmit is its equivalent.
+# "<dir>|<command>" — run in <dir>. mandrel-command/shared is not a package (no package.json, no
+# tsconfig: three .cjs test helpers), so it has nothing to type-check or lint.
 OSS_GATE_TYPECHECK=(
   "mcp-server|npm run -s type-check"
   "mandrel-command/backend|npm run -s type-check"
   "mandrel-command/frontend|npm run -s type-check"
-  "mandrel-command/shared|npx --no-install tsc --noEmit -p ."
   "adapters|npm run -s type-check"
   "loop|npm run -s type-check"
 )
@@ -35,7 +35,6 @@ OSS_GATE_LINT_DIRS=(
   mcp-server
   mandrel-command/backend
   mandrel-command/frontend
-  mandrel-command/shared
   loop
 )
 
@@ -62,6 +61,14 @@ OSS_GATE_MCP_TEST_EXCLUDE=(
   # Its PROVENANCE case re-executes an upstream commit by sha (git cat-file <sha>); that commit
   # is not in this repository's history, so the case cannot pass here.
   "src/tests/actorRegistry.unit.test.ts"
+  # Needs Postgres despite its name: its "live trigger" case INSERTs a project and one task per
+  # stage through the real pool to read the status the trigger derives (ECONNREFUSED against the
+  # placeholder). The file's other cases need no database; they go with it.
+  "src/tests/punchContractGolden.unit.test.ts"
+  # Needs Postgres despite its name: its project-switch case resolves the caller through
+  # helpers/principalCtx.ts, which SELECTs a service principal from the principals table
+  # (ECONNREFUSED against the placeholder).
+  "src/tests/sessionIsolation.unit.test.ts"
 )
 
 # mandrel-command/backend (jest): regexes passed to --testPathIgnorePatterns, with the reason.
@@ -80,6 +87,9 @@ OSS_GATE_BACKEND_TEST_IGNORE=(
   '/sessionSummaries\.contract\.test\.ts$'
   # Streams through a live database trigger.
   '/sse-db-integration\.test\.ts$'
+  # Needs the npm registry: it runs each Dockerfile's real `npm ci` into a temp dir to build the
+  # image layouts (EAI_AGAIN with the network off, as in `--installed`).
+  '/dockerRuntimeLayout\.test\.ts$'
 )
 
 # mandrel-command/frontend: the whole vitest suite (no database involved).

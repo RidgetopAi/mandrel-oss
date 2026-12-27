@@ -33,7 +33,10 @@ import {
   BUILTIN_ACTOR_KINDS,
   knownActorKind,
   actorMatchKey,
+  ACTOR_PREFIX_RULES,
 } from '../config/actorRegistry';
+
+const AGENT_ID = `${ACTOR_PREFIX_RULES[0].prefix}lane-alpha`;
 
 /**
  * The keys reachable through this API. `actorMatchKey` lowercases, so a mixed-case
@@ -96,6 +99,6 @@ describe('knownActorKind: Object.prototype keys are not actors', () => {
       expect(ACTOR_KINDS).toContain(knownActorKind(actor));
     }
     // …and the prefix families, which resolve on a different branch entirely.
-    expect(ACTOR_KINDS).toContain(knownActorKind('builder-0803f00d'));
+    expect(ACTOR_KINDS).toContain(knownActorKind(AGENT_ID));
   });
 });

@@ -59,7 +59,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
 import { SessionTimeoutService } from '../services/sessionTimeout.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';

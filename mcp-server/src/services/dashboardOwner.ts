@@ -2,8 +2,8 @@
  * dashboardOwner — give a provisioned better-auth login user their Command dashboard
  * (option A: ONE login; migration 109).
  *
- * A better-auth user can sign into the dashboard only through an admin_users row LINKED to
- * them (admin_users.auth_user_id). The link is made HERE, by the operator's provisioning act
+ * A better-auth user can sign into the dashboard only through an principals row LINKED to
+ * them (principals.auth_user_id). The link is made HERE, by the operator's provisioning act
  * (seed-first-oauth-user runs this for the customer it seeds) — never inferred at sign-in time
  * from a matching email. That keeps "who may use this instance's dashboard, and as what role"
  * an operator decision: a better-auth account that exists for any other reason (an open
@@ -18,7 +18,7 @@
  *   2. the operator NAMED a row (linkAdminId, or linkUsername), or exactly ONE row carries the same email
  *      (case-insensitive) AND is already an admin → link it: 'linked-existing'. Two or more
  *      email matches, or a single non-admin match, are REFUSED — and with MORE THAN ONE admin
- *      row, email is not consulted at all: a row id (linkAdminId) is required (N5): admin_users.email is
+ *      row, email is not consulted at all: a row id (linkAdminId) is required (N5): principals.email is
  *      unverified and self-editable, so the operator must name the row.
  *      This is the migration path for an instance that already has an admin (prod, a
  *      self-hoster): the existing row keeps its password, its tokens, its preferences and its
@@ -33,24 +33,31 @@
  */
 
 import type { Pool, PoolClient } from 'pg';
+import { DASHBOARD_USERNAME_RULES } from '@mandrel/contracts';
 import { DASHBOARD_AUTH_CONFIG } from '../config/dashboardAuthConfig.js';
+import { isValidUuid } from '../utils/uuid.js';
 
 export type DashboardOwnerAction = 'exists' | 'linked-existing' | 'created';
 
 export interface DashboardOwnerResult {
   action: DashboardOwnerAction;
-  /** admin_users.id */
+  /** principals.id */
   adminUserId: string;
-  /** admin_users.username — the dashboard handle (the customer signs in with the email). */
+  /** principals.username — the dashboard handle (the customer signs in with the email). */
   username: string;
 }
 
 /**
- * The Command dashboard's username rule (mandrel-command/backend/src/services/user.ts
- * USERNAME_RULES): 3-32 chars of [A-Za-z0-9._-]. A created row's handle must satisfy it, or the
- * customer could never save their own profile.
+ * The Command dashboard's username rule, read from @mandrel/contracts (the backend's profile
+ * validation binds to the same object). A created row's handle must satisfy it, or the
+ * customer could never save their own profile. `disallowed` is the complement of the rule's
+ * character class, built from it.
  */
-export const DASHBOARD_USERNAME_RULE = { minLength: 3, maxLength: 32, disallowed: /[^A-Za-z0-9._-]+/g } as const;
+export const DASHBOARD_USERNAME_RULE = {
+  minLength: DASHBOARD_USERNAME_RULES.minLength,
+  maxLength: DASHBOARD_USERNAME_RULES.maxLength,
+  disallowed: new RegExp(`[^${DASHBOARD_USERNAME_RULES.charClass}]+`, 'g'),
+} as const;
 
 /** The base handle for an email: its local part, reduced to the dashboard's allowed alphabet. */
 export function usernameBaseFor(email: string): string {
@@ -65,7 +72,7 @@ async function pickFreeUsername(client: PoolClient, email: string): Promise<stri
   for (let n = 1; n < 1000; n += 1) {
     const suffix = n === 1 ? '' : `-${n}`;
     const candidate = `${base.slice(0, DASHBOARD_USERNAME_RULE.maxLength - suffix.length)}${suffix}`;
-    const taken = await client.query('SELECT 1 FROM admin_users WHERE lower(username) = lower($1)', [candidate]);
+    const taken = await client.query('SELECT 1 FROM principals WHERE lower(username) = lower($1)', [candidate]);
     if (taken.rowCount === 0) return candidate;
   }
   throw new Error(`linkDashboardOwner: no free dashboard username for base '${base}'`);
@@ -75,11 +82,9 @@ async function pickFreeUsername(client: PoolClient, email: string): Promise<stri
  * A refusal to link — a nonzero exit for the seed CLI, never a silent skip. `reason` is a
  * stable code the shell wrapper and tests can match; `message` says what the operator does next.
  */
-const UUID_RULE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export class DashboardLinkRefused extends Error {
   constructor(
-    readonly reason: 'email-not-verified' | 'no-such-login' | 'ambiguous-email' | 'not-admin' | 'named-row-missing' | 'already-linked-elsewhere' | 'admin-row-id-required',
+    readonly reason: 'email-not-verified' | 'no-such-login' | 'ambiguous-email' | 'not-admin' | 'named-row-missing' | 'already-linked-elsewhere' | 'admin-row-id-required' | 'service-row',
     message: string,
   ) {
     super(message);
@@ -99,7 +104,7 @@ export async function linkDashboardOwner(
      */
     linkUsername?: string;
     /**
-     * The operator's EXPLICIT choice of the existing dashboard row to link, by admin_users.id.
+     * The operator's EXPLICIT choice of the existing dashboard row to link, by principals.id.
      * REQUIRED when more than one admin row exists (N5): an email match is then never trusted.
      * Takes precedence over linkUsername. Seed CLI env: MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID.
      */
@@ -138,7 +143,7 @@ export async function linkDashboardOwner(
     }
 
     const linked = await client.query<{ id: string; username: string }>(
-      'SELECT id, username FROM admin_users WHERE auth_user_id = $1',
+      'SELECT id, username FROM principals WHERE auth_user_id = $1',
       [input.authUserId],
     );
     if (linked.rows[0]) {
@@ -150,9 +155,9 @@ export async function linkDashboardOwner(
     let target: Row | undefined;
     if (linkAdminId) {
       // The operator NAMED the row by id: that row and only that row.
-      const named = UUID_RULE.test(linkAdminId)
+      const named = isValidUuid(linkAdminId)
         ? await client.query<Row>(
-            'SELECT id, username, role, auth_user_id FROM admin_users WHERE id = $1 FOR UPDATE',
+            'SELECT id, username, role, auth_user_id FROM principals WHERE id = $1 FOR UPDATE',
             [linkAdminId],
           )
         : { rows: [] as Row[] };
@@ -163,7 +168,7 @@ export async function linkDashboardOwner(
     } else if (linkUsername) {
       // The operator NAMED the row: that row and only that row.
       const named = await client.query<Row>(
-        'SELECT id, username, role, auth_user_id FROM admin_users WHERE username = $1 FOR UPDATE',
+        'SELECT id, username, role, auth_user_id FROM principals WHERE username = $1 FOR UPDATE',
         [linkUsername],
       );
       if (!named.rows[0]) {
@@ -171,19 +176,19 @@ export async function linkDashboardOwner(
       }
       target = named.rows[0];
     } else {
-      // F2 (Reviewer): admin_users.email is unverified and self-editable (PUT
+      // F2 (Reviewer): principals.email is unverified and self-editable (PUT
       // /users/profile), so an email match alone is not the operator's intent. Inferred only
       // when it is UNAMBIGUOUS and the row is ALREADY an admin; anything else is refused and
       // the operator names the row explicitly.
       const byEmail = await client.query<Row>(
-        'SELECT id, username, role, auth_user_id FROM admin_users WHERE lower(email) = lower($1) ORDER BY id FOR UPDATE',
+        'SELECT id, username, role, auth_user_id FROM principals WHERE lower(email) = lower($1) ORDER BY id FOR UPDATE',
         [email],
       );
       // N5 (Reviewer): with MORE THAN ONE admin row, an existing admin can retarget
       // this match by setting their own email to the owner's. The email is then no evidence at
       // all, so the operator must name the row by id. Exactly one admin: unchanged.
       const admins = await client.query<{ id: string; username: string }>(
-        'SELECT id, username FROM admin_users WHERE role = $1 ORDER BY id FOR UPDATE',
+        'SELECT id, username FROM principals WHERE role = $1 ORDER BY id FOR UPDATE',
         [DASHBOARD_AUTH_CONFIG.ownerRole],
       );
       if (byEmail.rows.length > 0 && admins.rows.length > 1) {
@@ -191,7 +196,7 @@ export async function linkDashboardOwner(
           'admin-row-id-required',
           `${admins.rows.length} ${DASHBOARD_AUTH_CONFIG.ownerRole} rows exist (${admins.rows.map((r) => `${r.username}=${r.id}`).join(', ')}); ` +
             'an email match is not trusted with more than one admin — a row id is required: ' +
-            'set MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID to the owner\'s admin_users.id',
+            'set MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID to the owner\'s principals.id',
         );
       }
       if (byEmail.rows.length > 1) {
@@ -213,20 +218,26 @@ export async function linkDashboardOwner(
     }
 
     if (target) {
+      if (target.role === DASHBOARD_AUTH_CONFIG.serviceRole) {
+        throw new DashboardLinkRefused(
+          'service-row',
+          `dashboard user '${target.username}' is the ${DASHBOARD_AUTH_CONFIG.serviceRole} principal, not a person; refusing to link a human login to it`,
+        );
+      }
       if (target.auth_user_id !== null) {
         throw new DashboardLinkRefused(
           'already-linked-elsewhere',
           `dashboard user '${target.username}' already belongs to a different sign-in; refusing to re-link it`,
         );
       }
-      await client.query('UPDATE admin_users SET auth_user_id = $1 WHERE id = $2', [input.authUserId, target.id]);
+      await client.query('UPDATE principals SET auth_user_id = $1 WHERE id = $2', [input.authUserId, target.id]);
       await client.query('COMMIT');
       return { action: 'linked-existing', adminUserId: target.id, username: target.username };
     }
 
     const username = await pickFreeUsername(client, email);
     const created = await client.query<{ id: string }>(
-      `INSERT INTO admin_users (username, email, password_hash, role, is_active, must_change_password, auth_user_id)
+      `INSERT INTO principals (username, email, password_hash, role, is_active, must_change_password, auth_user_id)
        VALUES ($1, $2, NULL, $3, true, false, $4)
        RETURNING id`,
       [username, email, DASHBOARD_AUTH_CONFIG.ownerRole, input.authUserId],

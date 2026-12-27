@@ -266,6 +266,7 @@ const ROUTE_LEDGER: Readonly<Record<string, RouteLedgerEntry>> = Object.freeze({
   'recall.routes.ts': { emitsPermalinks: false, why: 'WS1 machine-lean read surface — every structured node carries url = recordUrl(id); the text channel renders no permalink lines' },
   'search.routes.ts': { emitsPermalinks: false, why: 'WS1 machine-lean read surface — resolvable structured rows carry url = recordUrl(id); the text channel renders no permalink lines' },
   'session.routes.ts': { emitsPermalinks: true, why: 'renders session ids (start/end/status/get/list/pin)' },
+  'taskAttachments.routes.ts': { emitsPermalinks: false, why: 'attachment acks name the attachment and task ids in prose for the caller; the record permalink is the structured `url` the task and attachment records carry, not a rendered link line' },
   'tasks.routes.ts': { emitsPermalinks: true, why: 'renders the created task id (create ack); read surfaces carry url in structuredContent only' },
   // PHASE 1: branch.routes renders the spine id; thread.routes became a
   // pure WARN-and-delegate alias layer — its text is the deprecation prefix plus the
@@ -276,6 +277,10 @@ const ROUTE_LEDGER: Readonly<Record<string, RouteLedgerEntry>> = Object.freeze({
   'gateway.ts': {
     emitsPermalinks: false,
     why: 'action dispatcher — it forwards to the gateways above and renders no record of its own',
+  },
+  'execute.ts': {
+    emitsPermalinks: false,
+    why: 'the single entry transports run a tool through — it forwards to the executor and renders no record of its own',
   },
   'index.ts': {
     emitsPermalinks: false,

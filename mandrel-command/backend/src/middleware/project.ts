@@ -51,7 +51,7 @@ import {
  *     getRequestProjectId() can distinguish "resolved, unscoped" from "never resolved".
  *
  * Access model: admin → all projects; everyone else → deny-by-default unless a
- * user_project_access row exists (migration 075; ProjectAccessService).
+ * project_members row exists (migration 075; ProjectAccessService).
  */
 export const projectContextMiddleware = async (
   req: AuthenticatedRequest,

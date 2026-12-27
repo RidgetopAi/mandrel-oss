@@ -15,8 +15,8 @@
  * Last Updated: 2026-07-19 (Phase 1 — registry-derived)
  */
 
-import { zodToJsonSchema } from 'zod-to-json-schema';
-import { validationSchemas } from '../middleware/validation.js';
+import { zodToPublishedJsonSchema } from './jsonSchemaConvert.js';
+import { validationSchemas } from './inputSchemas/registry.js';
 import {
   buildOutputSchema,
   outputZodSchemas,
@@ -76,12 +76,9 @@ export function buildInputSchema(
   humanDescriptions: Record<string, string> = {}
 ): ToolDefinition['inputSchema'] {
   const zodSchema = validationSchemas[toolName];
-  // $refStrategy:'none' flattens .refine()/nested shapes to a plain object schema
-  // with top-level `properties` (verified for the refined context_search schema).
-  const json = zodToJsonSchema(zodSchema as any, {
-    target: 'jsonSchema7',
-    $refStrategy: 'none',
-  }) as any;
+  // Reused shapes are inlined (no $ref) so .refine()/nested shapes flatten to a plain
+  // object schema with top-level `properties` (verified for the refined context_search schema).
+  const json = zodToPublishedJsonSchema(zodSchema as any);
 
   const properties: Record<string, any> = { ...(json.properties ?? {}) };
 
@@ -100,7 +97,7 @@ export function buildInputSchema(
     // EXACT contract — exactly the params the zod validator declares, no more. This is
     // safe because it's derived at the SOURCE from the same zod schema that gates the
     // request, and the validator now ALSO rejects undeclared keys (validation.ts
-    // strict-key check), so advertised == accepted. zodToJsonSchema already emits
+    // strict-key check), so advertised == accepted. the converter already emits
     // additionalProperties:false for a plain zod object; we make the contract explicit
     // here rather than relying on it (and to cover the refined/$ref-flattened shapes).
     // SYNONYM SAFETY: decision tools accept AI-friendly synonyms (reasoning→rationale,

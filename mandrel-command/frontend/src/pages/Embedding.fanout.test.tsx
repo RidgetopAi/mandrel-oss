@@ -16,15 +16,15 @@
  *     PAGE'S SELECTOR NAMES. CHANGE THE SELECTOR AND ALL SEVEN CHANGE.
  *
  * ── WHERE IT MEASURES ────────────────────────────────────────────────────────────────
- * At the generated `EmbeddingsService`, whose `xProjectId` argument IS the `X-Project-ID`
- * header (see api/generated/services/EmbeddingsService.ts — it is spliced straight into
- * `headers`). Everything above it runs for real: the real page, the real panels, the real
- * `useEmbeddings` hooks, the real `embeddingsClient`, the real `usePageProject`. Nothing
+ * At the shared transport, `http.get` (api/request.ts), reading the `X-Project-ID` header
+ * the embedding domain puts on each request. Everything above it runs for real: the real
+ * page, the real panels, the real `useEmbeddings` hooks, the real `api.embedding` domain,
+ * the real `usePageProject`. Nothing
  * between the selector and the wire is stubbed, so a panel that quietly reads the ambient
  * project instead of its prop is visible here.
  *
- * That matters because `embeddingsClient.requireProjectId` FALLS BACK to
- * `resolveProjectHeader()` — the ambient default — when a caller names nothing. A panel
+ * That matters because the shared client FALLS BACK to the ambient default project
+ * when a request names none. A panel
  * that lost its prop would not throw and would not render an error; it would silently show
  * the default project's embedding space next to six panels showing another. This suite is
  * what makes that loud.
@@ -52,7 +52,7 @@ const PROJECT_A = ids.A;
 const PROJECT_B = ids.B;
 
 /**
- * Every `xProjectId` the generated client was handed, by method. This is the header, so
+ * Every `X-Project-ID` header `http.get` was handed, by method. This is the header, so
  * "what the panel asked for" and "what went on the wire" cannot diverge here.
  */
 const seen = vi.hoisted(() => ({ calls: [] as Array<{ method: string; projectId: unknown }> }));
@@ -68,8 +68,8 @@ vi.mock('react-plotly.js', () => ({
   default: () => React.createElement('div', { 'data-testid': 'plotly-stub' }),
 }));
 
-vi.mock('../api/generated', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
+vi.mock('../api/request', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/request')>();
   /**
    * Record the project, then REJECT. Deliberate: each panel then renders its own error
    * state, which needs no payload shape at all. The alternative — hand-modelling seven
@@ -77,30 +77,32 @@ vi.mock('../api/generated', async (importOriginal) => {
    * has nothing to do with project scope, and half of a hand-written oracle is where the
    * defects live. The call is recorded BEFORE the rejection, so the assertion is untouched.
    *
-   * `getEmbeddingList` is the exception and must RESOLVE: four of the seven panels select a
+   * The dataset list is the exception and must RESOLVE: four of the seven panels select a
    * dataset from it before they issue their own read, so a rejected list would mean those
    * four never reach the wire and the suite would silently prove nothing about them.
    */
-  const record =
-    (method: string, result?: unknown) =>
-    (args: { xProjectId?: string }) => {
-      seen.calls.push({ method, projectId: args?.xProjectId });
-      return result === undefined
-        ? Promise.reject(new Error(`stubbed ${method} failure`))
-        : Promise.resolve(result);
-    };
+  const METHOD_BY_PATH: Record<string, string> = {
+    '/embedding/list': 'list',
+    '/embedding/similarity': 'similarity',
+    '/embedding/projection': 'projection',
+    '/embedding/cluster': 'cluster',
+    '/embedding/metrics': 'metrics',
+    '/embedding/relationships': 'relationships',
+    '/embedding/knowledge-gaps': 'knowledgeGaps',
+    '/embedding/usage': 'usage',
+  };
   const DATASET = [{ id: ids.A, name: 'dataset', count: 10 }];
   return {
     ...actual,
-    EmbeddingsService: {
-      getEmbeddingList: record('list', DATASET),
-      getEmbeddingSimilarity: record('similarity'),
-      getEmbeddingProjection: record('projection'),
-      getEmbeddingCluster: record('cluster'),
-      getEmbeddingMetrics: record('metrics'),
-      getEmbeddingRelationships: record('relationships'),
-      getEmbeddingKnowledgeGaps: record('knowledgeGaps'),
-      getEmbeddingUsage: record('usage'),
+    http: {
+      ...actual.http,
+      get: (url: string, config?: { headers?: Record<string, unknown> }) => {
+        const method = METHOD_BY_PATH[url] ?? url;
+        seen.calls.push({ method, projectId: config?.headers?.['X-Project-ID'] });
+        return method === 'list'
+          ? Promise.resolve(DATASET)
+          : Promise.reject(new Error(`stubbed ${method} failure`));
+      },
     },
   };
 });
@@ -280,7 +282,7 @@ describe('Embedding — one selector, seven panels', () => {
       seen.calls = [];
       // eslint-disable-next-line no-await-in-loop
       await mountTab(tab, '/embedding');
-      // `embeddingsClient` would otherwise fall through to the ambient localStorage
+      // The shared client would otherwise fall through to the ambient localStorage
       // value here; the panels' `enabled` gates are what stop it.
       expect(seen.calls, `panel "${tab}" fired a request with no project selected`).toEqual([]);
       unmount();

@@ -47,6 +47,12 @@ try {
 } catch (error) {
   logger.error('❌ Environment variable validation failed', { error: (error as Error).message });
   if (process.env.NODE_ENV === 'production') {
+    // The logger has no console transport in production and its file transports flush
+    // asynchronously, so process.exit(1) below would lose the line above. Write ONE line to
+    // stderr synchronously. It names the missing KEYS only — never a value.
+    const missing = (error as { missing?: unknown }).missing;
+    const names = Array.isArray(missing) ? missing.map(String).join(', ') : 'unknown (see .env.example)';
+    fs.writeSync(2, `Environment variable validation failed; missing required keys: ${names}\n`);
     process.exit(1);
   } else {
     logger.warn('⚠️  Continuing in development mode despite validation errors');
@@ -142,16 +148,15 @@ export const config = {
 
   // INBOUND machine credential. The mirror of `mcp.authToken`: that one is
   // what this backend PRESENTS to the mcp-server; this one is what a headless agent must
-  // PRESENT to this backend on `POST /api/git/push-stats`.
+  // PRESENT to this backend on the task-attachment routes (`routes/taskAttachments.ts`).
   //
   // Why a static service token and not a JWT: `authenticateToken` only accepts user JWTs
   // and `auth.jwtExpiresIn` is 24h, so there is no way to credential a long-lived daemon
-  // without widening token lifetime for every human user — the wrong trade, and the task
-  // says so explicitly. A static token scoped to ONE route is the smaller blast radius.
+  // without widening token lifetime for every human user — the wrong trade. A static token accepted only on the task-attachment routes is the smaller blast radius.
   //
   // NO hardcoded value and NO default (configs-not-hardcoded). Empty when unset, and empty
   // means the agent path is CLOSED — `authenticateAgentOrUser` refuses rather than falling
-  // open. A user JWT still works on that route when this is unset. NEVER logged.
+  // open. A user JWT still works on those routes when this is unset. NEVER logged.
   agent: {
     pushToken: process.env.MANDREL_AGENT_TOKEN || '',
   },

@@ -10,7 +10,7 @@
  *
  * The backend-ownership split (`/api/*` Command backend vs `/api/v2/*` mcp-server)
  * is expressed ONLY as the path a domain method passes here; the caller of
- * `api.sessions.list()` vs `api.sessions.start()` cannot tell which backend serves
+ * `api.sessions.list()` vs `api.sessions.active()` cannot tell which backend serves
  * it. `/api/v2` is NOT versioning — it is an ownership boundary hidden at this layer.
  */
 import { apiClient, type ApiError } from '../services/api';

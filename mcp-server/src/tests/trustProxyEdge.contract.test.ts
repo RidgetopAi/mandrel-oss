@@ -5,6 +5,7 @@
  * x-real-ip, (4) the frontend nginx /api body limit admits the app's attachment limit.
  */
 import { describe, test, expect } from 'vitest';
+import { ATTACHMENT_MAX_BYTES } from '@mandrel/contracts';
 import { backendEnv, readRepoFile as read } from './helpers/composeEnv.js';
 
 describe('compose TRUST_PROXY', () => {
@@ -29,11 +30,8 @@ describe('frontend nginx /api body limit', () => {
     const mult = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase() as '' | 'k' | 'm' | 'g'];
     return Number(m[1]) * mult;
   };
-  test('client_max_body_size in location /api is >= MAX_ATTACHMENT_BYTES', () => {
-    const src = read('mandrel-command/backend/src/config/taskAttachments.ts');
-    const m = /MAX_ATTACHMENT_BYTES\s*=\s*(\d+)\s*\*\s*(\d+)\s*\*\s*(\d+)/.exec(src);
-    expect(m).not.toBeNull();
-    const appLimit = Number(m![1]) * Number(m![2]) * Number(m![3]);
+  test('client_max_body_size in location /api is >= ATTACHMENT_MAX_BYTES', () => {
+    const appLimit = ATTACHMENT_MAX_BYTES;
     expect(appLimit).toBe(5 * 1024 * 1024);
     const conf = read('mandrel-command/frontend/nginx.conf');
     const loc = /location \/api\s*\{([\s\S]*?)\n {4}\}/.exec(conf);

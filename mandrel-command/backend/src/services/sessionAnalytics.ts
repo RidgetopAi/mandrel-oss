@@ -9,12 +9,12 @@ import {
 import { DEFAULT_AGG_TIMEZONE } from '../config/analyticsTime';
 import { knownActorKind, type ActorKind } from '../config/actorRegistry';
 import { clampSessionListLimit } from '../config/sessionList';
+import { deriveSessionLiveness } from '../config/sessionLiveness';
+import { SessionLoopActivityService } from './sessionLoopActivity';
 import {
   contextCountSql,
   taskCountSql,
-  completedTaskCountSql,
-  decisionCountSql,
-  taskCompletionRateSql,
+  sessionListCountsSql,
 } from './sessionCounts';
 
 export interface SessionAnalytics {
@@ -814,7 +814,7 @@ export class SessionAnalyticsService {
    *
    * NO top-N truncation happens here: the caller gets every actor and rolls the tail up,
    * because a server-side cap would silently drop rows out of a total the same payload
-   * asserts. The `actor` values are returned VERBATIM (`builder-<id>` stays itself) —
+   * asserts. The `actor` values are returned VERBATIM (an agent family prefix plus an 8-character id stays itself) —
    * collapsing generated ids into a family is a semantic claim, out of scope by design.
    */
   static async getContextsByActor(
@@ -968,58 +968,69 @@ export class SessionAnalyticsService {
       const projParamRef = projParamRefList;
 
       // Get sessions with details (TS006-2: includes token tracking columns, TS007-2: includes activity columns)
+      // Shape: `page` selects + orders + limits the sessions FIRST; the counts
+      // are then computed in one grouped pass per child table, restricted to that page
+      // (sessionListCountsSql), instead of 7 correlated subqueries per row.
+      const counts = sessionListCountsSql('page', projParamRef);
       const sessionsQuery = `
+        WITH page AS (
+          SELECT s.*, p.name AS project_name
+          FROM sessions s
+          LEFT JOIN projects p ON s.project_id = p.id
+          ${whereClause}
+          -- TOTAL ORDER (the MCP-server half is an earlier change). s.started_at is
+          -- NOT UNIQUE — sessions started in the same instant tie, and this list is
+          -- LIMIT/OFFSET paged below. Page 1 and page 2 are two independent sorts of the same
+          -- tied block, so a partial order can hand the caller one session twice and never
+          -- show another. The tiebreaker is the PRIMARY KEY: unique (makes the composite
+          -- total), STABLE (does not move when the row is updated, so a page boundary cannot
+          -- shift under a concurrent write — which is why it is not updated_at), and cheap
+          -- (the PK btree already exists).
+          ORDER BY s.started_at DESC, s.id DESC
+          LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
+        )
         SELECT
-          s.id,
-          s.display_id,
-          s.project_id,
-          s.title,
-          s.description,
-          s.session_goal,
-          s.tags,
-          s.updated_at,
-          s.started_at,
-          s.ended_at,
-          s.last_activity_at,
+          page.id,
+          page.display_id,
+          page.project_id,
+          page.title,
+          page.description,
+          page.session_goal,
+          page.tags,
+          page.updated_at,
+          page.started_at,
+          page.ended_at,
+          page.last_activity_at,
+          page.last_heartbeat_at,
+          page.last_explicit_heartbeat_at,
+          page.expect_next_within_sec,
+          page.creation_reason,
           -- Tokens stay on the column: no child table, not recomputable, and for sessions
           -- zeroed by the pre-fix finish() that history is permanently lost (spec §9).
-          s.input_tokens,
-          s.output_tokens,
-          s.total_tokens,
+          page.input_tokens,
+          page.output_tokens,
+          page.total_tokens,
           -- tasks_updated has no child-table equivalent (an update leaves no per-session
           -- row), so it stays a counter column — correct now that only the incrementing
           -- choke point writes it.
-          s.tasks_updated,
-          s.lines_added,
-          s.lines_deleted,
-          s.lines_net,
-          s.files_modified_count,
-          s.productivity_score,
-          s.activity_count,
-          p.name as project_name,
-          EXTRACT(EPOCH FROM (COALESCE(s.ended_at, CURRENT_TIMESTAMP) - s.started_at)) / 60 as duration_minutes,
-          ${contextCountSql('s', projParamRef)} as contexts_count,
-          ${taskCountSql('s', projParamRef)} as tasks_count,
-          ${completedTaskCountSql('s', projParamRef)} as tasks_completed_count,
-          ${decisionCountSql('s', projParamRef)} as decisions_count,
-          s.status,  -- Use actual status column, not calculated
-          s.agent_type as type,
-          s.ai_model,
-          s.actor,
-          ${taskCompletionRateSql('s', projParamRef)} as task_completion_rate
-        FROM sessions s
-        LEFT JOIN projects p ON s.project_id = p.id
-        ${whereClause}
-        -- TOTAL ORDER (the MCP-server half is an earlier change). s.started_at is
-        -- NOT UNIQUE — sessions started in the same instant tie, and this list is
-        -- LIMIT/OFFSET paged below. Page 1 and page 2 are two independent sorts of the same
-        -- tied block, so a partial order can hand the caller one session twice and never
-        -- show another. The tiebreaker is the PRIMARY KEY: unique (makes the composite
-        -- total), STABLE (does not move when the row is updated, so a page boundary cannot
-        -- shift under a concurrent write — which is why it is not updated_at), and cheap
-        -- (the PK btree already exists).
-        ORDER BY s.started_at DESC, s.id DESC
-        LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
+          page.tasks_updated,
+          page.lines_added,
+          page.lines_deleted,
+          page.lines_net,
+          page.files_modified_count,
+          page.productivity_score,
+          page.activity_count,
+          page.project_name,
+          EXTRACT(EPOCH FROM (COALESCE(page.ended_at, CURRENT_TIMESTAMP) - page.started_at)) / 60 as duration_minutes,
+          ${counts.columns},
+          page.status,  -- Use actual status column, not calculated
+          page.agent_type as type,
+          page.ai_model,
+          page.actor,
+          page.actor_declared
+        FROM page
+        ${counts.joins}
+        ORDER BY page.started_at DESC, page.id DESC
       `;
       
       params.push(limit, offset);
@@ -1048,6 +1059,20 @@ export class SessionAnalyticsService {
         last_activity_at: row.last_activity_at,
         last_context_at: row.last_activity_at,
 
+        // LIVENESS: the owner's proof-of-life and the ONE derived state
+        // (config/sessionLiveness.ts). `liveness` is what the Sessions page groups on.
+        last_heartbeat_at: row.last_heartbeat_at ?? null,
+        // Latest EXPLICIT heartbeat only (migration 118): the sole input LOST derives from.
+        last_explicit_heartbeat_at: row.last_explicit_heartbeat_at ?? null,
+        // Cadence declared by the latest explicit heartbeat (migration 120); LOST input.
+        expect_next_within_sec: row.expect_next_within_sec ?? null,
+        // WHY the row exists (migration 068/117). 'connect' = minted by a client CONNECTING; with
+        // zero contexts/tasks the UI reads it as "connected · no writes yet".
+        creation_reason: row.creation_reason ?? null,
+        // Only the state is exposed: the clock-relative age fields would make every read differ
+        // (the UI computes ages from the timestamps itself).
+        liveness: deriveSessionLiveness(row).liveness,
+
         // Status and type
         status: row.status,
         session_type: row.type,
@@ -1059,6 +1084,9 @@ export class SessionAnalyticsService {
         // (pre-062 rows / header-less callers); serialized as null so callers can
         // group/slice by it.
         actor: row.actor ?? null,
+        // The actor AS THE CLIENT DECLARED IT (original case; migration 119) — display/link only,
+        // never identity. null = not recorded or same as `actor`.
+        actor_declared: row.actor_declared ?? null,
 
         // File metrics
         lines_added: row.lines_added || 0,
@@ -1104,8 +1132,28 @@ export class SessionAnalyticsService {
         tasksCount: parseInt(row.tasks_count) || 0,
       }));
       
+      // Loop activity: the newest handoff/event per card + the punch it names.
+      // ONE batched read for the page. A failure here must not blank the whole list — the
+      // cards simply render without the activity line — so it is logged, never swallowed.
+      let activityBySession: Awaited<ReturnType<typeof SessionLoopActivityService.latestForSessions>> = new Map();
+      try {
+        activityBySession = await SessionLoopActivityService.latestForSessions(sessions.map(s => s.id));
+      } catch (error) {
+        logger.error('Get sessions list: loop activity read failed', { error });
+      }
+      const enriched = sessions.map(s => {
+        const a = activityBySession.get(s.id);
+        return {
+          ...s,
+          latest_activity: a?.latest ?? null,
+          punch_activity: a?.punch ?? null,
+          inbound_link_activity: a?.inbound ?? null,
+          outbound_link_activity: a?.outbound ?? null,
+        };
+      });
+
       return {
-        sessions,
+        sessions: enriched,
         total
       };
     } catch (error) {

@@ -10,12 +10,16 @@ import {
   normalizeActor,
   SESSION_ACTOR_CONFIG,
 } from '../config/sessionActor';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry';
+
+const AGENT_ID = `${ACTOR_PREFIX_RULES[0].prefix}lane-delta`;
+const AGENT_ID_DOUBLE_HYPHEN = `${ACTOR_PREFIX_RULES[0].prefix}-lane-delta`;
 
 describe('normalizeActor', () => {
   test('lowercases + hyphenates whitespace + collapses/strips hyphens', () => {
     expect(normalizeActor('  Coordinator  ')).toBe('coordinator');
     expect(normalizeActor('Deploy Smoke')).toBe('deploy-smoke');
-    expect(normalizeActor('builder--281ef00d')).toBe('builder-281ef00d');
+    expect(normalizeActor(AGENT_ID_DOUBLE_HYPHEN)).toBe(AGENT_ID);
     expect(normalizeActor('-tick-')).toBe('tick');
   });
 
@@ -37,7 +41,7 @@ describe('parseActorParam', () => {
   test('accepts + normalizes valid actor slugs', () => {
     expect(parseActorParam('coordinator')).toBe('coordinator');
     expect(parseActorParam('  Tick ')).toBe('tick');
-    expect(parseActorParam('builder-281ef00d')).toBe('builder-281ef00d');
+    expect(parseActorParam(AGENT_ID)).toBe(AGENT_ID);
   });
 
   test('absent param → undefined (no filter)', () => {

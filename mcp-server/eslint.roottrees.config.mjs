@@ -47,6 +47,23 @@
 // mcp-server/node_modules, where they actually exist.
 import base from './eslint.config.js';
 
+// The shared package packages/contracts is linted from here, under the SAME rules as
+// mcp-server's src/ and scripts/. Its blocks are DERIVED from the imported config, not
+// restated: every block whose `files` include one of the two patterns below is copied
+// with just those patterns re-rooted under the package, so a later tightening of
+// mcp-server's rules reaches the package with no edit here. The package declares no
+// eslint of its own and holds no config file (a flat-config filename above another
+// workspace would flip that workspace's eslint 8 into flat mode — see the top of file).
+const CONTRACTS_ROOT = 'packages/contracts';
+const CONTRACTS_PATTERNS = ['src/**/*.ts', 'scripts/**/*.mjs'];
+
+const contractsBlocks = base
+  .filter((block) => Array.isArray(block.files) && block.files.some((f) => CONTRACTS_PATTERNS.includes(f)))
+  .map((block) => ({
+    ...block,
+    files: block.files.filter((f) => CONTRACTS_PATTERNS.includes(f)).map((f) => `${CONTRACTS_ROOT}/${f}`),
+  }));
+
 export default [
   {
     // Everything that owns its own lint config, or is not ours to lint. Narrow on
@@ -62,4 +79,5 @@ export default [
     ],
   },
   ...base,
+  ...contractsBlocks,
 ];

@@ -18,15 +18,7 @@
  * like config/recallConfig.ts:envInt.
  */
 
-/**
- * The id-prefix floor DEFAULT. This is the SAME value as idResolver.MIN_SHORT_ID_LENGTH
- * (8) — the floor the by-id resolver enforces — held as a local literal ONLY to avoid a
- * module-init cycle (idResolver imports this config; this config importing idResolver back
- * would read MIN_SHORT_ID_LENGTH inside its TDZ → ReferenceError). The id-resolution
- * LOGIC is not duplicated (idResolver remains the single source); only this one integer
- * default is mirrored. Keep the two in step if MIN_SHORT_ID_LENGTH ever changes.
- */
-const ID_PREFIX_FLOOR_DEFAULT = 8;
+import { shortIdFloorFromEnv } from '@mandrel/contracts';
 
 /** Read a positive-integer env var, falling back to `fallback` on missing/garbage. */
 function envInt(name: string, fallback: number): number {
@@ -42,13 +34,12 @@ function envInt(name: string, fallback: number): number {
  * only (so e.g. "ab" never floods the predicate with id matches).
  *
  * DEFAULT mirrors idResolver.MIN_SHORT_ID_LENGTH (8) — the SAME floor the by-id resolver
- * enforces (see ID_PREFIX_FLOOR_DEFAULT above for why it's a local literal, not an import).
+ * enforces; parsed by @mandrel/contracts shortIdFloorFromEnv, the one rule every floor shares.
  * The task allows tuning this down to 6; do it via the env override below, never a code edit.
  * env: SEARCH_ID_PREFIX_MIN_LENGTH
  */
-export const SEARCH_ID_PREFIX_MIN_LENGTH = envInt(
-  'SEARCH_ID_PREFIX_MIN_LENGTH',
-  ID_PREFIX_FLOOR_DEFAULT,
+export const SEARCH_ID_PREFIX_MIN_LENGTH = shortIdFloorFromEnv(
+  process.env.SEARCH_ID_PREFIX_MIN_LENGTH, // env-read: via-callers
 );
 
 /**

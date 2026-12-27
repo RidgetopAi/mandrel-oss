@@ -31,7 +31,7 @@
  *   - If A and B held the SAME grants but the guard only planted PROJECT-keyed rows, it
  *     would measure nothing at all — that is exactly the blindness described above.
  * So: identical grants, and the planted rows are OWNER-keyed (`feedback.user_id`,
- * `admin_users` identity). Project scoping cannot mask the answer and cannot supply it.
+ * `principals` identity). Project scoping cannot mask the answer and cannot supply it.
  * A/B is the pure pair; persona C exists only to carry one extra marker (below) and is
  * deliberately kept OUT of the ratchet population so it cannot pollute that purity.
  *
@@ -50,7 +50,7 @@
  * THE DATA POPULATION, AND WHY IT IS THE WHOLE ONE (C3)
  * =============================================================================
  * The ratchet below reads `information_schema` on the REAL MIGRATED SCHEMA and returns
- * every column with a FOREIGN KEY into an identity table (`admin_users`, `user`), plus the
+ * every column with a FOREIGN KEY into an identity table (`principals`, `user`), plus the
  * identity tables themselves. That derived set is asserted EQUAL, IN BOTH DIRECTIONS, to a
  * frozen inventory in which every member states its scoping INTENT and the reason for it.
  * A new FK-KEYED owner column therefore FAILS this suite until someone declares what it
@@ -138,8 +138,8 @@ const MARK_SHARED = 'ossharedmarkerproject';
 /** Every marker A must never see, and the persona each one belongs to. */
 const FOREIGN_MARKERS: ReadonlyArray<{ marker: string; owner: string }> = [
   { marker: MARK_B_FEEDBACK, owner: "B's feedback row (feedback.user_id)" },
-  { marker: MARK_B_ACCOUNT, owner: "B's account identity (admin_users)" },
-  { marker: MARK_C_GRANT, owner: "C's private project (user_project_access)" },
+  { marker: MARK_B_ACCOUNT, owner: "B's account identity (principals)" },
+  { marker: MARK_C_GRANT, owner: "C's private project (project_members)" },
 ];
 
 const NAME_A = 'osprobealice';
@@ -224,18 +224,6 @@ const FROZEN_VOLATILE: readonly string[] = [
   '/api/monitoring/services',
   '/api/monitoring/stats',
   '/api/monitoring/alerts',
-  '/api/monitoring/alert-rules',
-  '/api/monitoring/status',
-  '/api/monitoring/dashboard',
-  '/api/validation/schemas',
-  '/api/validation/stats',
-  '/api/validation/test/projects',
-  '/api/validation/test/tasks',
-  '/api/validation/health',
-  '/api/type-safety/demo',
-  '/api/type-safety/consistency',
-  '/api/type-safety/schema-sync',
-  '/api/type-safety/health',
 ];
 
 /**
@@ -244,7 +232,7 @@ const FROZEN_VOLATILE: readonly string[] = [
  * tables means "a person"), but both are asserted to EXIST below, so a rename fails here
  * rather than silently emptying the derivation.
  */
-const IDENTITY_TABLES = ['admin_users', 'user'] as const;
+const IDENTITY_TABLES = ['principals', 'user'] as const;
 
 type Intent = 'PRIVATE_PLANTED' | 'PROJECT_SCOPED' | 'UNRENDERED' | 'FOREIGN_SURFACE' | 'ADMIN_GATED';
 
@@ -270,7 +258,7 @@ type Intent = 'PRIVATE_PLANTED' | 'PROJECT_SCOPED' | 'UNRENDERED' | 'FOREIGN_SUR
  *                      named in the entry's `why`.
  */
 const OWNER_KEYED_INTENT: Readonly<Record<string, { intent: Intent; why: string }>> = {
-  'admin_users.id': {
+  'principals.id': {
     intent: 'PRIVATE_PLANTED',
     why: "the identity row itself — B's username/email carry MARK_B_ACCOUNT and A must never see them",
   },
@@ -278,29 +266,37 @@ const OWNER_KEYED_INTENT: Readonly<Record<string, { intent: Intent; why: string 
     intent: 'PRIVATE_PLANTED',
     why: 'free-text submissions, own-rows-only (migration 077) — the original leak',
   },
-  'user_project_access.user_id': {
+  'project_members.user_id': {
     intent: 'PRIVATE_PLANTED',
     why: "another user's grants are private; planted as C's grant to a project named with MARK_C_GRANT",
   },
-  'admin_users.auth_user_id': {
+  'principals.auth_user_id': {
     intent: 'PRIVATE_PLANTED',
     why: "the dashboard row's better-auth link (migration 109) — B is linked to a better-auth user whose id carries MARK_B_ACCOUNT, and A must never see it",
+  },
+  'user_branch_pins.user_id': {
+    intent: 'PRIVATE_PLANTED',
+    why: "a user's pinned TreeWalker branches (migration 111) — B pins a top-level drawer in the shared project and A's /api/treewalker/branches must not show it pinned",
   },
   'api_tokens.user_id': {
     intent: 'ADMIN_GATED',
     why: 'Settings → API tokens is admin-only (Reviewer F1); admin-vs-admin isolation (list own only, cross-user revoke 404) is apiTokens.db.test.ts',
   },
-  'user_project_access.granted_by': {
+  'project_members.granted_by': {
     intent: 'PRIVATE_PLANTED',
     why: 'the same grant row as user_id above — planted non-NULL by the fixture and moved by the same perturbation',
-  },
-  'sessions.user_id': {
-    intent: 'PROJECT_SCOPED',
-    why: 'an agent session is a project resource; user_id is provenance. Visibility is by project grant, guarded by unscopedListProjectScope.db.test.ts',
   },
   'auth_tokens.user_id': {
     intent: 'UNRENDERED',
     why: 'token rows are never returned by any route; invalidation is guarded by revokeSessionsInvalidatesTokens.db.test.ts',
+  },
+  'principal_project_state.principal_id': {
+    intent: 'UNRENDERED',
+    why: "a principal's current project per scope key (migration 131); no Command route reads the table",
+  },
+  'principals.owner_principal_id': {
+    intent: 'PRIVATE_PLANTED',
+    why: "the human who answers for an agent (migration 131) — /api/auth/profile spreads the caller's whole principals row, so it is rendered to its own session; B's is perturbed to C's id",
   },
   'user.id': { intent: 'FOREIGN_SURFACE', why: 'better-auth identity table, served by mcp-server not this app' },
   'account.userId': { intent: 'FOREIGN_SURFACE', why: 'better-auth credential linkage, served by mcp-server' },
@@ -402,11 +398,11 @@ type StringIntent = Intent | 'NOT_AN_OWNER';
  */
 const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: string }>> = {
   // ── PRIVATE_PLANTED: string columns that carry an identity this suite plants a marker into
-  'admin_users.username': {
+  'principals.username': {
     intent: 'PRIVATE_PLANTED',
     why: "B's username carries MARK_B_ACCOUNT and the whole GET surface is swept for it",
   },
-  'admin_users.email': {
+  'principals.email': {
     intent: 'PRIVATE_PLANTED',
     why: "B's email carries MARK_B_ACCOUNT — a second rendered field on the same private identity row",
   },
@@ -450,7 +446,11 @@ const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: 
   },
   'sessions.actor': {
     intent: 'PROJECT_SCOPED',
-    why: 'an agent session is a project resource and actor is provenance — the same deferral OWNER_KEYED_INTENT makes for sessions.user_id',
+    why: 'an agent session is a project resource and actor is provenance — an agent session is project-scoped; visibility is by project grant (guarded by unscopedListProjectScope.db.test.ts)',
+  },
+  'sessions.actor_declared': {
+    intent: 'PROJECT_SCOPED',
+    why: 'the actor as the client declared it (original case, migration 119) — display/link provenance beside sessions.actor, same project-resource deferral',
   },
   'sessions.agent_display_name': {
     intent: 'PROJECT_SCOPED',
@@ -484,18 +484,15 @@ const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: 
     why: 'who called decision_answer on a project-scoped decision (migration 104); same scope semantics as technical_decisions.decided_by one row up — provenance on the record, not an owner key',
   },
 
-  // ── UNRENDERED: the table name appears nowhere in the shipped backend source
-  'actor_project_defaults.actor': {
-    intent: 'UNRENDERED',
-    why: 'per-actor default project, read by mcp-server only; no route in this app touches the table',
+  'op_events.actor': {
+    intent: 'PROJECT_SCOPED',
+    why: 'who performed the operation an op_events row records; provenance on a project-scoped row. The SSE op feed (repos/opEventFeedRepo.ts) selects no actor column, and an op frame reaches only clients authorized for the row\'s project',
   },
+
+  // ── UNRENDERED: the table name appears nowhere in the shipped backend source
   'analysis_session_links.created_by': {
     intent: 'UNRENDERED',
     why: 'analysis/session correlation rows are not returned by any route in this app',
-  },
-  'analytics_events_shadow.actor': {
-    intent: 'UNRENDERED',
-    why: 'shadow-write table for the analytics migration; no route reads it',
   },
   'branch_membership_moves.actor': {
     intent: 'UNRENDERED',
@@ -525,10 +522,6 @@ const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: 
     intent: 'UNRENDERED',
     why: 'task claim/renew/release audit trail; no route reads it',
   },
-  'traffic_routing_config.updated_by': {
-    intent: 'UNRENDERED',
-    why: 'operator config table; no route reads it, and it carries no project_id',
-  },
 
   // ── FOREIGN_SURFACE: better-auth / OAuth tables owned by mcp-server, not by this app
   'user.email': { intent: 'FOREIGN_SURFACE', why: 'better-auth identity table, served by mcp-server not this app' },
@@ -544,18 +537,6 @@ const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: 
     intent: 'NOT_AN_OWNER',
     why: 'a category of agent (claude-code, mcp-client), one value shared by many actors',
   },
-  'sessions_shadow.agent_type': {
-    intent: 'NOT_AN_OWNER',
-    why: 'the same category column on the sessions shadow-write table',
-  },
-  'sessions_backup_52d295df_9b0d_4b13_812f_c7353b530d7b.agent_type': {
-    intent: 'NOT_AN_OWNER',
-    why: 'the same category column on a migration-era backup copy of sessions left in the schema',
-  },
-  'sessions_backup_64fbdb1e_d900_4b17_969c_2a34f53de6a3.agent_type': {
-    intent: 'NOT_AN_OWNER',
-    why: 'the same category column on a migration-era backup copy of sessions left in the schema',
-  },
 };
 
 /**
@@ -566,43 +547,43 @@ const STRING_OWNER_INTENT: Readonly<Record<string, { intent: StringIntent; why: 
  * silent, and it is the reason the pattern was widened before this file was committed.
  */
 const NON_IDENTITY_COLUMN_NAMES: readonly string[] = [
-  '_shadow_validation_hash', 'a_type', 'accessToken', 'action', 'active_branch', 'activity_type', 
+  'a_type', 'accessToken', 'action', 'active_branch', 'activity_type', 
   'adoption_challenges', 'ai_model', 'ai_model_used', 'analysis_context', 'analysis_method', 
   'analysis_scope', 'analyzer_name', 'analyzer_version', 'answer_note', 'answer_status',
   'attached_to_type', 'auth_session_id', 'b_type',
   'base_branch', 'blocked_on', 'branch_name', 'branch_type', 'category',
   'change_management_lessons', 'change_type', 'checksum', 'chosen', 'clientId', 'clientSecret',
   'commit_context_type', 'commit_sha', 'commit_type', 'component_type', 'confidence_level', 
-  'config_name', 'connection_id', 'content', 'content_hash', 
+  'config_name', 'connection_id', 'connection_key', 'content', 'content_hash', 
   'context_summary', 'context_type', 'created_via_connection', 'creation_commit', 
-  'creation_reason', 'current_commit_sha', 'current_sha', 'decision_type', 'dependency_type', 
-  'derived_action', 'description', 'direction', 'display_id', 'display_prefix', 'documentation', 'edge_type', 
+  'creation_reason', 'credential_id', 'credential_kind', 'current_commit_sha', 'current_sha', 'decision_type', 'dependency_type', 
+  'derived_action', 'description', 'direction', 'display_id', 'display_prefix', 'documentation', 'edge_type', 'effect', 'embedded_hash', 'entry', 
   'enhancement_strategy', 'error_class', 'error_message', 'event_type', 'evidence_type', 
   'failed_stage', 'failed_tier', 'failure_reason', 
   'failure_stage', 'file_hash', 'file_path', 'file_type', 'filename', 'from_type', 
-  'full_ref_name', 'git_repo_url', 'hash', 'health_status', 'icon', 'id', 'idToken', 
+  'full_ref_name', 'git_repo_url', 'hash', 'icon', 'id', 'idToken', 
   'idempotency_key', 'identifier', 'image', 'impact_direction', 'impact_level', 
   'impact_strength', 'impact_type', 'implementation_status', 'import_alias', 'import_path', 
-  'insight_type', 'ipAddress', 'kind', 'language', 'language_filter', 'last_modified_commit',
+  'insight_type', 'ipAddress', 'key_kind', 'kind', 'language', 'language_filter', 'last_modified_commit',
   'lessons_learned', 'link_type', 'mapping_method', 'matched_text', 'merge_strategy',
   'merge_target', 'message', 'mime', 'mint_via', 'mode', 'model', 'name', 'new_file_mode',
   'new_risks_discovered', 'no_edge_reason', 'notes', 'old_file_mode', 
-  'old_file_path', 'old_status', 'op', 'operation', 'origin', 'outcome', 'outcome_notes', 
+  'old_file_path', 'op', 'op_id', 'origin', 'outcome', 'outcome_notes', 
   'outcome_status', 'outcome_type', 'page', 'pair_key', 'password', 'password_hash', 
   'pattern_description', 'pattern_name', 'pattern_subtype', 'pattern_type', 'policy', 
   'prevention_strategy', 'priority', 'privateKey', 'problem_statement', 'process_improvements', 
   'processing_error', 'processing_status', 'project_path', 'provenance_class', 
   'provider', 'providerId', 'publicKey', 'question', 'rationale', 'reason', 'recommendation',
-  'recommendations_for_similar_decisions', 'record_type', 'referenceId', 'refreshId', 
+  'recommendations_for_similar_decisions', 'record_type', 'referenceId', 'request_id', 'refreshId', 
   'refreshToken', 'related_commit_sha', 'repository_url', 'retrospective_type', 
-  'risk_mitigation_effectiveness', 'role', 'root_directory', 'scope', 'sessionId', 
+  'risk_mitigation_effectiveness', 'role', 'root_directory', 'scope', 'scope_key', 'sessionId', 
   'session_goal', 'session_id', 'session_key', 'session_type', 'severity', 'short_sha', 
   'signature', 'softwareId', 'softwareStatement', 'softwareVersion', 'source', 
   'spine_type', 'stage', 'state', 'status', 'subject', 'subjectType',
-  'success_criteria', 'superseded_reason', 'sync_mode', 
-  'table_name', 'theme', 'thread', 'tier', 'tip_type', 'title', 'to_type', 'token', 
+  'success_criteria', 'superseded_reason', 'target_type', 
+  'theme', 'thread', 'tier', 'tip_type', 'title', 'to_type', 'token', 
   'tokenEndpointAuthMethod', 'token_hash', 'token_id', 'tools_or_resources_needed', 'tos', 'tree_sha', 
-  'trigger_type', 'type', 'unforeseen_risks', 'upstream_branch', 'uri', 'validation_hash', 
+  'trigger_type', 'type', 'unforeseen_risks', 'upstream_branch', 'uri', 
   'validation_notes', 'value', 'verdict', 'version', 'what_we_learned', 
   'what_we_would_do_differently', 'what_went_poorly', 'what_went_well', 'working_commit_sha', 
   'working_directory', ];
@@ -621,13 +602,14 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
   const purge = async (): Promise<void> => {
     await pool.query('DELETE FROM feedback WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
     await pool.query('DELETE FROM feedback WHERE username = ANY($1::text[])', [[NAME_A, NAME_B, NAME_C]]);
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
+    await pool.query('DELETE FROM branch_memberships WHERE project_id = ANY($1::uuid[])', [ALL_PROJECTS]);
     for (const t of ['tasks', 'contexts', 'technical_decisions', 'sessions']) {
       await pool.query(`DELETE FROM ${t} WHERE project_id = ANY($1::uuid[])`, [ALL_PROJECTS]);
     }
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [ALL_PROJECTS]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [ALL_USERS]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [ALL_USERS]);
     await pool.query('DELETE FROM "user" WHERE id = $1', [BA_B]);
   };
 
@@ -653,8 +635,29 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       [P_SHARED, `shared ctx ${MARK_SHARED}`]
     );
 
+    // A top-level drawer (task spine + one member context) in the SHARED project, so both
+    // users' /api/treewalker/branches has a row for B's pin (user_branch_pins)
+    // to mark. Created recently so it sits inside the default window for both personas.
+    const DRAWER_SPINE = '0a100001-0000-4000-8000-0a1000000d01';
+    const DRAWER_LEAF = '0a100001-0000-4000-8000-0a1000000d02';
+    await pool.query(
+      `INSERT INTO tasks (id, project_id, title, status, type, priority)
+       VALUES ($1,$2,$3,'in_progress','feature','medium')`,
+      [DRAWER_SPINE, P_SHARED, `shared drawer ${MARK_SHARED}`]
+    );
+    await pool.query(
+      `INSERT INTO contexts (id, project_id, context_type, content) VALUES ($1,$2,'discussion',$3)`,
+      [DRAWER_LEAF, P_SHARED, `shared drawer leaf ${MARK_SHARED}`]
+    );
+    await pool.query(
+      `INSERT INTO branch_memberships (record_id, record_type, spine_id, spine_type,
+          attached_to_id, attached_to_type, source, project_id)
+       VALUES ($1,'context',$2,'task',$2,'task','recorded',$3)`,
+      [DRAWER_LEAF, DRAWER_SPINE, P_SHARED]
+    );
+
     // B's `theme` and `default_project_id` differ from A's defaults ON PURPOSE. They are
-    // owner-keyed columns on `admin_users` and they are what makes
+    // owner-keyed columns on `principals` and they are what makes
     // GET /api/users/preferences DIVERGE between two otherwise-identical users. Without a
     // divergent value that endpoint returns byte-identical bodies to A and B, and an
     // owner-scoping guard would classify a genuinely owner-scoped route as insensitive —
@@ -662,7 +665,7 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
     // sensitivity ratchet below reported /api/users/preferences ABSENT from the derived
     // set. The divergent input must be IN the population, not merely adjacent to it.
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, theme, default_project_id) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, theme, default_project_id) VALUES
         ($1,$4,$7,$10,'user',true,'light',NULL),
         ($2,$5,$8,$10,'user',true,'dark',$11),
         ($3,$6,$9,$10,'user',true,'light',NULL)`,
@@ -676,16 +679,16 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
     );
 
     // B's dashboard row is LINKED to a better-auth user (migration 109) whose
-    // id carries B's account marker, so admin_users.auth_user_id is inside the sweep.
+    // id carries B's account marker, so principals.auth_user_id is inside the sweep.
     await pool.query(
       `INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $1, $2, true)`,
       [BA_B, `${BA_B}@x.test`]
     );
-    await pool.query('UPDATE admin_users SET auth_user_id = $1 WHERE id = $2', [BA_B, U_B]);
+    await pool.query('UPDATE principals SET auth_user_id = $1 WHERE id = $2', [BA_B, U_B]);
 
     // THE PURE PAIR: A and B hold IDENTICAL grants. C's grant is the one A must not see.
     await pool.query(
-      `INSERT INTO user_project_access (user_id, project_id, granted_by) VALUES
+      `INSERT INTO project_members (user_id, project_id, granted_by) VALUES
         ($1,$3,$1),($2,$3,$2),($4,$5,$4)`,
       [U_A, U_B, P_SHARED, U_C, P_C_ONLY]
     );
@@ -813,11 +816,13 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
           .map(([k]) => k)
           .sort()
       ).toEqual([
-        'admin_users.auth_user_id',
-        'admin_users.id',
         'feedback.user_id',
-        'user_project_access.granted_by',
-        'user_project_access.user_id',
+        'principals.auth_user_id',
+        'principals.id',
+        'principals.owner_principal_id',
+        'project_members.granted_by',
+        'project_members.user_id',
+        'user_branch_pins.user_id',
       ]);
     });
 
@@ -970,7 +975,7 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       expect(gated.length).toBeGreaterThan(0);
       expect(Object.keys(ADMIN_GATED_ROUTES).sort()).toEqual(gated);
       // The premise: no persona is an admin (requireAdmin would let an admin through).
-      const roles = await pool.query('SELECT role FROM admin_users WHERE id = ANY($1::uuid[])', [ALL_USERS]);
+      const roles = await pool.query('SELECT role FROM principals WHERE id = ANY($1::uuid[])', [ALL_USERS]);
       expect(roles.rows.length).toBe(ALL_USERS.length);
       expect(roles.rows.filter((r) => r.role === 'admin')).toEqual([]);
       const open: string[] = [];
@@ -1026,7 +1031,7 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       expect(fb.rows.filter((r) => contains(r.message, MARK_B_FEEDBACK))).toHaveLength(2);
 
       const acct = await pool.query(
-        'SELECT username, email, theme, default_project_id, auth_user_id FROM admin_users WHERE id = ANY($1::uuid[]) ORDER BY id',
+        'SELECT username, email, theme, default_project_id, auth_user_id FROM principals WHERE id = ANY($1::uuid[]) ORDER BY id',
         [[U_A, U_B]]
       );
       expect(contains(acct.rows[1].username, MARK_B_ACCOUNT)).toBe(true);
@@ -1040,7 +1045,7 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       expect([acct.rows[0].default_project_id, acct.rows[1].default_project_id]).toEqual([null, P_SHARED]);
 
       const grant = await pool.query(
-        `SELECT p.name FROM user_project_access a JOIN projects p ON p.id = a.project_id
+        `SELECT p.name FROM project_members a JOIN projects p ON p.id = a.project_id
           WHERE a.user_id = $1`,
         [U_C]
       );
@@ -1049,7 +1054,7 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       // THE PURE PAIR, asserted rather than assumed: A and B differ ONLY in owned rows.
       const pair = await pool.query(
         `SELECT u.id, u.role, array_agg(a.project_id::text ORDER BY a.project_id) AS grants
-           FROM admin_users u LEFT JOIN user_project_access a ON a.user_id = u.id
+           FROM principals u LEFT JOIN project_members a ON a.user_id = u.id
           WHERE u.id = ANY($1::uuid[]) GROUP BY u.id, u.role ORDER BY u.id`,
         [[U_A, U_B]]
       );
@@ -1217,8 +1222,8 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
 
       // ── THE PERTURBATION: one write per PRIVATE_PLANTED table, never just the one that
       // happens to carry free text. A marker can only live in a column wide enough to hold
-      // it, so `admin_users.theme` (a CHECK-constrained enum) and
-      // `admin_users.default_project_id` (a uuid) are UNMARKABLE and the marker sweep is
+      // it, so `principals.theme` (a CHECK-constrained enum) and
+      // `principals.default_project_id` (a uuid) are UNMARKABLE and the marker sweep is
       // structurally blind to them. MEASURED by Reviewer on this branch:
       // a /api/users/preferences that returned EVERY user's theme and default
       // project passed this suite 16/16 — the leak class this file was written for,
@@ -1238,17 +1243,32 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
             ),
         },
         {
-          table: 'admin_users',
+          table: 'principals',
           // The UNMARKABLE columns. B was seeded 'dark'; this moves it.
-          apply: () => pool.query('UPDATE admin_users SET theme = $2 WHERE id = $1', [U_B, 'light']),
+          apply: () =>
+            pool.query('UPDATE principals SET theme = $2, owner_principal_id = $3 WHERE id = $1', [
+              U_B,
+              'light',
+              U_C,
+            ]),
         },
         {
-          table: 'user_project_access',
+          table: 'project_members',
           // C's private grant set. Also unmarkable: the row is (uuid, uuid, uuid).
           apply: () =>
             pool.query(
-              'INSERT INTO user_project_access (user_id, project_id, granted_by) VALUES ($1,$2,$1)',
+              'INSERT INTO project_members (user_id, project_id, granted_by) VALUES ($1,$2,$1)',
               [U_C, P_SHARED]
+            ),
+        },
+        {
+          table: 'user_branch_pins',
+          // B pins the top-level drawer the fixture plants in the shared project.
+          apply: () =>
+            pool.query(
+              `INSERT INTO user_branch_pins (user_id, project_id, spine_id)
+               VALUES ($1,$2,'0a100001-0000-4000-8000-0a1000000d01')`,
+              [U_B, P_SHARED]
             ),
         },
       ];
@@ -1279,11 +1299,14 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       // feedback -> B's own list, and the marker really is in it.
       expect(movedForB).toContain('/api/feedback');
       expect(contains(afterB['/api/feedback'], MARK_B_PERTURB)).toBe(true);
-      // admin_users.theme -> B's own preferences, with no marker available at all.
+      // principals.theme -> B's own preferences, with no marker available at all.
       expect(movedForB).toContain('/api/users/preferences');
-      // user_project_access -> C's own project list.
+      // project_members -> C's own project list.
       expect(cProjectsAfter).not.toEqual(cProjectsBefore);
       expect(contains(cProjectsAfter, MARK_SHARED)).toBe(true);
+      // user_branch_pins -> B's own branch list, now marking the drawer pinned.
+      expect(movedForB).toContain('/api/treewalker/branches');
+      expect(afterB['/api/treewalker/branches']).toMatch(/"pinned":\s*true/);
     });
 
     it('THE PROPERTY: A\'s entire GET surface does not move when B\'s private rows change', () => {
@@ -1319,20 +1342,23 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       );
       expect({ table: 'feedback', n: fb.rows[0].n }).toEqual({ table: 'feedback', n: 1 });
 
-      const theme = await pool.query('SELECT theme FROM admin_users WHERE id = $1', [U_B]);
-      expect({ table: 'admin_users', theme: theme.rows[0].theme }).toEqual({
-        table: 'admin_users',
+      const theme = await pool.query('SELECT theme FROM principals WHERE id = $1', [U_B]);
+      expect({ table: 'principals', theme: theme.rows[0].theme }).toEqual({
+        table: 'principals',
         theme: 'light',
       });
 
       const grants = await pool.query(
-        'SELECT COUNT(*)::int AS n FROM user_project_access WHERE user_id = $1 AND granted_by = $1',
+        'SELECT COUNT(*)::int AS n FROM project_members WHERE user_id = $1 AND granted_by = $1',
         [U_C]
       );
-      expect({ table: 'user_project_access', n: grants.rows[0].n }).toEqual({
-        table: 'user_project_access',
+      expect({ table: 'project_members', n: grants.rows[0].n }).toEqual({
+        table: 'project_members',
         n: 2,
       });
+
+      const pins = await pool.query('SELECT COUNT(*)::int AS n FROM user_branch_pins WHERE user_id = $1', [U_B]);
+      expect({ table: 'user_branch_pins', n: pins.rows[0].n }).toEqual({ table: 'user_branch_pins', n: 1 });
     });
   });
 
@@ -1371,8 +1397,10 @@ describeDb('owner-scoped reads are confined to the caller\'s own rows', () => {
       '/api/feedback',
       // The caller's own account row.
       '/api/auth/profile',
-      // The caller's own theme + default project (admin_users columns, an earlier task §A).
+      // The caller's own theme + default project (principals columns, an earlier task §A).
       '/api/users/preferences',
+      // The caller's own pinned branches: `pinned` is per-user (user_branch_pins).
+      '/api/treewalker/branches',
     ];
     expect([...derived].sort()).toEqual([...FROZEN_OWNER_SENSITIVE].sort());
   }, 240000);

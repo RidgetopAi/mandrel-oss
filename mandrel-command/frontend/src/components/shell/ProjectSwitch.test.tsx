@@ -44,8 +44,12 @@ const BETA: Project = {
   last_activity: '2026-06-02T00:00:00.000Z',
 };
 
-const settings = vi.hoisted(() => ({ defaultProjectId: undefined as string | undefined }));
+const settings = vi.hoisted(() => ({
+  defaultProjectId: undefined as string | undefined,
+  defaultProjectState: undefined as undefined | 'loaded' | 'none' | 'unreadable',
+}));
 const projectList = vi.hoisted(() => ({ value: [] as unknown[] }));
+const projectsRead = vi.hoisted(() => ({ error: null as Error | null }));
 
 vi.mock('../../contexts/AuthContext', () => ({
   useAuthContext: () => ({ isAuthenticated: true, isLoading: false }),
@@ -54,13 +58,16 @@ vi.mock('../../hooks/useProjects', () => ({
   useProjects: () => ({
     data: { projects: projectList.value },
     isLoading: false,
-    error: null,
+    error: projectsRead.error,
     refetch: vi.fn().mockResolvedValue({ data: { projects: projectList.value } }),
   }),
-  useAllSessions: () => ({ data: { data: { sessions: [] } }, isLoading: false, error: null }),
+  useLatestSession: () => ({ data: { session: null }, isLoading: false, error: null }),
 }));
 vi.mock('../../hooks/useSettings', () => ({
-  useSettings: () => ({ defaultProjectId: settings.defaultProjectId }),
+  useSettings: () => ({
+    defaultProjectId: settings.defaultProjectId,
+    defaultProjectState: settings.defaultProjectState,
+  }),
 }));
 vi.mock('../../hooks/useErrorHandler', () => ({
   useErrorHandler: () => ({
@@ -149,7 +156,9 @@ function unmount() {
 
 beforeEach(() => {
   settings.defaultProjectId = BETA.id;
+  settings.defaultProjectState = undefined;
   projectList.value = [ALPHA, BETA];
+  projectsRead.error = null;
   localStorage.clear();
   localStorage.setItem('aidis_user', JSON.stringify({ id: 'u-alice', username: 'alice' }));
   resetProjectSelection();
@@ -281,5 +290,57 @@ describe('ProjectSwitch — a ?project= deep link SETS the switch', () => {
     await mount('/tasks?project=cccccccc-3333-4333-8333-333333333333');
     expect(trigger().textContent).toContain(BETA.name);
     expect(scoped.projectId).toBe(BETA.id);
+  });
+});
+
+describe('ProjectSwitch — D2: one notice when the default project could not be read', () => {
+  const NOTICE = '[data-testid="project-switch-default-unreadable"]';
+  const notices = () => container.querySelectorAll(NOTICE);
+  const selectEl = () => container.querySelector('[aria-label="Project"]') as HTMLButtonElement;
+
+  beforeEach(() => {
+    settings.defaultProjectId = undefined;
+  });
+
+  it("unreadable → exactly one notice naming the project the select displays; select stays enabled", async () => {
+    settings.defaultProjectState = 'unreadable';
+    await mount();
+    expect(notices().length).toBe(1);
+    const shown = trigger().textContent ?? '';
+    const name = [ALPHA.name, BETA.name].find((n) => shown.includes(n));
+    expect(name).toBeTruthy();
+    expect(notices()[0].textContent).toBe(`Couldn't load your default project; showing ${name}`);
+    expect(selectEl().disabled).toBe(false);
+    expect(trigger().getAttribute('aria-disabled')).not.toBe('true');
+  });
+
+  it.each(['none', 'loaded', undefined] as const)('state %s → no notice', async (state) => {
+    settings.defaultProjectState = state;
+    await mount();
+    expect(notices().length).toBe(0);
+  });
+
+  it('projects unavailable → no notice', async () => {
+    settings.defaultProjectState = 'unreadable';
+    projectList.value = [];
+    projectsRead.error = new Error('projects read failed');
+    await mount();
+    // The list read really failed: the context reports it as unavailable, not just empty.
+    expect(scoped.unavailable).toBe(true);
+    expect(notices().length).toBe(0);
+  });
+
+  it('picking a project clears the notice', async () => {
+    settings.defaultProjectState = 'unreadable';
+    await mount();
+    expect(notices().length).toBe(1);
+    await pick(ALPHA.name);
+    expect(notices().length).toBe(0);
+  });
+
+  it('a ?project= deep link in effect → no notice', async () => {
+    settings.defaultProjectState = 'unreadable';
+    await mount(`/tasks?project=${ALPHA.id}`);
+    expect(notices().length).toBe(0);
   });
 });

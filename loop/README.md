@@ -43,11 +43,14 @@ mandrel-loop --version
 1. **Get a Mandrel token.** On hosted Mandrel, create one in **Settings → API tokens**. On a
    self-hosted server, use the server's `MCP_AUTH_TOKEN` (in its `.env`). Export it as
    `MANDREL_TOKEN` (or the name you set in `mandrel.tokenEnv`).
-2. **Create the Mandrel project.** `mandrel.project` must name a project that already exists. From
-   any MCP client connected to your Mandrel (Claude Code, Claude.ai), call
+2. **Create the Mandrel project from an MCP client first.** `mandrel.project` must name a project
+   that already exists. From any MCP client connected to your Mandrel (Claude Code, Claude.ai), call
    `project({action:'create', name:'my-project'})`; `project({action:'list'})` shows what exists.
-   `doctor` checks it, and when the project is missing it names the projects your token can see.
-   A self-hosted server also answers plain HTTP. Replace the URL, token and name with your own:
+   This is the way to do it on hosted Mandrel, which refuses the plain-HTTP `/mcp/tools/*` routes
+   (HTTP 405). `doctor` checks it, and when the project is missing it names the projects your token can see.
+
+   **Self-hosted only:** a self-hosted server also answers plain HTTP, so this curl recipe works there
+   and nowhere else. Replace the URL, token and name with your own:
 
    ```bash
    curl -X POST "<mandrel.url>/mcp/tools/project_create" \
@@ -117,10 +120,11 @@ JSON
 | `lanes` | `1` | Workers dispatched per tick. |
 | `tickSeconds` | `300` | Seconds between ticks in `run`. |
 | `merge.mode` | `pr` | `pr` or `direct` (see below). |
+| `merge.push` | `true` | `direct` mode only: `false` merges into the local `main` and never fetches or pushes. A repo with no remote named by `repos.<tag>.remote` behaves the same way, and `doctor` skips `git-ls-remote` for it. |
 | `worker.timeoutMinutes` | `45` | Wall-clock limit for one worker attempt. |
 | `worker.maxAttempts` | `2` | Attempts before a punch is tagged `loop:exhausted` and left alone. |
 | `worker.permissionMode` | `bypassPermissions` | Passed to `claude --permission-mode`. The worker runs unattended, so read [hardened mode](../docs/loop/hardened-mode.md). |
-| `worker.allowRoot` | `false` | Allow running as uid 0. Only for throwaway containers. |
+| `worker.allowRoot` | `false` | Allow running as uid 0. Only for throwaway containers. When true the loop passes `IS_SANDBOX=1` to the worker and critic, which Claude Code requires to run as root. `doctor` fails as root while this is false and names the key. |
 | `critic.permissionMode` | same as `worker.permissionMode` (`bypassPermissions`) | Passed to the critic's `claude --permission-mode`. The critic must run node/npm to measure; without a mode every verdict is `COULD-NOT-MEASURE`. |
 | `critic.maxAttempts` | `2` | Critic runs per punch before it stops retrying. |
 | `critic.allowSameModel` | `false` | Permit worker and critic to be the same model. |
@@ -163,7 +167,7 @@ fix hint: `mandrel-ping` (Mandrel answers an MCP initialize at `<mandrel.url>/mc
 `mandrel-endpoint` (that URL is an MCP endpoint, not a 400/404/405), `mandrel-auth` (the server accepts
 the token), `mandrel-project` (the configured project exists, through one `task` gateway call), `repo-path` and `repo-git` (each repo path exists and is a git repository),
 `git-ls-remote` (the repo's remote accepts `git ls-remote` with the current credentials) and
-`git-identity` (git has `user.name` and `user.email` for commits) and `task-claims` (the Mandrel
+`agent-binary` (the binary of each role's agent is on `PATH`), `agent-env` (each env var a role's agent needs, such as `AMP_API_KEY` for `amp`, is set; presence only), `git-identity` (git has `user.name` and `user.email` for commits) and `task-claims` (the Mandrel
 server has task claims enabled, which the loop needs to claim every task).
 
 ### `once`: one tick

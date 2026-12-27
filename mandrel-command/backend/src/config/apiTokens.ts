@@ -1,10 +1,17 @@
 /**
- * API tokens — the named config for MINTING per-user API tokens from Settings → API tokens
- *. The mcp-server VERIFIES them
- * (mcp-server/src/config/apiTokenConfig.ts); the two services share no package, so the
- * prefix and the digest rule are pinned on both sides to ONE golden vector (below, and its
- * twin there). apiTokens.test.ts asserts this side reproduces it.
+ * API tokens — the named config for MINTING per-user API tokens from Settings → API tokens.
+ * The mcp-server VERIFIES them (mcp-server/src/config/apiTokenConfig.ts). The prefix, role
+ * scopes, default role and golden digest vector are declared once, in @mandrel/contracts.
  */
+
+import {
+  API_TOKEN_PREFIX,
+  API_TOKEN_ROLES,
+  API_TOKEN_DEFAULT_ROLE,
+} from '@mandrel/contracts';
+
+export { API_TOKEN_GOLDEN_VECTOR } from '@mandrel/contracts';
+export type { ApiTokenRole } from '@mandrel/contracts';
 
 const intFromEnv = (name: string, fallback: number): number => {
   const raw = process.env[name]; // env-read: via-callers
@@ -15,7 +22,12 @@ const intFromEnv = (name: string, fallback: number): number => {
 export const API_TOKEN_CONFIG = {
   /** Every token starts with this, so a leaked one is recognizable on sight (and by a
    *  secret scanner), and the mcp-server only does a lookup for bearers that carry it. */
-  prefix: 'mdl_',
+  prefix: API_TOKEN_PREFIX,
+  /** Role scopes a token can be minted with. `full` is the default; `worker` / `critic` are
+   *  enforced by the mcp-server on punch build/verdict writes; `read` may call read operations
+   *  only (every write is refused). */
+  roles: API_TOKEN_ROLES,
+  defaultRole: API_TOKEN_DEFAULT_ROLE,
   /** CSPRNG bytes in the secret body (256 bits), rendered base64url (43 chars). */
   randomBytes: 32,
   /** Characters of the plaintext kept as the non-secret display prefix (`mdl_` + 8).
@@ -33,13 +45,4 @@ export const API_TOKEN_CONFIG = {
     windowMs: 15 * 60 * 1000,
     max: intFromEnv('MANDREL_API_TOKEN_CREATE_RATE_MAX', 10),
   },
-} as const;
-
-/**
- * The cross-service contract, as data: sha256 of the plaintext, lower-case hex. The
- * mcp-server's apiTokenConfig.ts carries the identical pair.
- */
-export const API_TOKEN_GOLDEN_VECTOR = {
-  plaintext: 'mdl_golden-vector-not-a-real-token',
-  sha256Hex: 'a1d5cfd6629b8bddf4dc4fbeb1311aa8773617109e89ba42820299ae0b1203b0',
 } as const;

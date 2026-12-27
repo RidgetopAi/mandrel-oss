@@ -28,6 +28,7 @@ import {
   FilesPanel,
   TimelinePanel,
 } from './sessionDetail/panels';
+import { LoopActivityPanel } from './sessions/loopActivity';
 import { ChevronLeftIcon } from './sessionDetail/icons';
 import { useSessionDetail, useSessionFiles } from './sessionDetail/hooks';
 import styles from './sessionDetail/SessionDetail.module.css';
@@ -105,6 +106,11 @@ const SessionDetail: React.FC = () => {
           error={files.error}
         />
       ),
+    },
+    {
+      key: 'handoffs',
+      label: label('Handoffs', (session.loop_activities ?? []).length),
+      content: <LoopActivityPanel activities={session.loop_activities} />,
     },
     { key: 'timeline', label: 'Timeline', content: <TimelinePanel detail={session} /> },
   ];

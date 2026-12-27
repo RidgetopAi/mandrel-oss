@@ -52,8 +52,21 @@
  * Nothing here deletes an edge. The move is reversible by moving the record back.
  */
 
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
+import type { CallContext } from '../identity/callContext.js';
+import {
+  findProjectsByIdOrName,
+  lockRecordForMove,
+  setRecordProject,
+  followSatellite,
+  countTouchingEdges,
+  restampEdges,
+  markCrossProjectEdges,
+  countDanglingEdges,
+  countCallerSlotPositions,
+} from '../repos/reprojectRepo.js';
 import { logger } from '../utils/logger.js';
 import { resolveMintEndpoint } from '../utils/idResolver.js';
 import {
@@ -140,12 +153,9 @@ const CROSS_PROJECT_KEYS = [
  */
 async function resolveProject(
   identifier: string,
-  client: Pool | PoolClient,
+  client: Pool | Queryable,
 ): Promise<{ id: string; name: string } | null> {
-  const res = await client.query(
-    `SELECT id::text AS id, name FROM projects WHERE id::text = $1 OR name = $1 LIMIT 2`,
-    [identifier],
-  );
+  const res = await findProjectsByIdOrName(client, identifier);
   if (res.rows.length === 0) return null;
   if (res.rows.length > 1) {
     // A name that is also a uuid string is the only way to get here; refuse rather than pick.
@@ -165,9 +175,21 @@ export interface ReprojectInput {
   toProject: string;
 }
 
+/** The call of a project_move_record: present only when the route context carries a CallContext. */
+export interface ReprojectCall {
+  call: CallContext;
+  /** The connection the session lookup is scoped to, when the route has one. */
+  connectionId?: string;
+}
+
 /**
  * MOVE the record. One transaction: either the record and every follower land in the
  * destination together, or nothing moves.
+ *
+ * With a `moveCall` the steps run in a strict unit of work (services/reprojectUow.ts): the unit
+ * opens the transaction and appends exactly one op_events row as its last statement, so this path
+ * issues no BEGIN, COMMIT or ROLLBACK of its own. With no call the steps run in this function's own
+ * transaction, as before, and the call is counted.
  *
  * THE ID IS RESOLVED ACROSS PROJECTS, ON PURPOSE. Every other id-taking op scopes short-id
  * resolution to the caller's project, which is right for them and wrong here: the record
@@ -178,10 +200,12 @@ export interface ReprojectInput {
 export async function moveRecord(
   input: ReprojectInput,
   pool: Pool = db,
+  moveCall?: ReprojectCall,
 ): Promise<ReprojectResult> {
   const { recordType } = input;
-  const table = RECORD_TABLE[recordType];
 
+  // Destination and record-id resolution (and, in the unit path, the session lookup) run BEFORE
+  // any transaction opens: they may touch the pool.
   const destination = await resolveProject(input.toProject, pool);
   if (!destination) {
     throw new ReprojectError(
@@ -198,106 +222,130 @@ export async function moveRecord(
     pool,
   );
 
+  if (moveCall) {
+    const { runRecordMove } = await import('./reprojectUow.js');
+    const moved = await runRecordMove(pool, moveCall, (q) =>
+      moveRecordSteps(q, recordType, recordId, destination),
+    );
+    if (moved.moved) logMove(moved);
+    return moved;
+  }
+
+  moveWithoutCallCount += 1;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
-    // Lock the record row and read the BEFORE state inside the transaction, so a concurrent
-    // move of the same record serializes behind this one instead of interleaving.
-    const createdAtColumn = RECORD_CREATED_AT_COLUMN[recordType];
-    const before = await client.query(
-      `SELECT project_id::text AS project_id, ${createdAtColumn} AS created_at,
-              session_id::text AS session_id
-         FROM ${table} WHERE id = $1 FOR UPDATE`,
-      [recordId],
-    );
-    if (before.rows.length === 0) {
-      // Only reachable if the row was deleted between resolution and the lock.
-      throw new ReprojectError(
-        `${recordType} ${recordId} no longer exists — nothing was moved.`,
-      );
-    }
-    const sourceId: string | null = before.rows[0].project_id;
-    const preserved = {
-      createdAt: new Date(before.rows[0].created_at).toISOString(),
-      sessionId: before.rows[0].session_id ?? null,
-    };
-
-    const sourceRow = sourceId ? await resolveProject(sourceId, client) : null;
-    const fromProject = sourceRow ?? { id: sourceId ?? '', name: sourceId ? '(unknown)' : '(none)' };
-
-    // ALREADY THERE → a no-op, reported as one. Not an error: asking for a state the system
-    // is already in is a reasonable thing for a UI button to do twice.
-    if (sourceId === destination.id) {
-      await client.query('ROLLBACK');
-      return {
-        recordType,
-        recordId,
-        fromProject,
-        toProject: destination,
-        moved: false,
-        preserved,
-        satellites: [],
-        edges: { touched: 0, restamped: 0, crossProject: 0, dangling: 0 },
-        strandedPositions: 0,
-      };
-    }
-
-    // ── 1. the record row itself. project_id ONLY. ────────────────────────────────────
-    // Every other column is untouched — INCLUDING created_at, session_id and (for tasks)
-    // updated_at and version. A move changes where the record is FILED, not what it says,
-    // so bumping updated_at would reorder every "recently updated" view for a record whose
-    // content did not change, and bumping `version` would invalidate a live claim holder's
-    // optimistic update for a change that has nothing to do with them.
-    await client.query(`UPDATE ${table} SET project_id = $2 WHERE id = $1`, [
-      recordId,
-      destination.id,
-    ]);
-
-    // ── 2. the followers, straight off the declared registry ─────────────────────────
-    const satellites: SatelliteMoveCount[] = [];
-    for (const entry of followersFor(recordType)) {
-      // Column names come from the frozen registry, never from caller input; the record id
-      // and both project ids are BOUND parameters.
-      const predicate = entry.match!.columns.map((c) => `${c} = $1`).join(' OR ');
-      const res = await client.query(
-        `UPDATE ${entry.table} SET project_id = $2 WHERE (${predicate}) AND project_id = $3`,
-        [recordId, destination.id, sourceId],
-      );
-      if (res.rowCount) satellites.push({ table: entry.table, rows: res.rowCount });
-    }
-
-    // ── 3. the edge policy ───────────────────────────────────────────────────────────
-    const edges = await applyEdgePolicy(recordId, destination.id, client);
-
-    // ── 4. what we deliberately did NOT move, counted so it is not invisible ─────────
-    const strandedPositions = await countStrandedPositions(recordId, sourceId, recordType, client);
-
-    await client.query('COMMIT');
-
-    logger.info(
-      `📦 reproject: ${recordType} ${recordId} ${fromProject.name} → ${destination.name} ` +
-        `(edges touched=${edges.touched} restamped=${edges.restamped} ` +
-        `cross=${edges.crossProject} dangling=${edges.dangling})`,
-    );
-
-    return {
-      recordType,
-      recordId,
-      fromProject,
-      toProject: destination,
-      moved: true,
-      preserved,
-      satellites,
-      edges,
-      strandedPositions,
-    };
+    const result = await moveRecordSteps(client, recordType, recordId, destination);
+    // ALREADY THERE → a no-op, reported as one. Nothing was written, so nothing is committed.
+    await client.query(result.moved ? 'COMMIT' : 'ROLLBACK');
+    if (result.moved) logMove(result);
+    return result;
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   } finally {
     client.release();
   }
+}
+
+let moveWithoutCallCount = 0;
+
+/** How many moves arrived with no CallContext and ran in their own transaction since process start. */
+export function reprojectWithoutCallCount(): number {
+  return moveWithoutCallCount;
+}
+
+function logMove(result: ReprojectResult): void {
+  logger.info(
+    `📦 reproject: ${result.recordType} ${result.recordId} ${result.fromProject.name} → ${result.toProject.name} ` +
+      `(edges touched=${result.edges.touched} restamped=${result.edges.restamped} ` +
+      `cross=${result.edges.crossProject} dangling=${result.edges.dangling})`,
+  );
+}
+
+/**
+ * Every statement of a move, on ONE connection the caller owns. Opens, commits and rolls back
+ * nothing: the caller supplies the transaction (the unit of work, or moveRecord's own) and
+ * decides, from `moved`, whether there is anything to commit.
+ */
+export async function moveRecordSteps(
+  client: Queryable,
+  recordType: ReprojectRecordType,
+  recordId: string,
+  destination: { id: string; name: string },
+): Promise<ReprojectResult> {
+  const table = RECORD_TABLE[recordType];
+
+  // Lock the record row and read the BEFORE state inside the transaction, so a concurrent
+  // move of the same record serializes behind this one instead of interleaving.
+  const createdAtColumn = RECORD_CREATED_AT_COLUMN[recordType];
+  const before = await lockRecordForMove(client, table, createdAtColumn, recordId);
+  if (before.rows.length === 0) {
+    // Only reachable if the row was deleted between resolution and the lock.
+    throw new ReprojectError(
+      `${recordType} ${recordId} no longer exists — nothing was moved.`,
+    );
+  }
+  const sourceId: string | null = before.rows[0].project_id;
+  const preserved = {
+    createdAt: new Date(before.rows[0].created_at).toISOString(),
+    sessionId: before.rows[0].session_id ?? null,
+  };
+
+  const sourceRow = sourceId ? await resolveProject(sourceId, client) : null;
+  const fromProject = sourceRow ?? { id: sourceId ?? '', name: sourceId ? '(unknown)' : '(none)' };
+
+  // ALREADY THERE → a no-op, reported as one. Not an error: asking for a state the system
+  // is already in is a reasonable thing for a UI button to do twice.
+  if (sourceId === destination.id) {
+    return {
+      recordType,
+      recordId,
+      fromProject,
+      toProject: destination,
+      moved: false,
+      preserved,
+      satellites: [],
+      edges: { touched: 0, restamped: 0, crossProject: 0, dangling: 0 },
+      strandedPositions: 0,
+    };
+  }
+
+  // ── 1. the record row itself. project_id ONLY. ────────────────────────────────────
+  // Every other column is untouched — INCLUDING created_at, session_id and (for tasks)
+  // updated_at and version. A move changes where the record is FILED, not what it says,
+  // so bumping updated_at would reorder every "recently updated" view for a record whose
+  // content did not change, and bumping `version` would invalidate a live claim holder's
+  // optimistic update for a change that has nothing to do with them.
+  await setRecordProject(client, table, recordId, destination.id);
+
+  // ── 2. the followers, straight off the declared registry ─────────────────────────
+  const satellites: SatelliteMoveCount[] = [];
+  for (const entry of followersFor(recordType)) {
+    // Column names come from the frozen registry, never from caller input; the record id
+    // and both project ids are BOUND parameters.
+    const predicate = entry.match!.columns.map((c) => `${c} = $1`).join(' OR ');
+    const res = await followSatellite(client, entry.table, predicate, recordId, destination.id, sourceId);
+    if (res.rowCount) satellites.push({ table: entry.table, rows: res.rowCount });
+  }
+
+  // ── 3. the edge policy ───────────────────────────────────────────────────────────
+  const edges = await applyEdgePolicy(recordId, destination.id, client);
+
+  // ── 4. what we deliberately did NOT move, counted so it is not invisible ─────────
+  const strandedPositions = await countStrandedPositions(recordId, sourceId, recordType, client);
+
+  return {
+    recordType,
+    recordId,
+    fromProject,
+    toProject: destination,
+    moved: true,
+    preserved,
+    satellites,
+    edges,
+    strandedPositions,
+  };
 }
 
 /**
@@ -308,81 +356,30 @@ export async function moveRecord(
 async function applyEdgePolicy(
   recordId: string,
   destinationId: string,
-  client: PoolClient,
+  client: Queryable,
 ): Promise<EdgeMoveCounts> {
-  // The other endpoint of each touching edge, resolved to ITS project. The three-way
-  // COALESCE is the polymorphic lookup `links` needs and no FK can give us: from_type /
-  // to_type say which table the id lives in.
+  // The other endpoint of each touching edge is resolved to ITS project by the repo's
+  // polymorphic lookup (from_type / to_type say which table the id lives in).
   //
-  // ARCHIVED ENDPOINTS COUNT, deliberately — there is no `archived_at IS NULL` here. The
-  // question this asks is "which project is that record FILED IN", and a soft-deleted record
+  // ARCHIVED ENDPOINTS COUNT, deliberately — there is no `archived_at IS NULL` in that lookup.
+  // The question it asks is "which project is that record FILED IN", and a soft-deleted record
   // is still filed somewhere; it can be restored, and when it is, its edges must already be
   // stamped correctly. Excluding archived rows would classify a live edge to a restorable
   // record as DANGLING and leave its stamp behind — the one outcome that is wrong in both
   // directions at once.
-  const OTHER_ENDPOINT_CTE = `
-    WITH touched AS (
-      SELECT l.id,
-             CASE WHEN l.from_id = $1 THEN l.to_id   ELSE l.from_id   END AS other_id,
-             CASE WHEN l.from_id = $1 THEN l.to_type ELSE l.from_type END AS other_type
-        FROM links l
-       WHERE l.from_id = $1 OR l.to_id = $1
-    ),
-    resolved AS (
-      SELECT t.id,
-             COALESCE(
-               (SELECT c.project_id FROM contexts c
-                 WHERE t.other_type = 'context'  AND c.id = t.other_id),
-               (SELECT d.project_id FROM technical_decisions d
-                 WHERE t.other_type = 'decision' AND d.id = t.other_id),
-               (SELECT k.project_id FROM tasks k
-                 WHERE t.other_type = 'task'     AND k.id = t.other_id)
-             )::text AS other_project
-        FROM touched t
-    )`;
-
-  const touched = (
-    await client.query(`${OTHER_ENDPOINT_CTE} SELECT count(*)::int AS c FROM resolved`, [recordId])
-  ).rows[0].c as number;
+  const touched = await countTouchingEdges(client, recordId);
 
   // BOTH ENDPOINTS IN THE DESTINATION → re-stamp, and drop any now-false cross-project
   // markers so an audit of `metadata->>'cross_project'` does not report a boundary that no
   // longer exists.
   const stripKeys = CROSS_PROJECT_KEYS.map((k) => `- '${k}'`).join(' ');
-  const restamped =
-    (
-      await client.query(
-        `${OTHER_ENDPOINT_CTE}
-         UPDATE links SET project_id = $2::uuid, metadata = metadata ${stripKeys}
-           FROM resolved r
-          WHERE links.id = r.id AND r.other_project = $2`,
-        [recordId, destinationId],
-      )
-    ).rowCount ?? 0;
+  const restamped = (await restampEdges(client, recordId, destinationId, stripKeys)).rowCount ?? 0;
 
   // THE OTHER ENDPOINT IS ELSEWHERE → keep the writer-project stamp, mark it crossing.
-  const crossProject =
-    (
-      await client.query(
-        `${OTHER_ENDPOINT_CTE}
-         UPDATE links SET metadata = metadata || jsonb_build_object(
-                            'cross_project', true, 'cross_project_via', 'reproject')
-           FROM resolved r
-          WHERE links.id = r.id
-            AND r.other_project IS NOT NULL
-            AND r.other_project <> $2`,
-        [recordId, destinationId],
-      )
-    ).rowCount ?? 0;
+  const crossProject = (await markCrossProjectEdges(client, recordId, destinationId)).rowCount ?? 0;
 
   // THE OTHER ENDPOINT DOES NOT RESOLVE → untouched, but counted rather than swallowed.
-  const dangling =
-    (
-      await client.query(
-        `${OTHER_ENDPOINT_CTE} SELECT count(*)::int AS c FROM resolved WHERE other_project IS NULL`,
-        [recordId],
-      )
-    ).rows[0].c as number;
+  const dangling = await countDanglingEdges(client, recordId);
 
   return { touched, restamped, crossProject, dangling };
 }
@@ -396,7 +393,7 @@ async function countStrandedPositions(
   recordId: string,
   sourceId: string | null,
   recordType: ReprojectRecordType,
-  client: PoolClient,
+  client: Queryable,
 ): Promise<number> {
   if (!sourceId) return 0;
   let total = 0;
@@ -404,18 +401,8 @@ async function countStrandedPositions(
     if (entry.kind !== 'caller-slot') continue;
     if (!entry.match!.types.includes(recordType)) continue;
     const predicate = entry.match!.columns.map((c) => `${c} = $1`).join(' OR ');
-    // SOFT-DELETE-EXEMPT: the tables this iterates are the 'caller-slot' class — today
-    // `branch_positions` and `active_thread_anchors` — and NEITHER carries an `archived_at`
-    // column: a cursor is opened and closed, never soft-deleted. There is no archived row for
-    // a predicate to exclude, so adding one would not narrow this count, it would fail. The
-    // population is not a guess: it is `REPROJECT_SATELLITES.filter(kind === 'caller-slot')`,
-    // and reprojectSatelliteCoverage.contract.test.ts G3 proves every column named there
-    // exists on its table, so a future caller-slot table cannot be added here unseen.
-    const res = await client.query(
-      `SELECT count(*)::int AS c FROM ${entry.table} WHERE (${predicate}) AND project_id = $2`,
-      [recordId, sourceId],
-    );
-    total += res.rows[0].c as number;
+    // Soft-delete: caller-slot tables carry no archived_at (see countCallerSlotPositions).
+    total += await countCallerSlotPositions(client, entry.table, predicate, recordId, sourceId);
   }
   return total;
 }

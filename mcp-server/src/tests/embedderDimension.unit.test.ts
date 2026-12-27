@@ -3,9 +3,10 @@
  *
  * Replays every migration in filename order (statically — no database needed), tracking
  * the declared `vector(N)` of each (table, column), and asserts that the column the
- * DEFAULT embedder (MANDREL_EMBEDDER unset => minilm) reads and writes has exactly the
- * dimension its spec declares, on every table that stores embeddings. The gemma column is
- * asserted against the gemma spec too, so existing gemma installs are provably untouched.
+ * DEFAULT embedder (MANDREL_EMBEDDER unset => gemma) reads and writes has exactly the
+ * dimension its spec declares, on every table that stores embeddings. The minilm column is
+ * asserted against the minilm spec too, so the MiniLM opt-in (and every existing MiniLM install)
+ * is provably untouched.
  *
  * A column that cannot be found is a FAILURE (could not measure), never a pass.
  */
@@ -57,8 +58,8 @@ describe('fresh-install vector dimension matches the default embedder', () => {
     else process.env.MANDREL_EMBEDDER = PRIOR;
   });
 
-  it('the default embedder is MiniLM (the dimension below is MiniLM\'s)', () => {
-    expect(activeEmbedder().key).toBe('minilm');
+  it('the default embedder is gemma (the dimension below is gemma\'s)', () => {
+    expect(activeEmbedder().key).toBe('gemma');
   });
 
   it.each(EMBEDDING_TABLES)('%s: the default embedder column is created at the default embedder dimension', (table) => {
@@ -70,8 +71,10 @@ describe('fresh-install vector dimension matches the default embedder', () => {
     );
   });
 
-  it.each(EMBEDDING_TABLES)('%s: the gemma column is unchanged (existing gemma installs keep working)', (table) => {
-    const g = embedders().gemma;
-    expect(replayVectorDims().get(`${table}.${g.column}`)).toBe(g.dimensions);
+  it.each(EMBEDDING_TABLES)('%s: the minilm column still has the minilm dimension (the MiniLM opt-in keeps working)', (table) => {
+    const m = embedders().minilm;
+    const got = replayVectorDims().get(`${table}.${m.column}`);
+    expect(got, `COULD NOT MEASURE ${table}.${m.column}: no vector(N) declaration found`).toBeDefined();
+    expect(got).toBe(m.dimensions);
   });
 });

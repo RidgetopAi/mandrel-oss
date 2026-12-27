@@ -124,7 +124,7 @@ export function getFlatToolsPolicy(): FlatToolsPolicy {
 }
 
 /**
- * MANDREL_TOOLLIST_TOKEN_BUDGET — DEFAULT 1550. The CI token-meter ceiling for the gateway
+ * MANDREL_TOOLLIST_TOKEN_BUDGET — DEFAULT 1625. The CI token-meter ceiling for the gateway
  * lazy `tools/list` (o200k_base). Named here (configs-not-hardcoded) so description creep can't
  * silently eat the context win without a RED gate.
  *
@@ -176,19 +176,44 @@ export function getFlatToolsPolicy(): FlatToolsPolicy {
  * misfile, where a failed first call is a caller who gives up.
  * 1550 leaves 56 tokens of headroom above the measured 1494, in line with the ~43 the previous
  * raise left, so the next RED here still means something grew that should not have.
+ *
+ * RAISED 1550→1625 (task attachments): the `task` gateway gained three actions —
+ * attachment_put / attachment_get / attachment_delete. The gate went RED at 1572 against a
+ * surface that measured 1512 on origin/main. Meter instrument as above, same tree with the
+ * change progressively removed:
+ *   origin/main                                        1512 tokens
+ *   + the three ops, `attachment_put` NOT lifted        1521 (+9: action names, one-clause description)
+ *   + lazy+core lifting put's filename / mime / bytes   1572 (+51)   ← shipped
+ * `attachment_put` is a WRITE whose required params (filename, mime, bytes) are un-guessable as
+ * a set, so the lift is the lazy+core contract; the alternative, excusing it into
+ * UNGUESSABLE_READ_ACTIONS, would be a false classification (gatewaySurface.contract.test.ts
+ * rejects it for a write) and a first-call attach with no lifted contract is the 60%→100% gap
+ * the lift exists to close. 1625 leaves 53 tokens above the measured 1572.
+ *
+ * RAISED 1625→1710 (feedback and branch pin): the `discover` gateway gained the `feedback` action
+ * and the `graph` gateway the `branch_pin` action. The gate went RED at 1656 against a surface
+ * that measured 1616 on origin/main. Meter instrument as above, per-gateway envelope tokens
+ * (`encode(JSON.stringify(tool))`), same tree against origin/main:
+ *   discover   72 -> 90  (+18: the action name +2, lazy+core lifting feedback's `message` +16)
+ *   graph     231 -> 253 (+22: the action name +3, lazy+core lifting branch_pin's `spineId` and
+ *                         `projectId` +19)
+ *   every other envelope unchanged                      (+0)   total 1616 -> 1656 (+40)
+ * Both are WRITES whose required params are un-guessable, so the lift is the lazy+core contract;
+ * excusing them into UNGUESSABLE_READ_ACTIONS would be a false classification. 1710 leaves 54
+ * tokens above the measured 1656.
  */
 export function getToolListTokenBudget(): number {
-  return envInt('MANDREL_TOOLLIST_TOKEN_BUDGET', 1550);
+  return envInt('MANDREL_TOOLLIST_TOKEN_BUDGET', 1710);
 }
 
 /**
- * MANDREL_LAZY_CORE_ENUM_MAX — DEFAULT 12. The largest CLOSED enum (value count) that lazy+core
+ * MANDREL_LAZY_CORE_ENUM_MAX — DEFAULT 13. The largest CLOSED enum (value count) that lazy+core
  * inlines as an actual schema-prop `enum` on the lazy list (plan §1.2 / the auditor rec
  * "≤ ~12 values"). A required param whose enum EXCEEDS this is lifted by NAME only (its allowed
  * values stay one `discover.explain` call away) — this is exactly what keeps decision.record's
  * 15-value `decisionType` from bloating the budget while `impactLevel`(4) / ContextType(10) /
- * edgeType(10) are inlined as the strongest attention channel. Named here (configs-not-hardcoded).
+ * edgeType(13) are inlined as the strongest attention channel. Named here (configs-not-hardcoded).
  */
 export function getLazyCoreEnumMax(): number {
-  return envInt('MANDREL_LAZY_CORE_ENUM_MAX', 12);
+  return envInt('MANDREL_LAZY_CORE_ENUM_MAX', 13);
 }

@@ -16,12 +16,13 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nodeModulesBin } from './nodeModulesPath.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** mcp-server/ — resolved from THIS file so it is correct under vitest, tsx and dist alike. */
 const MCP_DIR = path.resolve(HERE, '../../..');
 const WORKER_ENTRY = path.join(MCP_DIR, 'src/tests/helpers/claimStressWorker.ts');
-const TSX_BIN = path.join(MCP_DIR, 'node_modules/.bin/tsx');
+const TSX_BIN = nodeModulesBin('tsx'); // hoisted to the workspace root under npm workspaces
 
 function envInt(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers

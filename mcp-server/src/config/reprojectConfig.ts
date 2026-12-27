@@ -114,12 +114,26 @@ export interface SatelliteMatch {
  *               destination. A record move must not silently relocate someone else's cursor,
  *               so these are left alone and REPORTED — the move result names how many open
  *               positions were left standing on the record in the source project.
+ *  'append-only'
+ *             — rows are ABOUT one record but live in an IMMUTABLE audit table: the DB itself
+ *               refuses every UPDATE (a BEFORE UPDATE trigger that raises, or a DO INSTEAD
+ *               NOTHING rule). A 'follows' restamp would be an UPDATE, so it can never run —
+ *               it aborts the whole move (a claimed task could never move).
+ *               The row keeps the project_id it was WRITTEN under (history is a fact), and
+ *               readers of it MUST key on the record id, not on project_id. The trigger is
+ *               never disabled or bypassed. `match` says which column holds the record id.
  *  'unrelated'— the project_id describes something that is not a single record (a session,
  *               a commit, a code scan, an actor default). A record moving between projects
  *               does not change what those rows are about, so they are deliberately left
  *               alone. The `reason` is the co-located justification.
  */
-export type SatelliteClass = 'record' | 'follows' | 'endpoints' | 'caller-slot' | 'unrelated';
+export type SatelliteClass =
+  | 'record'
+  | 'follows'
+  | 'endpoints'
+  | 'caller-slot'
+  | 'append-only'
+  | 'unrelated';
 
 export interface SatelliteEntry {
   readonly table: string;
@@ -158,6 +172,14 @@ export const REPROJECT_SATELLITES: readonly SatelliteEntry[] = Object.freeze([
     match: { columns: ['record_id'], types: ['context', 'decision', 'task'] },
   },
   {
+    table: 'user_branch_pins',
+    kind: 'follows',
+    // A user's pin on one branch spine. A pin is about one record; keyed
+    // (user_id, project_id, spine_id) — a pin left in the source project is invisible to
+    // every branch read in the destination.
+    match: { columns: ['spine_id'], types: ['context', 'decision', 'task'] },
+  },
+  {
     table: 'branch_membership_moves',
     kind: 'follows',
     // The audit trail of branch reassignments FOR that record.
@@ -174,11 +196,6 @@ export const REPROJECT_SATELLITES: readonly SatelliteEntry[] = Object.freeze([
     match: { columns: ['decision_id'], types: ['decision'] },
   },
   {
-    table: 'task_claim_events',
-    kind: 'follows',
-    match: { columns: ['task_id'], types: ['task'] },
-  },
-  {
     table: 'task_attachments',
     kind: 'follows',
     // A task's uploaded images (migration 102, Punch List). The Command backend authorizes
@@ -186,6 +203,20 @@ export const REPROJECT_SATELLITES: readonly SatelliteEntry[] = Object.freeze([
     // TaskAttachmentService.getOwningProjectId), so a copy left in the source project is a
     // stale grant for the old project's users and a 403 for the new project's.
     match: { columns: ['task_id'], types: ['task'] },
+  },
+
+  // ── rows ABOUT one record, but in an immutable audit log: NOT restamped ──────────────
+  {
+    table: 'task_claim_events',
+    kind: 'append-only',
+    match: { columns: ['task_id'], types: ['task'] },
+    reason:
+      'insert-only audit of every claim attempt; migration 067 installs ' +
+      'trigger_task_claim_events_immutable (BEFORE UPDATE ... RAISE), so a restamp UPDATE ' +
+      'aborts the move with DATASTORE_ERROR. The trigger stays armed. Rows keep ' +
+      'the project_id they were written under; claim history is read by task_id ' +
+      '(TaskClaimService.listEvents), which is project-independent, so it follows the task ' +
+      'to the new project without being mutated.',
   },
 
   // ── a per-CALLER cursor that happens to point at the record ──────────────────────────
@@ -251,23 +282,20 @@ export const REPROJECT_SATELLITES: readonly SatelliteEntry[] = Object.freeze([
       'moving one record it produced does not relocate the session. The moved record keeps ' +
       'its session_id (provenance is preserved, which is the whole point of a move).',
   },
-  { table: 'sessions_shadow', kind: 'unrelated', reason: 'dual-write shadow of sessions; follows its source table, not a record.' },
-  { table: 'contexts_shadow', kind: 'unrelated', reason: 'dual-write shadow of contexts — maintained by contexts_dual_write_trigger on the UPDATE this move performs, never written directly.' },
-  { table: 'analytics_events_shadow', kind: 'unrelated', reason: 'dual-write shadow of analytics_events; maintained by its trigger, not written directly.' },
   {
-    table: 'sessions_backup_52d295df_9b0d_4b13_812f_c7353b530d7b',
+    table: 'branch_names',
     kind: 'unrelated',
-    reason: 'a frozen point-in-time BACKUP of sessions. A backup that changes is not a backup.',
-  },
-  {
-    table: 'sessions_backup_64fbdb1e_d900_4b17_969c_2a34f53de6a3',
-    kind: 'unrelated',
-    reason: 'a frozen point-in-time BACKUP of sessions. A backup that changes is not a backup.',
+    reason:
+      'a NAME reserved in a project namespace, UNIQUE (project_id, name), never reused even after the ' +
+      'branch closes. Re-stamping it on a spine move could collide with a name the ' +
+      'destination already holds and abort the move, so the reservation stays where it was made. ' +
+      'Names are about a project\'s namespace, not a single record\'s membership.',
   },
   { table: 'session_project_mappings', kind: 'unrelated', reason: 'which project a SESSION was mapped to; about a session, not a record.' },
-  { table: 'actor_project_defaults', kind: 'unrelated', reason: 'an ACTOR\'s default project. About a caller, not a record.' },
-  { table: 'user_project_access', kind: 'unrelated', reason: 'authorization: which users may reach a project. About people, not records.' },
+  { table: 'principal_project_state', kind: 'unrelated', reason: 'a PRINCIPAL\'s current project per scope key. About a caller, not a record.' },
+  { table: 'project_members', kind: 'unrelated', reason: 'authorization: which users may reach a project. About people, not records.' },
   { table: 'event_log', kind: 'unrelated', reason: 'an append-only log of events that HAPPENED in a project. Rewriting history is not a move.' },
+  { table: 'op_events', kind: 'unrelated', reason: 'an append-only record of what an operation DID: ids, who and when, never content. It keeps the project id it was written under and is read by target id; restamping it on a record move would falsify history.' },
   { table: 'analytics_events', kind: 'unrelated', reason: 'an append-only analytics EVENT emitted while working in a project. Its context_id is a reference, not ownership — re-attributing historical events would corrupt every per-project analytic computed over them.' },
   { table: 'analysis_session_links', kind: 'unrelated', reason: 'a CORRELATION between an analysis session and a development session; its context_id/decision_id are correlation evidence, not ownership.' },
   { table: 'belief_adjudication_costs', kind: 'unrelated', reason: 'the token/dollar cost of an adjudication run, billed to the project it ran in. A spend record is a historical fact.' },
@@ -296,4 +324,18 @@ export function followersFor(type: ReprojectRecordType): SatelliteEntry[] {
   return REPROJECT_SATELLITES.filter(
     (s) => s.kind === 'follows' && s.match!.types.includes(type),
   );
+}
+
+/**
+ * Pure guard: the entries classified 'follows' that the live catalog says are append-only
+ * (an UPDATE-refusing trigger or rule). A 'follows' entry is restamped with an UPDATE, so
+ * each one returned here is a move that is guaranteed to abort. Single-sourced here so the
+ * coverage test and its fixture self-test exercise the SAME check.
+ */
+export function followersThatAreAppendOnly(
+  entries: readonly SatelliteEntry[],
+  appendOnlyTables: ReadonlySet<string> | readonly string[],
+): string[] {
+  const set = new Set(appendOnlyTables);
+  return entries.filter((e) => e.kind === 'follows' && set.has(e.table)).map((e) => e.table);
 }

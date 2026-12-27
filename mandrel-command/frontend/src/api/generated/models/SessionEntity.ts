@@ -26,6 +26,26 @@ export type SessionEntity = (BaseEntity & {
     last_activity_at?: string;
     last_context_at?: string;
     /**
+     * Owner proof-of-life (session heartbeat); null = never heartbeated. Not content activity.
+     */
+    last_heartbeat_at?: string | null;
+    /**
+     * Latest EXPLICIT session heartbeat call (a daemon's promise). Connection-presence beats do not set it. null = never explicit; such a session is never LOST.
+     */
+    last_explicit_heartbeat_at?: string | null;
+    /**
+     * Cadence declared by the latest explicit heartbeat (seconds until the next beat is due). LOST fires only after this + grace; null = declared nothing (plain lostAfterSec rule).
+     */
+    expect_next_within_sec?: number | null;
+    /**
+     * Why the session row exists. connect = minted when a client connected (MCP initialize with X-Actor-ID); null = not recorded
+     */
+    creation_reason?: 'explicit' | 'automatic-write' | 'reconnect' | 'connect' | null;
+    /**
+     * Derived by config/sessionLiveness.ts from heartbeat + activity
+     */
+    liveness?: 'live' | 'quiet' | 'lost' | 'dormant' | 'ended';
+    /**
      * Session status indicator
      */
     status?: string;
@@ -42,6 +62,10 @@ export type SessionEntity = (BaseEntity & {
      * The stable principal that owns the session — the "who" dimension (operator, coordinator, builder-<id8>, tick, deploy-smoke, anonymous…). Null for pre-actor / header-less sessions. Attribution, not an authz boundary.
      */
     actor?: string | null;
+    /**
+     * The actor as the client declared it (original case, migration 119) — display/link only; identity is `actor`. Null = not recorded or identical to `actor`.
+     */
+    actor_declared?: string | null;
     lines_added?: number;
     lines_deleted?: number;
     lines_net?: number;

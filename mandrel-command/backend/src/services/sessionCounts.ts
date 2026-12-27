@@ -129,11 +129,73 @@ export function decisionCountSql(sessionAlias = 's', projectParam?: string): str
 }
 
 /**
+ * Completion RATE (0-100, 2dp) from two EXPRESSIONS that already hold the counts. Guards
+ * divide-by-zero. Callers that already report the counts pass those very expressions, so
+ * the rate cannot disagree with the numbers beside it and the counting is never re-run.
+ */
+export function completionRateFromCountsSql(createdExpr: string, completedExpr: string): string {
+  return `CASE WHEN ${createdExpr} > 0 THEN ROUND((${completedExpr}::numeric / ${createdExpr}::numeric) * 100, 2) ELSE 0 END`;
+}
+
+/**
  * Task completion RATE (0-100), derived from the same child-table counts so it can never
  * disagree with the two numbers next to it. Guards divide-by-zero.
+ *
+ * This is the PER-ROW (correlated) form, for single-session reads. The list uses
+ * `sessionListCountsSql` instead, which reports the counts once per table and derives the
+ * rate from them.
  */
 export function taskCompletionRateSql(sessionAlias = 's', projectParam?: string): string {
-  const created = taskCountSql(sessionAlias, projectParam);
-  const completed = completedTaskCountSql(sessionAlias, projectParam);
-  return `CASE WHEN ${created} > 0 THEN ROUND((${completed}::numeric / ${created}::numeric) * 100, 2) ELSE 0 END`;
+  return completionRateFromCountsSql(
+    taskCountSql(sessionAlias, projectParam),
+    completedTaskCountSql(sessionAlias, projectParam)
+  );
+}
+
+/**
+ * ── THE LIST FORM: ONE GROUPED PASS PER COUNTED TABLE ──
+ * The Sessions list used to run 7 correlated subqueries per row (context, decision, task,
+ * completed-task counts, then the rate re-embedding task + completed again). Here each child
+ * table is scanned ONCE, grouped by session_id, restricted to the sessions on the page, and
+ * LEFT JOINed back. Same rules as the builders above: archived rows excluded, RULE 1 / RULE 2
+ * project semantics, `t.session_id` linkage — only the evaluation shape changes.
+ *
+ * @param pageAlias    the alias of the (already filtered, ordered, limited) page of sessions
+ * @param projectParam bound-parameter reference for the PROJECT-FILTERED view (RULE 2)
+ * @returns `joins` to place after `FROM <page> <pageAlias>`, and the select `columns`
+ *          (contexts_count, tasks_count, tasks_completed_count, decisions_count,
+ *          task_completion_rate) matching the names the correlated form produced.
+ */
+export function sessionListCountsSql(
+  pageAlias: string,
+  projectParam?: string
+): { joins: string; columns: string } {
+  const pageIds = `SELECT ${pageAlias}_ids.id FROM ${pageAlias} ${pageAlias}_ids`;
+  const projFor = (a: string) => (projectParam ? ` AND ${a}.project_id = ${projectParam}` : '');
+  const joins = `
+        LEFT JOIN (
+          SELECT c.session_id, COUNT(*) AS n
+          FROM contexts c
+          WHERE c.session_id IN (${pageIds}) AND c.archived_at IS NULL${projFor('c')}
+          GROUP BY c.session_id
+        ) cc ON cc.session_id = ${pageAlias}.id
+        LEFT JOIN (
+          SELECT d.session_id, COUNT(*) AS n
+          FROM technical_decisions d
+          WHERE d.session_id IN (${pageIds}) AND d.archived_at IS NULL${projFor('d')}
+          GROUP BY d.session_id
+        ) dc ON dc.session_id = ${pageAlias}.id
+        LEFT JOIN (
+          SELECT t.session_id, COUNT(*) AS n, COUNT(*) FILTER (WHERE t.status = 'completed') AS completed
+          FROM tasks t
+          WHERE t.session_id IN (${pageIds}) AND t.archived_at IS NULL${projFor('t')}
+          GROUP BY t.session_id
+        ) tc ON tc.session_id = ${pageAlias}.id`;
+  const columns = `
+          COALESCE(cc.n, 0) AS contexts_count,
+          COALESCE(tc.n, 0) AS tasks_count,
+          COALESCE(tc.completed, 0) AS tasks_completed_count,
+          COALESCE(dc.n, 0) AS decisions_count,
+          ${completionRateFromCountsSql('COALESCE(tc.n, 0)', 'COALESCE(tc.completed, 0)')} AS task_completion_rate`;
+  return { joins, columns };
 }

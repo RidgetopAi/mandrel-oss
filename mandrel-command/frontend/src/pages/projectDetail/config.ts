@@ -5,7 +5,7 @@
  * recent-decision fetch size all live here so the parts stay declarative.
  *
  * DATA-GAP NOTES (policy — show what's REAL, never fabricate):
- *  - `api.projects.get(id)` serves name / status / description / metadata.is_primary /
+ *  - `api.projects.get(id)` serves name / status / description / metadata /
  *    context_count / session_count / last_activity.
  *  - `api.projects.insights(id)` serves the REAL task breakdown (total / in_progress /
  *    todo / blocked / completed / completion %), context + decision totals, and
@@ -50,12 +50,6 @@ export function isProjectActive(project: ProjectEntity, now: number = Date.now()
   const last = project.last_activity ? Date.parse(project.last_activity) : NaN;
   if (Number.isNaN(last)) return false;
   return now - last <= PROJECT_DETAIL_CONFIG.dormantAfterMs;
-}
-
-/** True when the project carries the real `metadata.is_primary` flag. */
-export function isPrimaryProject(project: ProjectEntity): boolean {
-  const meta = project.metadata as Record<string, unknown> | undefined;
-  return meta?.is_primary === true || meta?.is_primary === 'true';
 }
 
 export function statusTone(active: boolean): 'active' | 'dormant' {

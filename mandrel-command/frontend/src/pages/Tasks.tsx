@@ -29,8 +29,10 @@ import { Analytics } from './tasks/Analytics';
 import { IdJumpResult } from './tasks/IdJumpResult';
 import { isServerResolvableId } from './tasks/idSearch';
 import { matchesSearch } from './tasks/search';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
-  useTaskList,
+  useTaskColumnPage,
+  useOpenTaskRows,
   useTaskStats,
   useTask,
   useTaskLinks,
@@ -42,6 +44,7 @@ import {
 import {
   ARCHIVED_FILTER_VALUE,
   DEFAULT_RANGE,
+  TASKS_CONFIG,
   type ViewValue,
   type RangeValue,
   type ListStatusFilterValue,
@@ -90,25 +93,39 @@ const Tasks: React.FC = () => {
   const [editing, setEditing] = React.useState(false);
 
   const analyticsActive = view === 'analytics';
-  // The SHARED, whole-project list — feeds the Board, the OpsBar "Building now", and
-  // Analytics. It must stay unfiltered regardless of the status chip, so the status filter
-  // NEVER repoints this query.
-  const list = useTaskList(projectId, project.scope, { enabled: project.ready });
+  const listActive = view === 'list';
   const stats = useTaskStats(projectId, project.scope, project.ready);
-  // A SEPARATE server-side status-filtered read, ONLY for the List view when a specific
-  // status is selected. A status set like Done can exceed the 2000-row list cap, so filtering
-  // must happen server-side (not client-side over the capped shared list). Gated so it fires
-  // only on the List view with a real status selected.
-  // The ARCHIVED chip is not a status — it selects the soft-deleted slice,
-  // which the default list now hides entirely. It reuses the same dedicated read, passing
-  // the archive scope INSTEAD of a status.
+  // OpsBar "Building now": a SERVER-SIDE status=in_progress read in the card view — the
+  // page no longer loads the whole project to find these.
+  const building = useTaskColumnPage(projectId, project.scope, {
+    status: 'in_progress',
+    limit: TASKS_CONFIG.opsBarLimit,
+    view: TASKS_CONFIG.cardView,
+    enabled: project.ready,
+  });
+  // The List view: ONE paged, server-side card-view read. The status chip rides as
+  // `status` (the ARCHIVED chip is not a status — it selects the
+  // soft-deleted slice, passed as the archive scope instead), the search box as the
+  // backend's own `search` param (debounced), so a match beyond the loaded page is found.
   const archivedActive = statusFilter === ARCHIVED_FILTER_VALUE;
   const statusActive = statusFilter !== 'all';
-  const filtered = useTaskList(projectId, project.scope, {
+  const [listLimit, setListLimit] = React.useState<number>(TASKS_CONFIG.listPageSize);
+  const debouncedSearch = useDebouncedValue(search, TASKS_CONFIG.searchDebounceMs);
+  const listQuery = useTaskColumnPage(projectId, project.scope, {
     status: statusActive && !archivedActive ? (statusFilter as Task['status']) : undefined,
     archived: archivedActive,
-    enabled: project.ready && view === 'list' && statusActive,
+    search: debouncedSearch,
+    limit: listLimit,
+    view: TASKS_CONFIG.cardView,
+    enabled: project.ready && listActive,
+    keepPrevious: true,
   });
+  // Paging restarts whenever the question changes (a different chip or search text).
+  React.useEffect(() => {
+    setListLimit(TASKS_CONFIG.listPageSize);
+  }, [statusFilter, debouncedSearch]);
+  // Analytics: the OPEN rows, server-side, only while that view is showing.
+  const open = useOpenTaskRows(projectId, project.scope, project.ready && analyticsActive);
   // The time-based analytics reads — only fetched when the Analytics view is active, and
   // all RANGE-AWARE (the 7d/30d/90d/All selector drives their server-side window).
   const leadTime = useTaskLeadTime(projectId, project.scope, range, project.ready && analyticsActive);
@@ -120,31 +137,12 @@ const Tasks: React.FC = () => {
     project.ready && analyticsActive,
   );
 
-  const allRows = React.useMemo(() => list.data ?? [], [list.data]);
-  const rows = React.useMemo(
-    () => allRows.filter((t) => matchesSearch(t, search)),
-    [allRows, search],
-  );
+  const buildingTasks = React.useMemo(() => building.data?.tasks ?? [], [building.data]);
+  const listRows = React.useMemo(() => listQuery.data?.tasks ?? [], [listQuery.data]);
 
-  // The List-view rows: 'all' → the shared rows (whole project + search); a specific status →
-  // the SERVER-SIDE filtered set, with the same client-side search applied ON TOP. Only the
-  // List view consumes this — the Board keeps rendering the shared `rows`.
-  const listRows = React.useMemo(() => {
-    if (!statusActive) return rows;
-    return (filtered.data ?? []).filter((t) => matchesSearch(t, search));
-  }, [statusActive, filtered.data, rows, search]);
-  // The List view surfaces the ACTIVE query's loading/error — the filtered read when a status
-  // is selected, else the shared list's.
-  const listSource = statusActive ? filtered : list;
-
-  // The selected task: the route id if present, else the first in-progress task, else the
-  // first row. Selecting a card navigates to /tasks/:id so the detail + deep-link are one
-  // screen.
-  const firstInProgress = React.useMemo(
-    () => rows.find((t) => t.status === 'in_progress'),
-    [rows],
-  );
-  const selectedId = routeId ?? firstInProgress?.id ?? rows[0]?.id ?? null;
+  // The selected task: the route id if present, else the first in-progress task.
+  // Selecting a card navigates to /tasks/:id so the detail + deep-link are one screen.
+  const selectedId = routeId ?? buildingTasks[0]?.id ?? null;
   const select = React.useCallback((id: string) => navigate(`/tasks/${id}`), [navigate]);
 
   const detail = useTask(selectedId);
@@ -152,7 +150,7 @@ const Tasks: React.FC = () => {
 
   // Prefer the freshly-fetched full record; fall back to the loaded list row so the detail
   // paints immediately on selection while the by-id query settles.
-  const detailTask = detail.data ?? rows.find((t) => t.id === selectedId);
+  const detailTask = detail.data ?? [...buildingTasks, ...listRows].find((t) => t.id === selectedId);
 
   // A `/r/<id8>` short link (or a pasted /tasks/:id) can open a task OUTSIDE the selected
   // project. The drawer renders it either way — a by-id read is authorized against the
@@ -193,11 +191,6 @@ const Tasks: React.FC = () => {
     setCreating(false);
     navigate('/tasks');
   }, [navigate]);
-
-  const buildingTasks = React.useMemo(
-    () => allRows.filter((t) => t.status === 'in_progress'),
-    [allRows],
-  );
 
   const total = stats.data?.total ?? 0;
   const byStatus = stats.data?.by_status ?? {};
@@ -256,8 +249,10 @@ const Tasks: React.FC = () => {
 
       {view === 'analytics' ? (
         <Analytics
-          rows={allRows}
-          rowsLoading={list.isLoading}
+          rows={open.rows}
+          rowsLoading={open.isLoading}
+          openShown={open.loaded}
+          openTotal={open.total}
           stats={stats.data}
           statsLoading={stats.isLoading}
           statsError={stats.isError}
@@ -276,9 +271,11 @@ const Tasks: React.FC = () => {
           tasks={listRows}
           selectedId={selectedId}
           onSelect={select}
-          isLoading={listSource.isLoading}
-          isError={listSource.isError}
-          error={listSource.error}
+          isLoading={listQuery.isLoading}
+          isError={listQuery.isError}
+          error={listQuery.error}
+          total={listQuery.data?.total}
+          onLoadMore={() => setListLimit((n) => n + TASKS_CONFIG.listPageSize)}
         />
       ) : (
         <Board

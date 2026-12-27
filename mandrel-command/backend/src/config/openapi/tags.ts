@@ -20,20 +20,12 @@ export const tags = [
     description: 'System health and monitoring'
   },
   {
-    name: 'Validation',
-    description: 'Schema validation and testing'
-  },
-  {
     name: 'Contexts',
     description: 'Knowledge context management'
   },
   {
     name: 'Decisions',
     description: 'Technical decision tracking'
-  },
-  {
-    name: 'Naming',
-    description: 'Naming registry and governance'
   },
   {
     name: 'Sessions',

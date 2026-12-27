@@ -7,15 +7,12 @@
  * distributed to connected clients via SSE.
  */
 
+import type { SseEntity } from '@mandrel/contracts';
+
 /**
  * Database entities that support real-time updates
  */
-export type AidisEntity = 
-  | 'contexts'      // Development contexts
-  | 'tasks'         // Task management
-  | 'decisions'     // Technical decisions (technical_decisions table)
-  | 'projects'      // Project definitions
-  | 'sessions';     // Session tracking
+export type AidisEntity = SseEntity;     // Session tracking
 
 /**
  * Database operations that trigger events

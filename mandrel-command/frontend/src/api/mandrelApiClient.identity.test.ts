@@ -47,15 +47,15 @@
  *     an identity gap, and no repo-side assertion can see a prod host-side env var.
  *
  * ── HOW THE REJECTABLE SET IS DERIVED ────────────────────────────────────────────────────
- * From `mcp-server/src/config/opRegistry.ts` — the product's own single source for op
- * effects — read off disk at test time. NEVER a hand-kept list: a list drifts the moment an
+ * From `OP_EFFECTS` in `@mandrel/contracts` — the product's own single source for op
+ * effects, the table the mcp-server registry reads. NEVER a hand-kept list: a list drifts the moment an
  * op is added or an effect is reclassified (`surveyor_scan_status` was corrected read→write
  * on 2026-07-28), and it would drift SILENTLY toward false-green.
  *
  * Rejectable = effect `write` (G2) or `scope-switch` (G1), PLUS any op absent from the
- * registry entirely, because `opEffect()` returns `'write'` for an unknown op (fail-closed,
- * opRegistry.ts:1067-1073). Mirroring that default is what makes `session_assign` — a
- * wrapper for a tool deleted in Phase 6, absent from the registry — a violation rather than
+ * table entirely, because `opEffectOf()` returns `'write'` for an unknown op (fail-closed).
+ * Using that accessor is what makes `session_assign` — a
+ * wrapper for a tool deleted in Phase 6, absent from the table — a violation rather than
  * an unnoticed pass.
  *
  * ── ESCAPE HATCH ─────────────────────────────────────────────────────────────────────────
@@ -65,51 +65,12 @@
  * where the next reader is, and a bare marker with no reason text does not count.
  */
 import { describe, it, expect } from 'vitest';
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OP_EFFECTS, isOpId, opEffectOf } from '@mandrel/contracts';
 
-/** Repo-relative location of the single source of truth for op effects. */
-const OP_REGISTRY_RELPATH = join('mcp-server', 'src', 'config', 'opRegistry.ts');
-
-/**
- * Walk UP from this file until we find the ancestor that contains the op registry.
- *
- * Derived, not hardcoded (C4): this suite runs from the shared dev tree, from any of N
- * parallel git worktrees under `_wt/`, and inside a container where the checkout root
- * differs again. A fixed `../../../..` would silently resolve to the wrong tree — or to
- * nothing — the first time the layout moved.
- */
-function findRepoRoot(): string {
-  let dir = dirname(fileURLToPath(import.meta.url));
-  for (let i = 0; i < 12; i++) {
-    if (existsSync(join(dir, OP_REGISTRY_RELPATH))) return dir;
-    const parent = resolve(dir, '..');
-    if (parent === dir) break;
-    dir = parent;
-  }
-  throw new Error(
-    `Could not locate ${OP_REGISTRY_RELPATH} in any ancestor of this test file. ` +
-      `This guard derives its population from that file; refusing to pass vacuously.`
-  );
-}
-
-const REPO_ROOT = findRepoRoot();
 const FRONTEND_SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-/** `opId: 'x',` followed (within a few lines) by `effect: 'y',`. */
-function parseOpEffects(source: string): Map<string, string> {
-  const effects = new Map<string, string>();
-  const re = /opId:\s*'([^']+)'\s*,[\s\S]{0,200}?effect:\s*'([\w-]+)'\s*,/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) effects.set(m[1], m[2]);
-  return effects;
-}
-
-/** Mirrors opRegistry.ts opEffect(): an op absent from the registry is 'write'. */
-function effectOf(op: string, effects: Map<string, string>): string {
-  return effects.get(op) ?? 'write';
-}
 
 function collectSourceFiles(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
@@ -145,7 +106,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
  *
  * and the wrapper this branch deleted, `storeContext(content, type, tags)`, was exactly that
  * shape. Reviewer caught it with a mutation probe: the mutation landed, the guard stayed GREEN
- * where it had to go RED. A hole here is worse than no guard, because `mandrelApiClient.ts`
+ * where it had to go RED. A hole here is worse than no guard, because `api/domains/mcpTools.ts`
  * tells every future reader this invariant is "ENFORCED, not just documented" — so a silent
  * write would land under a promise of enforcement.
  *
@@ -176,8 +137,6 @@ function findCallToolOps(source: string): Array<{ op: string; line: number; line
 /** A co-located marker must carry a REASON, not just the token. */
 const ALLOW_RE = /mcp-identity-allow:\s*\S+/;
 
-const registrySource = readFileSync(join(REPO_ROOT, OP_REGISTRY_RELPATH), 'utf8');
-const OP_EFFECTS = parseOpEffects(registrySource);
 const SOURCE_FILES = collectSourceFiles(FRONTEND_SRC);
 
 describe('MCP caller-identity: the browser makes only reads', () => {
@@ -187,18 +146,17 @@ describe('MCP caller-identity: the browser makes only reads', () => {
   // These are the failures that would let the guard rot, so they are assertions, not
   // assumptions.
 
-  it('derives a NON-EMPTY op-effect population from opRegistry.ts', () => {
-    expect(OP_EFFECTS.size).toBeGreaterThan(20);
+  it('derives a NON-EMPTY op-effect population from OP_EFFECTS', () => {
+    expect(Object.keys(OP_EFFECTS).length).toBeGreaterThan(20);
   });
 
-  it('the parse actually understood the registry (sentinels, one per effect kind)', () => {
-    // If the registry's formatting changes and the regex stops matching, size alone could
-    // still look plausible. Pin one op of each effect so a partial parse is caught too.
-    expect(OP_EFFECTS.get('project_switch')).toBe('scope-switch');
-    expect(OP_EFFECTS.get('context_store')).toBe('write');
-    expect(OP_EFFECTS.get('project_current')).toBe('read');
+  it('the table is understood (sentinels, one per effect kind)', () => {
+    // Pin one op of each effect so a broken import or an emptied table is caught too.
+    expect(opEffectOf('project_switch')).toBe('scope-switch');
+    expect(opEffectOf('context_store')).toBe('write');
+    expect(opEffectOf('project_current')).toBe('read');
     // ...and at least one op of each kind exists, so neither bucket is empty.
-    const kinds = new Set(OP_EFFECTS.values());
+    const kinds = new Set(Object.values(OP_EFFECTS));
     expect(kinds).toContain('read');
     expect(kinds).toContain('write');
     expect(kinds).toContain('scope-switch');
@@ -210,8 +168,8 @@ describe('MCP caller-identity: the browser makes only reads', () => {
 
   it('the file scan actually reaches the client (the file it most needs to cover)', () => {
     // A zero-hit scan is indistinguishable from a clean scan. Prove the scanner both
-    // reaches mandrelApiClient.ts AND finds real callTool sites in it.
-    const client = SOURCE_FILES.find((f) => f.endsWith(join('api', 'mandrelApiClient.ts')));
+    // reaches api/domains/mcpTools.ts AND finds real callTool sites in it.
+    const client = SOURCE_FILES.find((f) => f.endsWith(join('api', 'domains', 'mcpTools.ts')));
     expect(client).toBeDefined();
     expect(findCallToolOps(readFileSync(client!, 'utf8')).length).toBeGreaterThan(0);
   });
@@ -253,14 +211,14 @@ describe('MCP caller-identity: the browser makes only reads', () => {
     for (const file of SOURCE_FILES) {
       const source = readFileSync(file, 'utf8');
       for (const hit of findCallToolOps(source)) {
-        const effect = effectOf(hit.op, OP_EFFECTS);
+        const effect = opEffectOf(hit.op);
         if (effect === 'read') continue;
         if (ALLOW_RE.test(hit.lineText) || ALLOW_RE.test(hit.prevText)) continue;
 
-        const known = OP_EFFECTS.has(hit.op);
+        const known = isOpId(hit.op);
         violations.push(
-          `${file.slice(REPO_ROOT.length + 1)}:${hit.line} calls '${hit.op}' ` +
-            `(effect '${effect}'${known ? '' : ' — ABSENT from opRegistry, so opEffect() ' +
+          `${relative(FRONTEND_SRC, file)}:${hit.line} calls '${hit.op}' ` +
+            `(effect '${effect}'${known ? '' : ' — ABSENT from OP_EFFECTS, so opEffectOf() ' +
               'defaults it to write, fail-closed'}). A browser presents no X-Connection-ID, ` +
             `so callerIdentityGuard ${effect === 'scope-switch' ? 'G1' : 'G2'} rejects this ` +
             `under MANDREL_PROJECT_SCOPE_GUARD=enforce.`
@@ -284,7 +242,7 @@ describe('MCP caller-identity: the browser makes only reads', () => {
 
   // ── REGRESSION PINS for the three wrappers deleted by an earlier task ─────────────────
   it('the client exposes no wrapper for a rejectable op', () => {
-    const client = readFileSync(join(FRONTEND_SRC, 'api', 'mandrelApiClient.ts'), 'utf8');
+    const client = readFileSync(join(FRONTEND_SRC, 'api', 'domains', 'mcpTools.ts'), 'utf8');
     // Named explicitly because these three are the measured defect, not a guess: they are
     // what the browser actually called. The scan above is the general case; this is the
     // specific one, so a re-introduction reads as "you undid an earlier task".

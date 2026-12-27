@@ -38,21 +38,10 @@ if ps -p $MANDREL_PID > /dev/null 2>&1; then
     echo "✅ Mandrel MCP Server started successfully (PID: $MANDREL_PID)"
     echo "📋 Logs: tail -f logs/mandrel.log"
 
-    # Check port registry for actual assigned port
-    sleep 2
-    if [ -f run/port-registry.json ]; then
-        ACTUAL_PORT=$(cat run/port-registry.json | grep -o '"port":[0-9]*' | head -1 | cut -d':' -f2)
-        if [ -n "$ACTUAL_PORT" ]; then
-            echo "🏥 Health: curl http://localhost:${ACTUAL_PORT}/healthz"
-        else
-            echo "🏥 Health: curl http://localhost:8080/healthz (fallback)"
-        fi
-    else
-        echo "🏥 Health: curl http://localhost:8080/healthz (fallback)"
-    fi
+    # The health port is the configured one (MANDREL_MCP_PORT, default 8080)
+    echo "🏥 Health: curl http://localhost:${MANDREL_MCP_PORT:-8080}/healthz"
 
     echo "🛑 Stop: ./stop-mandrel.sh"
-    echo "📡 Port Assignment: Check run/port-registry.json for actual ports"
 else
     echo "❌ Failed to start Mandrel"
     echo "📋 Check logs: tail logs/mandrel.log"

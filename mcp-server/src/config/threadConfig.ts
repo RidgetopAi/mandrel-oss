@@ -97,6 +97,8 @@ export const FRONTIER_EDGE_TYPE_PRIORITY: Readonly<Record<string, number>> = {
   possibly_supersedes: 30,
   // WEAK inferred association ("NOT evidence") — the first to be dropped under the cap.
   related_to: 10,
+  // Worked-here activity trace — not evidence, so the same bottom tier.
+  worked_on: 10,
 };
 
 /**

@@ -3,6 +3,7 @@
  */
 
 import { db } from '../../../../config/database.js';
+import type { Queryable } from '../../../../infra/db/unitOfWork.js';
 import { logger } from '../../../../utils/logger.js';
 import type { SessionData } from '../../types.js';
 import type { SessionCreationReason } from '../../../../config/sessionIdentityConfig.js';
@@ -51,6 +52,14 @@ export interface CreateSessionParams {
    * NULL (legacy paths).
    */
   actor?: string | null;
+  /**
+   * The actor AS THE CLIENT DECLARED IT (original case, trimmed) — DISPLAY ONLY.
+   * `actor` above is the normalized (lowercased) identity key and remains the ONLY thing
+   * identity, keying and dedup use; this column exists so a Command link can be built from the id
+   * exactly as the client sent it (Amp thread ids start `T-`). NULL = not recorded / identical
+   * to nothing worth preserving. Migration 119.
+   */
+  actorDeclared?: string | null;
   /**
    * Sessions Foundation Phase 2b: TELEMETRY — the physical connection id that minted this
    * row on the actor-mode create path. In actor mode `connection_id` is written NULL (so the
@@ -112,22 +121,77 @@ export interface EndSessionParams {
   productivityScore: number;
 }
 
+/**
+ * Where a heartbeat came from. 'explicit' = a session({action:'heartbeat'}) call (a promise made
+ * on a timer); 'presence' = derived from a request on a connection (proof of activity only).
+ */
+export type HeartbeatSource = 'explicit' | 'presence';
+
+/**
+ * release a connection's open session(s) that live OUTSIDE the bound project, so
+ * the connection can hold a session in its bound project under uq_sessions_open_per_connection.
+ * No-op when unbound. The released row stays open and resumable (connection_id NULL).
+ *
+ * the same release serves a connection that SWITCHED project (the "project filter"
+ * is then the switched-to project). The released row remembers who it was released from
+ * (`metadata.released_from_connection`) so that connection switching BACK finds and resumes it —
+ * see `ownedByConnectionSql`.
+ */
+/**
+ * SQL predicate "this open session belongs to connection `conn`" — the live
+ * `connection_id`, or, when a project filter is in force, a row this connection RELEASED when it
+ * moved to another project (connection_id NULL + metadata.released_from_connection). `conn` and
+ * `project` are the $n placeholders (with ::text / ::uuid casts applied here).
+ */
+function ownedByConnectionSql(conn: string, project: string): string {
+  return `(connection_id = ${conn}::text OR (${project}::uuid IS NOT NULL AND connection_id IS NULL
+            AND metadata->>'released_from_connection' = ${conn}::text))`;
+}
+
+/** Re-claim a released row for `connectionId` (its slot was freed by the detach above). */
+async function claimReleased(
+  client: { query: (sql: string, params: unknown[]) => Promise<unknown> },
+  sessionId: string,
+  connectionId: string
+): Promise<void> {
+  await client.query(
+    `UPDATE sessions SET connection_id = $2 WHERE id = $1 AND connection_id IS NULL`,
+    [sessionId, connectionId]
+  );
+}
+
+async function detachConnectionFromOtherProject(
+  client: { query: (sql: string, params: unknown[]) => Promise<unknown> },
+  connectionId: string,
+  boundProjectId?: string | null
+): Promise<void> {
+  if (!boundProjectId) return;
+  await client.query(
+    `UPDATE sessions
+        SET connection_id = NULL,
+            metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('released_from_connection', $1::text)
+      WHERE connection_id = $1
+        AND ended_at IS NULL
+        AND status::text = ANY($2::text[])
+        AND project_id IS DISTINCT FROM $3::uuid`,
+    [connectionId, SESSION_OPEN_STATES as readonly string[], boundProjectId]
+  );
+}
+
 export const SessionRepo = {
-  /**
-   * Create a new session record
-   */
-  async create(params: CreateSessionParams): Promise<{ id: string; started_at: Date } | null> {
+  /** Create a new session record */
+  async create(params: CreateSessionParams, q?: Queryable): Promise<{ id: string; started_at: Date } | null> {
     try {
       const sql = `
         INSERT INTO sessions (
           id, project_id, agent_type, started_at, last_activity_at, title, description,
           session_goal, tags, ai_model, active_branch, working_commit_sha, metadata,
-          connection_id, actor, creation_reason
-        ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+          connection_id, actor, creation_reason, actor_declared
+        ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         RETURNING id, started_at
       `;
 
-      const result = await db.query(sql, [
+      const result = await (q ?? db).query(sql, [
         params.sessionId,
         params.projectId,
         params.sessionType,
@@ -146,7 +210,8 @@ export const SessionRepo = {
         params.actor || null,
         // W3: WHY this row exists. Not defaulted here — the caller declared it
         // (required param), and the DB CHECK rejects anything outside the vocabulary.
-        params.creationReason
+        params.creationReason,
+        params.actorDeclared ?? null
       ]);
 
       return result.rows[0] || null;
@@ -195,27 +260,19 @@ export const SessionRepo = {
    *      reachable, just more rarely. The adopt set must equal the set the index refuses.
    *   3. On a hit → adopt it (`created:false`, no INSERT). Otherwise INSERT and COMMIT.
    *
-   * THIS METHOD's statuses come from SESSION_OPEN_STATES as a bind parameter rather than being
-   * inlined, so THIS predicate adds no new hand-written copy of the openness rule. It declines
-   * to add another — deliberately NOT "a fourth", because the count is the thing that keeps
-   * getting stated too small (the first version of this very comment said three).
+   * THIS METHOD's statuses come from SESSION_OPEN_STATES as a bind parameter, so it adds no new
+   * hand-written copy of the openness rule.
    *
-   * THE INLINE COPIES IN THIS FILE, ENUMERATED — grep is `'active', 'interrupted', 'dormant'`,
-   * and as of this writing it is the ONLY spelling used here, so this list is exhaustive for
-   * this file rather than illustrative:
+   * THE INLINE COPIES IN THIS FILE, ENUMERATED — grep is `'active', 'interrupted', 'dormant'`:
    *     createForActorLocked · existsActive · findReattachable · newestOpenForActor
    *     · listIdentityRows (the `openOnly` filter)
-   * FIVE. Outside this file the same rule is also written in SESSION_OPEN_STATES itself and in
-   * migration 065 — twice as index predicates (including uq_sessions_open_per_connection) and
-   * once inside a sweep function. Converting the five is out of scope here; this doc is the
-   * scoping document for that follow-up, so it names them rather than counting them.
+   * Outside this file the rule is also written in SESSION_OPEN_STATES and in migration 065
+   * (twice as index predicates, including uq_sessions_open_per_connection, once in a sweep function).
    *
-   * ⚠️ AND THE GUARD DOES NOT COVER THEM. `sessionCreateRace.contract.test.ts` reads the LIVE
+   * ⚠️ THE GUARD DOES NOT COVER THE FIVE. `sessionCreateRace.contract.test.ts` reads the LIVE
    * `pg_indexes` definition of uq_sessions_open_per_connection and asserts it names the same
-   * status set as SESSION_OPEN_STATES — so a one-sided edit to EITHER OF THOSE TWO goes RED
-   *. That pairing is all it proves. Widen the constant and the index together and
-   * all five inline literals silently disagree with both while the suite stays green. Anyone
-   * changing the openness rule must hand-edit the five above; nothing will tell them.
+   * status set as SESSION_OPEN_STATES; that pairing is all it proves. Anyone changing the
+   * openness rule must hand-edit the five above; nothing will tell them.
    *
    * NOT a retry: there is no duplicate-key catch anywhere in this path. The lock makes the
    * outcome deterministic, so no caller ever observes the constraint violation. Fails LOUD on
@@ -227,16 +284,18 @@ export const SessionRepo = {
    *          `params.sessionId` the caller minted.
    */
   async createForConnectionLocked(
-    params: CreateSessionParams & { connectionId: string }
+    params: CreateSessionParams & { connectionId: string; boundProjectId?: string | null },
+    q?: Queryable
   ): Promise<{ sessionId: string; created: boolean }> {
     if (!params.connectionId) {
       throw new Error(
         'createForConnectionLocked requires a non-empty connectionId (the header-less/NULL path must use create())'
       );
     }
-    const client = await db.connect();
+    // With `q` (a unit's handle) the caller owns BEGIN/COMMIT/ROLLBACK: the lock is taken on its transaction.
+    const client: Queryable & { release?: () => void } = q ?? (await db.connect());
     try {
-      await client.query('BEGIN');
+      if (!q) await client.query('BEGIN');
 
       // Per-connection transaction advisory lock. hashtext() → int4; cast to bigint for the
       // single-arg pg_advisory_xact_lock(bigint). Serializes creates for THIS connection only.
@@ -247,18 +306,25 @@ export const SessionRepo = {
       // Double-check UNDER the lock, with the INDEX's predicate (see step 2 in the doc above).
       // Must run on THIS txn client so it sees a sibling's committed row / blocks on the lock
       // against a sibling's in-flight one.
+      // a bound connection never adopts an open session in another project.
+      // uq_sessions_open_per_connection allows ONE open row per connection, so the other
+      // project's row is released from the connection (connection_id → NULL; it stays open and
+      // resumable by its own project) before the bound project's row is adopted/inserted.
+      await detachConnectionFromOtherProject(client, params.connectionId, params.boundProjectId);
       const existing = await client.query(
         `SELECT id
            FROM sessions
-          WHERE connection_id = $1
+          WHERE ${ownedByConnectionSql('$1', '$3')}
             AND ended_at IS NULL
             AND status::text = ANY($2::text[])
+            AND ($3::uuid IS NULL OR project_id = $3::uuid)
           ORDER BY COALESCE(last_activity_at, started_at) DESC
           LIMIT 1`,
-        [params.connectionId, SESSION_OPEN_STATES as readonly string[]]
+        [params.connectionId, SESSION_OPEN_STATES as readonly string[], params.boundProjectId ?? null]
       );
       if (existing.rows[0]) {
-        await client.query('COMMIT');
+        await claimReleased(client, existing.rows[0].id, params.connectionId);
+        if (!q) await client.query('COMMIT');
         return { sessionId: existing.rows[0].id, created: false };
       }
 
@@ -266,8 +332,8 @@ export const SessionRepo = {
         `INSERT INTO sessions (
            id, project_id, agent_type, started_at, last_activity_at, title, description,
            session_goal, tags, ai_model, active_branch, working_commit_sha, metadata,
-           connection_id, actor, creation_reason
-         ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+           connection_id, actor, creation_reason, actor_declared
+         ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
         [
           params.sessionId,
           params.projectId,
@@ -285,11 +351,13 @@ export const SessionRepo = {
           params.actor || null,
           // W3: WHY this row exists — declared by the caller, CHECK-gated.
           params.creationReason,
+          params.actorDeclared ?? null,
         ]
       );
-      await client.query('COMMIT');
+      if (!q) await client.query('COMMIT');
       return { sessionId: params.sessionId, created: true };
     } catch (error) {
+      if (q) throw error;
       try {
         await client.query('ROLLBACK');
       } catch {
@@ -306,7 +374,7 @@ export const SessionRepo = {
       );
       throw error;
     } finally {
-      client.release();
+      if (!q) client.release?.();
     }
   },
 
@@ -337,20 +405,46 @@ export const SessionRepo = {
    *          session (the INSERT was skipped), `true` when this call inserted the row.
    */
   async createForActorLocked(
-    params: CreateSessionParams & { sameUtcDayOnly: boolean }
+    params: CreateSessionParams & {
+      sameUtcDayOnly: boolean;
+      /**
+       * Mode 'connection': key the row by (actor, connection) — the double-check
+       * is narrowed to this connection's rows and the INSERT writes connection_id = this value
+       * (so uq_sessions_open_per_connection also backstops one-open-per-connection). Absent →
+       * actor keying with connection_id NULL, exactly as before. KNOWN EDGE: if a DIFFERENT
+       * actor already holds this connection open, the unique index refuses the INSERT and this
+       * throws (fail loud; the action gate degrades to session-less) — one physical connection
+       * is expected to carry one actor.
+       */
+      connectionKey?: string;
+      /**
+       * the project a BOUND connection is bound to. The under-lock double-check
+       * only adopts an open session in this project (never another project's), so a bound
+       * create cannot be collapsed onto the actor's session in a different project.
+       */
+      boundProjectId?: string | null;
+    },
+    q?: Queryable
   ): Promise<{ sessionId: string; created: boolean }> {
     if (!params.actor) {
       throw new Error('createForActorLocked requires a non-empty actor (normalize/anonymize first)');
     }
-    const client = await db.connect();
+    // With `q` (a unit's handle) the caller owns BEGIN/COMMIT/ROLLBACK: the lock is taken on its transaction.
+    const client: Queryable & { release?: () => void } = q ?? (await db.connect());
     try {
-      await client.query('BEGIN');
+      if (!q) await client.query('BEGIN');
 
       // Per-actor transaction advisory lock. hashtext() → int4; cast to bigint for the
       // single-arg pg_advisory_xact_lock(bigint). Serializes creates for THIS actor only.
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', [
-        `session-create:${params.actor}`,
+        params.connectionKey
+          ? `session-create:${params.actor}:conn:${params.connectionKey}`
+          : `session-create:${params.actor}`,
       ]);
+
+      if (params.connectionKey) {
+        await detachConnectionFromOtherProject(client, params.connectionKey, params.boundProjectId);
+      }
 
       // Double-check UNDER the lock — same openness + automation-day predicate as
       // newestOpenForActor (kept in lockstep with that method by design; it must run on THIS
@@ -363,12 +457,15 @@ export const SessionRepo = {
             AND status::text IN ('active', 'interrupted', 'dormant')
             AND ($2::boolean = false
                  OR started_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))
+            AND ($3::text IS NULL OR ${ownedByConnectionSql('$3', '$4')})
+            AND ($4::uuid IS NULL OR project_id = $4::uuid)
           ORDER BY COALESCE(last_activity_at, started_at) DESC
           LIMIT 1`,
-        [params.actor, params.sameUtcDayOnly]
+        [params.actor, params.sameUtcDayOnly, params.connectionKey ?? null, params.boundProjectId ?? null]
       );
       if (existing.rows[0]) {
-        await client.query('COMMIT');
+        if (params.connectionKey) await claimReleased(client, existing.rows[0].id, params.connectionKey);
+        if (!q) await client.query('COMMIT');
         return { sessionId: existing.rows[0].id, created: false };
       }
 
@@ -379,8 +476,8 @@ export const SessionRepo = {
         `INSERT INTO sessions (
            id, project_id, agent_type, started_at, last_activity_at, title, description,
            session_goal, tags, ai_model, active_branch, working_commit_sha, metadata,
-           connection_id, actor, created_via_connection, creation_reason
-         ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, $13, $14, $15)`,
+           connection_id, actor, created_via_connection, creation_reason, actor_declared
+         ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $16, $13, $14, $15, $17)`,
         [
           params.sessionId,
           params.projectId,
@@ -398,11 +495,16 @@ export const SessionRepo = {
           params.createdViaConnection || null,
           // W3: WHY this row exists — declared by the caller, CHECK-gated.
           params.creationReason,
+          // $16: NULL for actor keying (never a placeholder); the connection id in mode 'connection'.
+          params.connectionKey ?? null,
+          // $17: the actor as declared (display-only; identity stays `actor`). Migration 119.
+          params.actorDeclared ?? null,
         ]
       );
-      await client.query('COMMIT');
+      if (!q) await client.query('COMMIT');
       return { sessionId: params.sessionId, created: true };
     } catch (error) {
+      if (q) throw error;
       try {
         await client.query('ROLLBACK');
       } catch {
@@ -419,7 +521,7 @@ export const SessionRepo = {
       );
       throw error;
     } finally {
-      client.release();
+      if (!q) client.release?.();
     }
   },
 
@@ -468,7 +570,7 @@ export const SessionRepo = {
    * clean-end vs idle-reap stay distinguishable). Migration 061 adds 'ended' to
    * sessions_status_check and reconciles the historical rows.
    */
-  async finish(params: EndSessionParams): Promise<boolean> {
+  async finish(params: EndSessionParams, q?: Queryable): Promise<boolean> {
     try {
       const sql = `
         UPDATE sessions
@@ -482,7 +584,7 @@ export const SessionRepo = {
       const c = params.finalCounts;
       const contextSummary = `Session completed with ${c.tasks_created} tasks and ${c.contexts_created} contexts`;
 
-      await db.query(sql, [
+      await (q ?? db).query(sql, [
         params.endTime,
         contextSummary,
         JSON.stringify({
@@ -518,8 +620,8 @@ export const SessionRepo = {
   /**
    * Update productivity score
    */
-  async updateProductivityScore(sessionId: string, score: number): Promise<void> {
-    await db.query('UPDATE sessions SET productivity_score = $1 WHERE id = $2', [score, sessionId]);
+  async updateProductivityScore(sessionId: string, score: number, q?: Queryable): Promise<void> {
+    await (q ?? db).query('UPDATE sessions SET productivity_score = $1 WHERE id = $2', [score, sessionId]);
   },
 
   /**
@@ -545,6 +647,31 @@ export const SessionRepo = {
   },
 
   /**
+   * has this session produced any content (a context, task or decision)?
+   * A project switch re-pins a session that has NONE (nothing to misattribute; avoids leaking
+   * an empty session per connect-then-switch) and leaves one that has some where it is.
+   * Fail-safe: on error report TRUE (leave the session alone — never move history).
+   */
+  async hasContent(sessionId: string): Promise<boolean> {
+    try {
+      const r = await db.query(
+        `SELECT (EXISTS (SELECT 1 FROM contexts WHERE session_id = $1)
+              OR EXISTS (SELECT 1 FROM tasks WHERE session_id = $1)
+              OR EXISTS (SELECT 1 FROM technical_decisions WHERE session_id = $1)) AS has`,
+        [sessionId]
+      );
+      return r.rows[0]?.has === true;
+    } catch (error) {
+      logger.error('Failed to check session content', error instanceof Error ? error : new Error('Unknown error'), {
+        component: 'SessionRepo',
+        operation: 'hasContent',
+        metadata: { sessionId },
+      });
+      return true;
+    }
+  },
+
+  /**
    * SR-1: Check whether a session row exists AND is still OPEN (re-attachable).
    *
    * Unlike exists() (true even for an ended/terminalized row), this returns true
@@ -557,14 +684,17 @@ export const SessionRepo = {
    * no-ops against a dead session (the "stale-but-ended" bug, ctx). Fails
    * safe: returns false (never throws) on a DB error.
    */
-  async existsActive(sessionId: string): Promise<boolean> {
+  async existsActive(sessionId: string, boundProjectId?: string | null): Promise<boolean> {
     try {
+      // boundProjectId: a connection bound to project P may only resume a session
+      // that lives in P. Absent → unbound, openness only, exactly as before.
       const result = await db.query(
         `SELECT 1 FROM sessions
          WHERE id = $1
            AND ended_at IS NULL
-           AND status::text IN ('active', 'interrupted', 'dormant')`,
-        [sessionId]
+           AND status::text IN ('active', 'interrupted', 'dormant')
+           AND ($2::uuid IS NULL OR project_id = $2::uuid)`,
+        [sessionId, boundProjectId ?? null]
       );
       return result.rows.length > 0;
     } catch (error) {
@@ -590,19 +720,24 @@ export const SessionRepo = {
    *
    * @returns the session id to re-attach to, or null if none qualifies.
    */
-  async findReattachable(connectionId: string, windowSec: number): Promise<string | null> {
+  async findReattachable(
+    connectionId: string,
+    windowSec: number,
+    boundProjectId?: string | null
+  ): Promise<string | null> {
     try {
       if (!connectionId) return null;
       const result = await db.query(
         `SELECT id
          FROM sessions
-         WHERE connection_id = $1
+         WHERE ${ownedByConnectionSql('$1', '$3')}
            AND ended_at IS NULL
            AND status::text IN ('active', 'interrupted', 'dormant')
            AND COALESCE(last_activity_at, started_at) > (CURRENT_TIMESTAMP - ($2 || ' seconds')::interval)
+           AND ($3::uuid IS NULL OR project_id = $3::uuid)
          ORDER BY COALESCE(last_activity_at, started_at) DESC
          LIMIT 1`,
-        [connectionId, String(windowSec)]
+        [connectionId, String(windowSec), boundProjectId ?? null]
       );
       return result.rows[0]?.id || null;
     } catch (error) {
@@ -616,20 +751,24 @@ export const SessionRepo = {
   },
 
   /**
-   * SR-1: Re-activate an open session (status → active, refresh last_activity_at).
+   * SR-1: Re-activate an open session (status → active). Does NOT touch last_activity_at
+   *: a re-attach is triggered by reads too, and a read proves presence, not
+   * content work — bumping the column here made an idle cron actor (cron reads, merges
+   * nothing) read Live forever while the dormanter re-parked it every sweep. Content writes
+   * advance the column through activityTouch.ts's single writer, which runs after the resolve.
    *
    * Called when an action re-attaches to a session that was parked 'interrupted' by a
    * graceful shutdown, or 'dormant' by the Phase 3 dormanter / actor-mode shutdown (or to
    * keep an already-active one fresh). Only flips OPEN rows (ended_at NULL) so it can never
    * resurrect a terminalized session — the WHERE clause is status-agnostic among the open
-   * states, so dormant→active and interrupted→active both work + refresh last_activity_at.
+   * states, so dormant→active and interrupted→active both work (timestamp untouched).
    * Returns true iff a row was updated.
    */
-  async reactivate(sessionId: string): Promise<boolean> {
+  async reactivate(sessionId: string, q?: Queryable): Promise<boolean> {
     try {
-      const result = await db.query(
+      const result = await (q ?? db).query(
         `UPDATE sessions
-         SET status = 'active', last_activity_at = CURRENT_TIMESTAMP
+         SET status = 'active'
          WHERE id = $1 AND ended_at IS NULL
          RETURNING id`,
         [sessionId]
@@ -641,6 +780,7 @@ export const SessionRepo = {
         operation: 'reactivate',
         metadata: { sessionId }
       });
+      if (q) throw error; // inside a unit of work the failure must reach the unit, which rolls back
       return false;
     }
   },
@@ -753,7 +893,11 @@ export const SessionRepo = {
    * @param sameUtcDayOnly restrict to sessions started today (UTC) — for automation actors.
    * @returns the session id to resolve to, or null if the actor has no qualifying open session.
    */
-  async newestOpenForActor(actor: string, sameUtcDayOnly: boolean): Promise<string | null> {
+  async newestOpenForActor(
+    actor: string,
+    sameUtcDayOnly: boolean,
+    boundProjectId?: string | null
+  ): Promise<string | null> {
     try {
       if (!actor) return null;
       const result = await db.query(
@@ -764,9 +908,10 @@ export const SessionRepo = {
            AND status::text IN ('active', 'interrupted', 'dormant')
            AND ($2::boolean = false
                 OR started_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))
+           AND ($3::uuid IS NULL OR project_id = $3::uuid)
          ORDER BY COALESCE(last_activity_at, started_at) DESC
          LIMIT 1`,
-        [actor, sameUtcDayOnly]
+        [actor, sameUtcDayOnly, boundProjectId ?? null]
       );
       return result.rows[0]?.id || null;
     } catch (error) {
@@ -774,6 +919,41 @@ export const SessionRepo = {
         component: 'SessionRepo',
         operation: 'newestOpenForActor',
         metadata: { actor, sameUtcDayOnly },
+      });
+      return null;
+    }
+  },
+
+  /**
+   * Connection mode: the newest OPEN session owned by BOTH
+   * `actor` AND `connectionId` (sessions.connection_id). Never looks at another connection's
+   * row, never falls back to actor-wide — that is the whole point of the key.
+   */
+  async newestOpenForActorConnection(
+    actor: string,
+    connectionId: string,
+    boundProjectId?: string | null
+  ): Promise<string | null> {
+    try {
+      if (!actor || !connectionId) return null;
+      const result = await db.query(
+        `SELECT id
+         FROM sessions
+         WHERE actor = $1
+           AND ${ownedByConnectionSql('$2', '$3')}
+           AND ended_at IS NULL
+           AND status::text IN ('active', 'interrupted', 'dormant')
+           AND ($3::uuid IS NULL OR project_id = $3::uuid)
+         ORDER BY COALESCE(last_activity_at, started_at) DESC
+         LIMIT 1`,
+        [actor, connectionId, boundProjectId ?? null]
+      );
+      return result.rows[0]?.id || null;
+    } catch (error) {
+      logger.error('Failed to find newest open session for actor+connection', error instanceof Error ? error : new Error('Unknown error'), {
+        component: 'SessionRepo',
+        operation: 'newestOpenForActorConnection',
+        metadata: { actor, connectionId },
       });
       return null;
     }
@@ -840,18 +1020,47 @@ export const SessionRepo = {
   },
 
   /**
+   * Record a HEARTBEAT: stamp `last_heartbeat_at` and NOTHING else.
+   *
+   * Deliberately does NOT touch last_activity_at / status / counters — a heartbeat is
+   * proof-of-life, never content activity, and must not revive or reopen anything. The
+   * UPDATE is guarded `ended_at IS NULL`, so an ended row is NEVER modified; a follow-up
+   * lookup distinguishes 'ended' from 'not_found' so the caller can name WHY it refused.
+   * (Throws on DB failure — a swallowed heartbeat error would read as "alive" to the caller.)
+   */
+  async recordHeartbeat(
+    sessionId: string,
+    source: HeartbeatSource = 'explicit',
+    expectNextWithinSec: number | null = null
+  ): Promise<{ result: 'recorded'; heartbeatAt: Date } | { result: 'ended' | 'not_found' }> {
+    // Both sources stamp last_heartbeat_at ("latest beat of any kind"); ONLY an explicit beat
+    // stamps last_explicit_heartbeat_at, the sole input LOST may be derived from (migration 118).
+    const upd = await db.query(
+      `UPDATE sessions
+          SET last_heartbeat_at = CURRENT_TIMESTAMP,
+              last_explicit_heartbeat_at = CASE WHEN $2 = 'explicit' THEN CURRENT_TIMESTAMP
+                                                ELSE last_explicit_heartbeat_at END,
+              expect_next_within_sec = CASE WHEN $2 = 'explicit' THEN $3::integer
+                                            ELSE expect_next_within_sec END
+       WHERE id = $1 AND ended_at IS NULL
+       RETURNING last_heartbeat_at`,
+      [sessionId, source, expectNextWithinSec]
+    );
+    if (upd.rows.length > 0) return { result: 'recorded', heartbeatAt: upd.rows[0].last_heartbeat_at };
+    const ex = await db.query(`SELECT 1 FROM sessions WHERE id = $1`, [sessionId]);
+    return { result: ex.rows.length > 0 ? 'ended' : 'not_found' };
+  },
+
+  /**
    * Update activity count and last activity
    */
-  async updateActivityCount(sessionId: string): Promise<void> {
+  async updateActivityCount(sessionId: string, q?: Queryable): Promise<void> {
     try {
-      const sql = `
-        UPDATE sessions
-        SET activity_count = (SELECT COUNT(*) FROM session_activities WHERE session_id = $1),
-            last_activity_at = NOW()
-        WHERE id = $1
-      `;
-      await db.query(sql, [sessionId]);
+      await (q ?? db).query(
+        `UPDATE sessions SET activity_count = (SELECT COUNT(*) FROM session_activities WHERE session_id = $1),
+         last_activity_at = NOW() WHERE id = $1`, [sessionId]);
     } catch (error) {
+      if (q) throw error; // inside a unit of work the failure must reach the unit, which rolls back
       logger.error('Failed to update activity count', error instanceof Error ? error : new Error('Unknown error'), {
         component: 'SessionRepo',
         operation: 'updateActivityCount',
@@ -1008,7 +1217,8 @@ export const SessionRepo = {
     title?: string,
     description?: string,
     sessionGoal?: string,
-    tags?: string[]
+    tags?: string[],
+    q?: Queryable
   ): Promise<boolean> {
     try {
       const sql = `
@@ -1023,7 +1233,7 @@ export const SessionRepo = {
         RETURNING id
       `;
 
-      const result = await db.query(sql, [
+      const result = await (q ?? db).query(sql, [
         sessionId,
         title || null,
         description || null,
@@ -1047,6 +1257,7 @@ export const SessionRepo = {
         operation: 'updateDetails',
         metadata: { sessionId }
       });
+      if (q) throw error; // inside a unit of work the failure must reach the unit, which rolls back
       return false;
     }
   },
@@ -1123,7 +1334,10 @@ export const SessionRepo = {
           output_tokens    = COALESCE(output_tokens, 0)    + $7,
           total_tokens     = COALESCE(total_tokens, 0)     + $8,
           tokens_used      = COALESCE(tokens_used, 0)      + $8,
-          last_activity_at = NOW()
+          last_activity_at = CASE
+            WHEN ($2 + $3 + $4 + $5) > 0 THEN NOW()
+            ELSE last_activity_at
+          END
       WHERE id = $1
     `;
 
@@ -1380,8 +1594,12 @@ export const SessionRepo = {
         s.creation_reason,
         s.started_at,
         s.last_activity_at,
+        s.last_heartbeat_at,
+        s.last_explicit_heartbeat_at,
+        s.expect_next_within_sec,
         s.ended_at,
         s.title,
+        s.session_goal,
         s.connection_id,
         s.created_via_connection,
         COALESCE((SELECT COUNT(*) FROM contexts c            WHERE c.session_id = s.id

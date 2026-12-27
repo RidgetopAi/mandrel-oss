@@ -136,6 +136,7 @@ const DECLARED_INTERVAL_FILES = [
   'src/database/poolManager.ts', // pool monitoring, .unref()'d
   'src/services/monitoring.ts', // service monitoring, .unref()'d
   'src/utils/featureFlags.ts', // flag refresh poller, .unref()'d
+  'src/services/opEventFeed.ts', // catch-up read timer, .unref()'d and cleared by stop()
   'src/services/sse.ts', // PER-CONNECTION heartbeat: created when a client connects
   //                        and clearInterval'd when the response ends. Not module
   //                        scope and not a singleton, so it lives and dies with a

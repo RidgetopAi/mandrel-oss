@@ -4,8 +4,9 @@
  *
  * THE DEFECT: in the Phase-3 eval 5/7 stores guessed `type: "fact"` — an invalid enum —
  * because no generic type existed. The fix is a real type, `note`, added to every copy of
- * the domain: config/contextTypes.ts (the zod enum + the handler's TS type), the DB CHECK
- * constraint (migration 100), mandrel-command's ContextTypeSchema. Deliberately NOT done, on
+ * the domain: CONTEXT_TYPES in @mandrel/contracts (the zod enum, the handler's TS type and
+ * mandrel-command's ContextTypeSchema all derive from it) and the DB CHECK constraint
+ * (migration 100). Deliberately NOT done, on
  * The auditor's call: aliasing `fact` → note server-side, or defaulting a missing type. Either one
  * lets a mislabel into durable memory silently.
  *

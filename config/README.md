@@ -106,7 +106,7 @@ Services will validate required environment variables on startup and exit if cri
 
 ### Port Conflicts
 1. Set `MANDREL_*_PORT=0` for dynamic assignment
-2. Check the port registry at `/run/port-registry.json`
+2. Check which process holds the port (e.g. `lsof -i :<port>`)
 3. Ensure no other services are using fixed ports
 
 ### Configuration Not Loading

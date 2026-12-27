@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { FakeBoard } from '../src/board/fake.js';
 import type { Task } from '../src/board.js';
-import { PLAN_CONFIG } from '../src/config.js';
+import { CLAUDE_AGENT_CONFIG } from '../src/config.js';
 import { run } from '../src/run.js';
 import { makeHarness, noopClaude } from './support/worker-harness.js';
 import { readVersion } from '../src/version.js';
@@ -192,7 +192,7 @@ describe('once: a worker that cannot start', () => {
         workdir: join(h.root, 'work'),
       }),
     );
-    const env = { ...h.env, MANDREL_TOKEN: 'x', ANTHROPIC_API_KEY: 'y', [PLAN_CONFIG.binEnv]: join(h.root, 'no-such-claude') };
+    const env = { ...h.env, MANDREL_TOKEN: 'x', ANTHROPIC_API_KEY: 'y', [CLAUDE_AGENT_CONFIG.binEnv]: join(h.root, 'no-such-claude') };
     const auth = { uid: () => 1000, ghAuthOk: () => true, fileExists: () => true };
     const r = await exec(['once', '--config', cfgFile], { board: () => h.board, env, auth });
     expect(r.err.join('\n')).toMatch(/not started: could not run .*no-such-claude.*ENOENT/);

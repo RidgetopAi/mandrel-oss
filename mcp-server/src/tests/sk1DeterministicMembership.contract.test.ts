@@ -36,13 +36,20 @@ import { composePositionalBody, MEMBERSHIP_OUTCOMES } from '../services/position
 import { POSITIONAL_BODY_FIELDS } from '../config/positionalMembershipConfig.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
 import { collectNamedId8s, deriveDeclaredLimbs, buildId8Resolver } from '../services/declaredLimbs.js';
+import { ensureTestPrincipal, principalCtx } from './helpers/principalCtx.js';
+import { composePositionKey } from '../config/positionKeyConfig.js';
 
 const STAMP = Date.now();
+
+/** The branch_positions.session_key a principalCtx(conn) caller's position is stored under. */
+async function positionKeyOf(conn: string): Promise<string> {
+  return composePositionKey({ connectionId: conn, actor: principalCtx(conn).actor, principalId: await ensureTestPrincipal() });
+}
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 const responseText = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
@@ -58,13 +65,13 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   projectIds.push(projectId);
   projectForCase = projectId;
   const conn = `sk1-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 /** A second, independent connection in the SAME project (its own position slot). */
 async function siblingConn(label: string): Promise<string> {
   const conn = `sk1-conn-${label}-${STAMP}-${Math.random().toString(36).slice(2, 8)}`;
-  await routeExecutor('project_switch', { project: projectForCase }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectForCase }, principalCtx(conn));
   return conn;
 }
 
@@ -132,7 +139,7 @@ describe('(a2) an origin=trunk spine_id is provenance, not a position — it mus
     const tB = (await viaTool('task_create', { title: 'B', type: 'feature' }, conn)).structuredContent.task.id;
     const posRow = await db.query(
       `SELECT origin, spine_id FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
-      [projectForCase, conn]
+      [projectForCase, await positionKeyOf(conn)]
     );
     expect(posRow.rows[0], 'the fixture must actually be at trunk, retaining A').toMatchObject({
       origin: 'trunk', spine_id: tA,
@@ -301,7 +308,7 @@ describe('(a3) a DELIBERATE position outranks the multi-name rule — membership
     await viaTool('task_update', { taskId: id8(work), status: 'in_progress' }, conn);
     const row = await db.query(
       `SELECT origin FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
-      [projectForCase, conn]
+      [projectForCase, await positionKeyOf(conn)]
     );
     expect(row.rows[0].origin, 'the fixture must really be on a byproduct position').toBe('byproduct');
 
@@ -340,7 +347,7 @@ describe('(d) byproduct opens still work, and yield to a deliberately opened pos
     // no yield rule could be written against the row.
     const claimRow = await db.query(
       `SELECT origin, tip_id FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
-      [projectForCase, conn]
+      [projectForCase, await positionKeyOf(conn)]
     );
     expect(claimRow.rows[0]).toMatchObject({ origin: 'byproduct', tip_id: null });
 
@@ -400,7 +407,7 @@ describe('(d) byproduct opens still work, and yield to a deliberately opened pos
     // The DB row is the authority: the declared position is untouched.
     const row = await db.query(
       `SELECT spine_id, origin FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
-      [projectForCase, conn]
+      [projectForCase, await positionKeyOf(conn)]
     );
     expect(row.rows[0]).toMatchObject({ spine_id: spine, origin: 'declared' });
 
@@ -430,7 +437,7 @@ describe('(d) byproduct opens still work, and yield to a deliberately opened pos
     // deliberate writes — while every response field still read exactly as expected.
     const sameRow = await db.query(
       `SELECT origin FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
-      [projectForCase, conn]
+      [projectForCase, await positionKeyOf(conn)]
     );
     expect(sameRow.rows[0].origin, 'a byproduct must NEVER overwrite a declared origin — not even onto the same spine').toBe('declared');
 

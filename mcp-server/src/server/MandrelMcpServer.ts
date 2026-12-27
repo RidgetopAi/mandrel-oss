@@ -40,21 +40,21 @@ import {
 
 import { initializeDatabase, closeDatabase } from '../config/database.js';
 import { embeddingService } from '../services/embedding.js';
-import { dbPool } from '../services/databasePool.js';
 import { validationMiddleware } from '../middleware/validation.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
 import { ActiveSessionStore } from '../services/session/index.js';
 import { liveFeatureFlags } from '../config/liveFeatureFlags.js';
 // Phase 6.3: Route executor integration - replaces individual handler imports
-import { routeExecutor, type TransportRouteContext } from '../routes/index.js';
+import { execute, refuseUnbuiltCall, type ExecuteContext, type TransportRouteContext } from '../routes/execute.js';
 // MCP-2026 rebuild Phase 2: gateway dispatch (dark — only reached when a gateway/discover
 // tool name is called; the flat opId names route through the unchanged path below).
 import { isGatewayTool, dispatchGateway, flatRejectionError } from '../routes/gateway.js';
 // Keep projectHandler for the request-log project attribution only (loggingProjectId)
 import { projectHandler } from '../handlers/project.js';
-// The ambient project scope, so the request-log attribution resolves the EFFECTIVE project
-// (it runs before routeExecutor establishes its own scope — see loggingProjectId).
+// Ambient project scope: the request-log attribution resolves the EFFECTIVE project (see loggingProjectId).
+import { createStdioCallSource } from '../identity/buildTransportCall.js';
 import { runWithProjectScope } from '../services/effectiveProjectScope.js';
+import type { CallContext } from '../identity/callContext.js';
 
 // Enterprise hardening constants
 const MAX_RETRIES = 3;
@@ -78,6 +78,8 @@ export default class MandrelMcpServer {
   // private v2McpRouter: V2McpRouter; // Disabled - using direct integration
   private circuitBreaker: CircuitBreaker;
   private remoteMcp: RemoteMcpTransport;
+  /** W3.2 punch 8: the stdio CallContext, built once per process on the first raw-stdio call. */
+  private readonly stdioCall = createStdioCallSource();
 
   constructor() {
     this.circuitBreaker = new CircuitBreaker();
@@ -140,27 +142,22 @@ export default class MandrelMcpServer {
    *     request actually used. Log-only — the persisted audit paths already use the effective
    *     accessor — but wrong attribution in logs is exactly what makes the next incident hard
    *     to trace, and this is the same "no surface reports the wrong project" class.
-   *  2. IT READ THE WRONG KEY-SPACE. It looked a DB SESSION id (ActiveSessionStore, and via
-   *     `getCurrentSessionId()` with no argument, so the 'default' connection's at that) up in
-   *     `projectHandler['sessionStates']`, which is keyed by CONNECTION id. The two key spaces
-   *     do not overlap, so the field resolved to undefined on essentially every request
-   *     (measured: src/tests/loggingProjectAttribution.contract.test.ts pins both halves).
+   *  2. IT READ THE WRONG KEY-SPACE. It looked a DB SESSION id up in an in-memory map keyed
+   *     by CONNECTION id. The two key spaces did not overlap, so the field resolved to
+   *     undefined on essentially every request (src/tests/loggingProjectAttribution.contract.test.ts).
    *
    * Going through `getCurrentProjectId` inside the ambient scope is what makes it correct
    * without adding a second resolution rule: ONE accessor, the same one every tool crosses.
    * It costs one indexed lookup per call — the honest price of a log field that is true.
    */
-  private async loggingProjectId(
-    connectionId: string,
-    projectBinding?: string
-  ): Promise<string | undefined> {
+  private async loggingProjectId(connectionId: string | undefined, projectBinding?: string, call?: CallContext): Promise<string | undefined> {
     try {
       // PROJECT-SCOPE: effective — a request-log line attributes the request to the project it
       // actually operated in, which is the effective scope by definition.
-      const read = () => projectHandler.getCurrentProjectId(connectionId);
-      // The scope is established HERE because this runs BEFORE routeExecutor's wrap: the log
-      // context is built to WRAP the operation, so it cannot be resolved from inside it.
-      const projectId = await runWithProjectScope({ connectionId, projectBinding }, read);
+      const read = () => projectHandler.getCurrentProjectId();
+      // Scoped HERE because this runs BEFORE routeExecutor's wrap (the log context wraps the
+      // operation). It carries the call's CallContext so the shadow and principal ladder see it.
+      const projectId = await runWithProjectScope({ connectionId, projectBinding, call }, read);
       return projectId ?? undefined;
     } catch {
       return undefined;
@@ -188,25 +185,44 @@ export default class MandrelMcpServer {
     context?: TransportRouteContext
   ): Promise<any> {
     // Generate correlation ID for request tracing
-    const correlationId = CorrelationIdManager.generate();
-    // Use connectionId from context for session isolation, default for stdio
-    const connectionId = context?.connectionId ?? 'stdio';
-    // TRANSPORT IDENTITY MARKER. A supplied context has already decided (the
-    // type requires it). NO context means this is the raw stdio path: one client per process,
-    // over a pipe it owns exclusively, so the 'stdio' slot is not SHARED with anyone — which
-    // is the only property the unidentified-caller guards care about. Stated here rather than
-    // defaulted somewhere generic, so the claim is attached to the transport that makes it
-    // true (investigation entry-path table, row 9).
+    const correlationId = CorrelationIdManager.get();
+    // A supplied context is authoritative (header-less → undefined, keyed by principal); no context is raw stdio.
+    const connectionId = context ? context.connectionId : 'stdio';
+    // TRANSPORT IDENTITY MARKER. A supplied context has already decided. NO
+    // context is the raw stdio path: one client per process over a pipe it owns exclusively,
+    // so the 'stdio' slot is not SHARED with anyone — the only property the guards care about.
     const identified = context?.identified ?? true;
-    // Sessions Foundation Phase 1: the actor to attribute a newly-created session to.
-    // stdio has no header, so fall back to the MANDREL_ACTOR env (lets a stdio client
-    // declare its identity via config); undefined → the lifecycle service stamps anonymous.
+    // the X-Connection-ID the client DECLARED (undefined for raw stdio, which has
+    // no headers). Carried separately from connectionId so session keying never sees 'stdio'.
+    const declaredConnectionId = context?.declaredConnectionId;
+    // Sessions Foundation Phase 1: the actor a new session is attributed to; stdio has no
+    // header, so it falls back to MANDREL_ACTOR (undefined → the flagged `anonymous`).
     const actor = context?.actor ?? process.env.MANDREL_ACTOR ?? undefined;
     // PROJECT BINDING: the client-declared project scope, when the transport
     // saw an X-Mandrel-Project header. stdio has no headers — a stdio client binds itself via
     // the MANDREL_PROJECT_ID env, which configuredBinding() reads directly, so nothing is
     // plumbed here for it (undefined = "no declared header", NOT "no binding").
     const projectBinding = context?.projectBinding;
+    // THE WHOLE CALL CONTEXT, built once and forwarded as ONE object: the
+    // spread carries the transport's object whole, so an optional RouteContext field nobody
+    // lists here still travels; TransportRouteContext's required keys make omitting one a
+    // compile error. stdio has no headers, hence no loop id, no scoped token, no declared
+    // connection id. `call` (W3.2 punch 8, shadow): a supplied context brings its own (the
+    // gateway's is undefined until punch 9); the raw stdio path builds one per process.
+    const call = context ? context.call : await this.stdioCall({ toolName, args, identified });
+    if (call === undefined) return refuseUnbuiltCall(toolName); // no CallContext: 503, nothing runs (flat, gateway, stdio)
+    const routeContext: TransportRouteContext & ExecuteContext = {
+      ...context,
+      connectionId,
+      identified,
+      declaredConnectionId,
+      actor,
+      projectBinding,
+      loopId: context?.loopId,
+      tokenRole: context?.tokenRole,
+      tokenPrincipal: context?.tokenPrincipal,
+      call,
+    };
     const sessionId = this.getCurrentSessionId(connectionId);
 
     // TS006-2: Estimate input tokens
@@ -214,7 +230,7 @@ export default class MandrelMcpServer {
 
     // Resolved BEFORE the wrapped operation because the log context is built to wrap it.
     // Binding-aware — see loggingProjectId.
-    const logProjectId = await this.loggingProjectId(connectionId, projectBinding);
+    const logProjectId = await this.loggingProjectId(connectionId, projectBinding, call);
 
     const result = await RequestLogger.wrapOperation(
       toolName,
@@ -226,7 +242,7 @@ export default class MandrelMcpServer {
         // through to the unchanged path below. At the default surface these names are advertised
         // to no one, so this branch is only reached by an explicit gateway caller.
         if (isGatewayTool(toolName)) {
-          return await dispatchGateway(toolName, args || {}, { connectionId, identified, actor, projectBinding });
+          return await dispatchGateway(toolName, args || {}, routeContext);
         }
         // FLAT_TOOLS=reject: a gateway-folded flat name is deprecated on this instance (dark at
         // the `accept` default — always null there, so the flat path is byte-identical to before).
@@ -244,7 +260,7 @@ export default class MandrelMcpServer {
 
         const validatedArgs = validation.data;
 
-        return this.executeToolOperation(toolName, validatedArgs, connectionId, identified, actor, projectBinding);
+        return this.executeToolOperation(toolName, validatedArgs, routeContext);
       },
       {
         correlationId,
@@ -275,16 +291,10 @@ export default class MandrelMcpServer {
   private async executeToolOperation(
     toolName: string,
     validatedArgs: any,
-    connectionId?: string,
-    /** did the caller present a connection identity? Decided by the transport. */
-    identified?: boolean,
-    actor?: string,
-    projectBinding?: string
+    context: ExecuteContext
   ): Promise<any> {
-    // Delegate to centralized route executor with connection context for session isolation
-    // All 38 MCP tools now handled by domain-based route modules. `actor` (Phase 1) rides
-    // along for attribution of any lazily-created session.
-    return await routeExecutor(toolName, validatedArgs, { connectionId, identified, actor, projectBinding });
+    // The FULL connection context (actor, project binding, loop id, scoped token role) rides along.
+    return await execute(toolName, validatedArgs, context);
   }
 
   // MCP request-handler registration extracted to server/registerMcpHandlers.ts so the
@@ -394,11 +404,8 @@ export default class MandrelMcpServer {
         await RetryHandler.executeWithRetry(async () => {
           await this.circuitBreaker.execute(async () => {
             const startTime = Date.now();
-            // Initialize legacy database connection
+            // Initialize the database connection
             await initializeDatabase();
-
-            // Initialize optimized connection pool (TR008-4)
-            await dbPool.initialize();
 
             logger.info('Database connection established successfully', {
               component: 'STARTUP',

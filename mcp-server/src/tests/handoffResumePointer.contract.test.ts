@@ -46,13 +46,14 @@ import {
   RESUME_POINTER_CONTEXT_TYPE,
   RESUME_POINTER_TAG,
 } from '../config/handoffResumePointerConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 
 async function freshCase(label: string): Promise<{ projectId: string; conn: string }> {
@@ -64,7 +65,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `rptr-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 

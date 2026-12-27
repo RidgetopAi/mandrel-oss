@@ -7,17 +7,12 @@
  *     dropped the 🔗 marker: MCP text goes to machine readers) — one source.
  *  3. The base URL is CONFIG-DRIVEN: overriding COMMAND_BASE_URL changes the emitted URL
  *     (env override tested via vi.resetModules + dynamic import — the beliefConfig idiom).
- *  4. Only the resolvable record types (context/task/decision/session/project — an earlier task
- *     added the last two) are linkifiable, and that set is held in PARITY with the
- *     Command backend resolver's own enumeration by a cross-boundary guard at the bottom.
+ *  4. Only the resolvable record types (context/task/decision/session/project) are
+ *     linkifiable, and that set is the one declared in @mandrel/contracts (identity-pinned
+ *     at the bottom).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const ENV_KEYS = ['COMMAND_BASE_URL', 'MCP_ALLOWED_HOSTS'] as const;
 
@@ -190,50 +185,17 @@ describe('commandUrlConfig — isResolvableRecordType (the /r/:id resolvable set
 });
 
 /**
- * CROSS-BOUNDARY PARITY GUARD.
- *
- * This mcp-server list and the Command backend resolver's own RESOLVABLE_TYPES are two
- * copies of one truth that CANNOT import each other (different tsconfig rootDirs — see the
- * note in commandUrlConfig.ts). Two copies with no guard is precisely how this file spent
- * weeks asserting that a session permalink would 404.
- *
- * The failure this catches is ASYMMETRIC, so both directions are asserted:
- *   - a type here but NOT in the resolver → we emit permalinks that 404 (a dead
- *     link is worse than no link). This is the dangerous direction.
- *   - a type in the resolver but NOT here → a resolvable record silently renders unlinked;
- *     harmless but it is the drift that hid for weeks, so it fails too.
- *
- * POPULATION: exactly the two enumerations named below — this guard's scope is the parity of
- * those two arrays and nothing else. It reads the backend file as TEXT rather than importing
- * it, because importing across the rootDir boundary is the very thing that is impossible.
+ * ONE DECLARATION: the resolvable record types are declared once, in @mandrel/contracts, and
+ * the Command backend resolver imports the same array. commandUrlConfig must re-export that
+ * very object — a local literal copy (even one with equal contents) would be a second
+ * declaration that can drift, so identity (toBe), not equality, is what is asserted. The
+ * backend half of the pin lives in the Command backend resolveNavId unit test.
  */
-describe('commandUrlConfig — parity with the Command backend resolver enumeration', () => {
-  const RESOLVER_SOURCE = path.resolve(
-    HERE,
-    '../../../mandrel-command/backend/src/utils/idResolver.ts',
-  );
-
-  /** Parse `export const RESOLVABLE_TYPES = [...] as const;` out of the backend source. */
-  function backendResolvableTypes(): string[] {
-    const src = fs.readFileSync(RESOLVER_SOURCE, 'utf8');
-    const block = src.match(/export const RESOLVABLE_TYPES = \[([\s\S]*?)\] as const;/);
-    if (block === null) {
-      throw new Error(
-        `Could not find RESOLVABLE_TYPES in ${RESOLVER_SOURCE}. If the resolver's enumeration ` +
-          'was renamed or restructured, update THIS parser — do not delete the guard.',
-      );
-    }
-    return [...block[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
-  }
-
-  it('finds a non-empty enumeration in the backend resolver (the guard can actually see it)', () => {
-    // Without this, a parser that silently returned [] would make the parity assertion
-    // below vacuously pass against an empty population — a hollow guard.
-    expect(backendResolvableTypes().length).toBeGreaterThan(0);
-  });
-
-  it('linkifies exactly the set the resolver can resolve — no more (404s), no fewer (dead ids)', async () => {
-    const { RESOLVABLE_RECORD_TYPES } = await freshConfig();
-    expect([...RESOLVABLE_RECORD_TYPES].sort()).toEqual(backendResolvableTypes().sort());
+describe('commandUrlConfig — the resolvable set is the @mandrel/contracts declaration', () => {
+  it('re-exports the contracts array and type guard by identity', async () => {
+    const c = await freshConfig();
+    const contracts = await import('@mandrel/contracts');
+    expect(c.RESOLVABLE_RECORD_TYPES).toBe(contracts.RESOLVABLE_RECORD_TYPES);
+    expect(c.isResolvableRecordType).toBe(contracts.isResolvableRecordType);
   });
 });

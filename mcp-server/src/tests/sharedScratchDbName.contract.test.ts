@@ -1,3 +1,4 @@
+// scratch-db-exempt-file: names the provisioner only in an assertion message; it scans source text and provisions nothing.
 /**
  * CONTRACT: no test file may pin a throwaway DATABASE or ROLE name as a literal.
  *

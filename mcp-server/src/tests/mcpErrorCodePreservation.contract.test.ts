@@ -29,7 +29,6 @@
  * classification wiring in isolation.
  */
 
-import { runScopedTmpPath } from './helpers/runScopedTmp.js';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { AddressInfo } from 'node:net';
 import { reserveEphemeralPort } from './helpers/ephemeralPort.js';
@@ -108,7 +107,6 @@ describe('streamable /mcp preserves a tool error\'s JSON-RPC classification', ()
     vi.stubEnv('MCP_AUTH_TOKEN', TEST_TOKEN);
     vi.stubEnv('MCP_ALLOWED_HOSTS', `127.0.0.1:${port},localhost:${port},127.0.0.1,localhost`);
     vi.stubEnv('MANDREL_AIDIS_MCP_PORT', String(port));
-    vi.stubEnv('AIDIS_PORT_REGISTRY', runScopedTmpPath('mandrel-errcode-pres-registry.json'));
 
     const { RemoteMcpTransport } = await import('../server/remoteMcpTransport.js');
     const { HealthServer } = await import('../server/healthServer.js');

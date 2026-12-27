@@ -1,5 +1,16 @@
 # Multi-stage build for AIDIS MCP Server
 # Optimized for minimal image size with efficient layer caching
+#
+# BUILD CONTEXT: the REPO ROOT (docker-compose.yml / docker-compose.build.yml:
+#   context: ., dockerfile: mcp-server/Dockerfile). The repo is one npm-workspaces tree
+#   (root package.json "workspaces"), and mcp-server imports the sibling workspace package
+#   @mandrel/contracts (packages/contracts), so the image needs the ROOT package.json +
+#   package-lock.json (the single lockfile) and packages/contracts. Installs are
+#   workspace-scoped (`npm ci -w mandrel-mcp-server`) so this image only gets this member's
+#   dependency tree. The ignore list is mcp-server/Dockerfile.dockerignore (BuildKit reads
+#   <Dockerfile>.dockerignore next to the Dockerfile in preference to a root .dockerignore).
+#   IMAGE LAYOUT: /app is the workspace root and the server runs from /app/mcp-server
+#   (WORKDIR below); /app/{data,logs,temp} stay the volume mount points.
 
 # =============================================================================
 # Build reliability (Sprint 3): transient-network self-healing
@@ -44,19 +55,25 @@ ENV NPM_CONFIG_FETCH_RETRIES=5 \
     NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=120000
 
 # Shell-level retry wrapper (5x exponential backoff) for network-fetching steps.
-COPY scripts/retry_net.sh /usr/local/bin/retry_net
+COPY mcp-server/scripts/retry_net.sh /usr/local/bin/retry_net
 # (.sh is executable in-repo; ensure it is in-image too, then sanity-check it.)
 RUN chmod +x /usr/local/bin/retry_net && /usr/local/bin/retry_net true
 
-# Copy package files for dependency resolution
-COPY package*.json .npmrc ./
+# Copy the workspace manifests + the ROOT lockfile (single source of truth). Every member's
+# package.json is required so the workspace graph resolves for `npm ci -w`; .npmrc carries
+# the workspace-wide npm settings (legacy-peer-deps).
+COPY package.json package-lock.json .npmrc ./
+COPY packages/contracts/package.json ./packages/contracts/
+COPY mcp-server/package.json ./mcp-server/
+COPY mandrel-command/backend/package.json ./mandrel-command/backend/
+COPY mandrel-command/frontend/package.json ./mandrel-command/frontend/
 # Install only production dependencies. --ignore-scripts is kept for safety, but
 # sharp (transitive via @xenova/transformers) needs its native binary installed,
 # which its install script normally fetches. Run that script explicitly afterward.
 # Both the `npm ci` and the sharp rebuild (which fetches prebuilt libvips) are
 # wrapped in retry_net so a transient network blip self-heals instead of aborting.
-RUN retry_net npm ci --only=production --ignore-scripts && \
-    retry_net npm rebuild sharp && \
+RUN retry_net npm ci -w mandrel-mcp-server --include-workspace-root=false --omit=dev --ignore-scripts && \
+    retry_net npm rebuild sharp -w mandrel-mcp-server && \
     npm cache clean --force
 
 # Stage 2: Builder stage
@@ -76,16 +93,27 @@ RUN i=1; until apk add --no-cache libc6-compat; do \
 WORKDIR /app
 
 # Shell-level retry wrapper for the network install below.
-COPY scripts/retry_net.sh /usr/local/bin/retry_net
+COPY mcp-server/scripts/retry_net.sh /usr/local/bin/retry_net
 RUN chmod +x /usr/local/bin/retry_net && /usr/local/bin/retry_net true
 
-# Copy package files
-COPY package*.json .npmrc ./
-# Install all dependencies for validation/type checking (retried for resilience).
-RUN retry_net npm ci --ignore-scripts
+# Copy the workspace manifests + root lockfile (see the deps stage).
+COPY package.json package-lock.json .npmrc ./
+COPY packages/contracts/package.json ./packages/contracts/
+COPY mcp-server/package.json ./mcp-server/
+COPY mandrel-command/backend/package.json ./mandrel-command/backend/
+COPY mandrel-command/frontend/package.json ./mandrel-command/frontend/
+# Install all dependencies (incl. dev) of mcp-server AND the contracts package it imports,
+# deterministic from the root lock (retried for resilience).
+RUN retry_net npm ci -w mandrel-mcp-server -w @mandrel/contracts --include-workspace-root=false --ignore-scripts
+
+# Build the shared-contracts package (ESM + CJS) BEFORE mcp-server: its type-check/compile
+# and its runtime both resolve @mandrel/contracts to packages/contracts/dist.
+COPY packages/contracts/ ./packages/contracts/
+RUN npm run build -w @mandrel/contracts
 
 # Copy source code
-COPY . .
+COPY mcp-server/ ./mcp-server/
+WORKDIR /app/mcp-server
 
 # Compile src/ to plain JavaScript (dist/) so operator tools run under `node` alone in the image
 # (scripts/belief-cost.sh -> node dist/cli/beliefCostMain.js). A compile error FAILS
@@ -106,7 +134,7 @@ ENV NPM_CONFIG_FETCH_RETRIES=5 \
     NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=120000
 
 # Shell-level retry wrapper for the network-fetching steps in this stage.
-COPY scripts/retry_net.sh /usr/local/bin/retry_net
+COPY mcp-server/scripts/retry_net.sh /usr/local/bin/retry_net
 RUN chmod +x /usr/local/bin/retry_net && /usr/local/bin/retry_net true
 
 # Install minimal system dependencies. apt-get update + install both hit the
@@ -125,9 +153,16 @@ RUN groupadd -g 1001 aidis && \
 
 WORKDIR /app
 
-# Copy production dependencies from deps stage
+# Copy production dependencies from deps stage. npm workspaces HOIST shared deps to the
+# workspace-root /app/node_modules, with version-conflicting packages under the member's own
+# /app/mcp-server/node_modules — both are needed for Node's module resolution. The
+# @mandrel/contracts link (node_modules/@mandrel/contracts -> ../../packages/contracts)
+# resolves to the built package copied below.
 COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/package*.json ./
+COPY --from=deps /app/package.json /app/package-lock.json ./
+COPY --from=deps /app/mcp-server ./mcp-server
+COPY --from=builder /app/packages/contracts/package.json ./packages/contracts/package.json
+COPY --from=builder /app/packages/contracts/dist ./packages/contracts/dist
 
 # -----------------------------------------------------------------------------
 # Bake the local embedding model INTO the image.
@@ -140,7 +175,7 @@ COPY --from=deps /app/package*.json ./
 # exact path localModel.ts loads from offline (allowRemoteModels=false).
 # Placed AFTER the `COPY --from=deps ... ./node_modules` above so it is NOT clobbered.
 ARG EMBEDDING_MODEL_MD5=704fb8674c8a2e729e0f6b71905d66f8
-COPY --chown=aidis:aidis vendor/models/Xenova/all-MiniLM-L6-v2/ \
+COPY --chown=aidis:aidis mcp-server/vendor/models/Xenova/all-MiniLM-L6-v2/ \
      /app/node_modules/@xenova/transformers/.cache/Xenova/all-MiniLM-L6-v2/
 # BUILD GATE (fail-closed): abort the build if the baked model is absent or its
 # checksum drifts. A claim isn't a check — this proves the weld held at build time.
@@ -156,27 +191,36 @@ RUN retry_net npm install -g tsx@latest && \
     npm cache clean --force
 
 # Copy source code for tsx runtime compilation
-COPY --from=builder /app/src ./src
+COPY --from=builder /app/mcp-server/src ./mcp-server/src
 # Compiled JavaScript of src/ (runnable with node alone, e.g. dist/cli/beliefCostMain.js).
-COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/mcp-server/dist ./mcp-server/dist
 # Copy migration runner + SQL files so the container self-provisions its schema,
 # and .env.example which dotenv-safe validates required env vars against.
-COPY --from=builder /app/scripts ./scripts
-COPY --from=builder /app/database ./database
+COPY --from=builder /app/mcp-server/scripts ./mcp-server/scripts
+COPY --from=builder /app/mcp-server/database ./mcp-server/database
 # The vendored SCOWL English word list (SEARCH P2a, migration 091). services/englishWords.ts
 # reads it at runtime and THROWS if it is missing, deliberately — the alternative is an empty
 # word set, which silently reports every word in the language as "not English". It is a repo
 # file rather than an apt package precisely so the answer cannot depend on what happens to be
 # installed on a box; this line is what makes that true inside the image too.
-COPY --from=builder /app/vendor/wordlists ./vendor/wordlists
-COPY --from=builder /app/.env.example ./.env.example
+COPY --from=builder /app/mcp-server/vendor/wordlists ./mcp-server/vendor/wordlists
+COPY --from=builder /app/mcp-server/.env.example ./mcp-server/.env.example
 # Container entrypoint: run idempotent migrations, then start the server.
-COPY --from=builder /app/docker-entrypoint.sh ./docker-entrypoint.sh
+COPY --from=builder /app/mcp-server/docker-entrypoint.sh ./mcp-server/docker-entrypoint.sh
 
-# Create necessary directories and set permissions
+# Create necessary directories and set permissions. /app/{logs,data,temp} are the volume
+# mount points (docker-compose: mcp_data:/app/data, mcp_logs:/app/logs); the server runs from
+# /app/mcp-server and writes cwd-relative, so those names are symlinked into the package dir.
 RUN mkdir -p /app/logs /app/data /app/temp && \
-    chmod +x /app/docker-entrypoint.sh && \
+    ln -s /app/logs /app/mcp-server/logs && \
+    ln -s /app/data /app/mcp-server/data && \
+    ln -s /app/temp /app/mcp-server/temp && \
+    chmod +x /app/mcp-server/docker-entrypoint.sh && \
     chown -R aidis:aidis /app
+
+# The server runs from its member dir; deps resolve via /app/mcp-server/node_modules and the
+# hoisted /app/node_modules above it.
+WORKDIR /app/mcp-server
 
 # Switch to non-root user
 USER aidis

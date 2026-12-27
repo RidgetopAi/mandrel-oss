@@ -33,7 +33,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { EDGE_TYPES } from '../config/edgeTypes.js';
 import { mintEdge } from '../services/links.js';
@@ -261,7 +261,7 @@ describe('typed-edge graph (T2a)', () => {
     expect(learned.rows.map((r) => r.edge_type)).toContain('learned_from');
 
     // Now supersede via decision_update (the common path) and assert the supersedes edge.
-    await viaTool('decision_update', { decisionId: newId, supersededBy: oldId, status: 'superseded' });
+    await viaTool('decision_update', { decisionId: oldId, supersededBy: newId, status: 'superseded' });
     const sup = await db.query(
       `SELECT edge_type FROM links WHERE from_id=$1 AND to_id=$2 AND edge_type='supersedes'`,
       [newId, oldId]

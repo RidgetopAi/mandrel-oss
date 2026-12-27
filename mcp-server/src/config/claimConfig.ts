@@ -52,6 +52,12 @@ function envList(name: string, fallback: readonly string[]): string[] {
   return parsed.length > 0 ? parsed : [...fallback];
 }
 
+/** Read a single-token lower-case string env var, falling back on missing/blank. */
+function envStr(name: string, fallback: string): string {
+  const raw = process.env[name]; // env-read: via-callers
+  return raw === undefined || raw.trim() === '' ? fallback : raw.trim().toLowerCase();
+}
+
 export interface TaskClaimConfig {
   /**
    * THE KILL SWITCH (merge, deploy, and enable are three separate decisions).
@@ -154,6 +160,46 @@ export interface TaskClaimConfig {
   clearingStatuses: string[];
 
   /**
+   * Stages whose arrival RELEASES the live claim. A punch sent back to `ready`
+   * (merge-gate RED, revert) or landed in `merged` has no worker left holding it; a claim that
+   * survives the move fences the next claimant out until the lease lapses.
+   *
+   * env: MANDREL_TASK_CLAIM_RELEASE_STAGES (comma-separated)
+   */
+  releaseStages: string[];
+
+  /**
+   * Release stage reset. Releasing a claim on a PUNCH whose stage is
+   * `releaseResetFromStage` moves it to `releaseResetToStage`, so it does not sit at `claimed`
+   * with nobody holding it. A release at any other stage leaves the stage alone, as does a
+   * release of a non-punch task.
+   *
+   * env: MANDREL_TASK_CLAIM_RELEASE_RESET_FROM_STAGE / MANDREL_TASK_CLAIM_RELEASE_RESET_TO_STAGE
+   */
+  releaseResetFromStage: string;
+  releaseResetToStage: string;
+
+  /**
+   * Who may still `force:true` past the claim fence once punch rules are `enforce`.
+   * true (default): ONLY a FULL, non-scoped caller (full API token, OAuth login,
+   * static bearer, in-process) — a role-scoped worker/critic token's force is IGNORED, so a
+   * write from a non-holder is refused with the fence's named code whether or not force is set.
+   * false: force is honoured for everyone, as before. Outside `enforce` force is unchanged.
+   *
+   * env: MANDREL_TASK_CLAIM_ENFORCE_FORCE_FULL_TOKEN_ONLY
+   */
+  enforceForceFullTokenOnly: boolean;
+
+  /**
+   * Named error code per claim-refusal reason. A refused claim is an ERROR with
+   * a named code, never a normal-looking result. Unlisted reasons fall back to TASK_CLAIM_REFUSED.
+   */
+  refusalCodes: Record<string, string>;
+
+  /** Code for a refusal reason absent from `refusalCodes`. */
+  refusalFallbackCode: string;
+
+  /**
    * Retention window for task_claim_events (SPEC §6.4). EVERY claim attempt writes a row, so
    * a hot contended board grows the table fast; this states the expectation up front so it is
    * a decision, not a surprise. Consumed by TaskClaimService.pruneEvents(); SCHEDULING that
@@ -173,5 +219,23 @@ export const TASK_CLAIM_CONFIG: TaskClaimConfig = {
   claimableStatuses: envList('MANDREL_TASK_CLAIM_CLAIMABLE_STATUSES', ['todo', 'in_progress', 'blocked']),
   reentryStatuses: envList('MANDREL_TASK_CLAIM_REENTRY_STATUSES', ['in_progress']),
   clearingStatuses: envList('MANDREL_TASK_CLAIM_CLEARING_STATUSES', ['completed', 'cancelled']),
+  releaseStages: envList('MANDREL_TASK_CLAIM_RELEASE_STAGES', ['ready', 'merged']),
+  releaseResetFromStage: envStr('MANDREL_TASK_CLAIM_RELEASE_RESET_FROM_STAGE', 'claimed'),
+  releaseResetToStage: envStr('MANDREL_TASK_CLAIM_RELEASE_RESET_TO_STAGE', 'ready'),
+  enforceForceFullTokenOnly: envBool('MANDREL_TASK_CLAIM_ENFORCE_FORCE_FULL_TOKEN_ONLY', true),
+  refusalCodes: {
+    held: 'TASK_CLAIM_HELD',
+    'wrong-status': 'TASK_CLAIM_WRONG_STATUS',
+    archived: 'TASK_CLAIM_ARCHIVED',
+    'version-stale': 'TASK_CLAIM_VERSION_STALE',
+    'not-found': 'TASK_CLAIM_NOT_FOUND',
+    'claim-lost': 'TASK_CLAIM_LOST',
+    'claim-mismatch': 'TASK_CLAIM_MISMATCH',
+    'claim-expired': 'TASK_CLAIM_EXPIRED',
+    disabled: 'TASK_CLAIM_DISABLED',
+    'lease-out-of-bounds': 'TASK_CLAIM_LEASE_OUT_OF_BOUNDS',
+    conflict: 'TASK_CLAIM_CONFLICT',
+  },
+  refusalFallbackCode: 'TASK_CLAIM_REFUSED',
   eventRetentionDays: envInt('MANDREL_TASK_CLAIM_EVENT_RETENTION_DAYS', 90),
 };

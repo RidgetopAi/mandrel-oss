@@ -202,7 +202,7 @@ describe('the preflight is WIRED — a guard nothing invokes guards nothing', ()
 
     const copiesScripts = runner
       .split('\n')
-      .filter((l) => l.startsWith('COPY') && l.includes('./backend/scripts/'));
+      .filter((l) => l.startsWith('COPY') && l.includes('./mandrel-command/backend/scripts/'));
     expect(copiesScripts).toHaveLength(1);
     expect(copiesScripts[0]).toContain('preflight-dist.cjs');
     expect(copiesScripts[0]).toContain('dist-manifest.cjs');

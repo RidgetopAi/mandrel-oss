@@ -10,22 +10,14 @@
  * This framework provides robust error handling, clear error messages,
  * and maintains data consistency during project switching operations.
  */
-
 import { db } from '../config/database.js';
+import { countTargetProjectContexts, readSessionForSwitch } from '../repos/projectsRepo.js';
 import { logger } from '../utils/logger.js';
 import { isValidUuid } from '../utils/uuid.js';
 import type { ProjectInfo } from '../types/project.js';  // ← Import type from shared file
 import { randomUUID } from 'crypto';
 
-// Import projectHandler lazily to avoid circular dependency
-let projectHandler: any;
-async function getProjectHandler() {
-  if (!projectHandler) {
-    const module = await import('../handlers/project.js');
-    projectHandler = module.projectHandler;
-  }
-  return projectHandler;
-}
+import { getProjectHandler } from './projectSwitchPort.js';
 
 export interface ValidationError {
   code: string;
@@ -187,7 +179,7 @@ class ProjectSwitchValidator {
       // PROJECT-SCOPE: rung3 — the switch machinery operates on the INTERACTIVE slot: this
       // records which rung-3 value is being replaced. Reading the effective scope would make
       // a bound client's "source" the binding, which the switch never touches.
-      sourceProjectId: await handler.getInteractiveProjectId(sessionId),
+      sourceProjectId: await handler.getInteractiveProjectId(),
       targetProjectId,
       timestamp: new Date(),
       transactionId
@@ -212,7 +204,7 @@ class ProjectSwitchValidator {
 
     try {
       // Prepare rollback data BEFORE making changes
-      const rollbackData = await this.prepareRollbackData(sessionId);
+      const rollbackData = await this.prepareRollbackData();
       switchContext.rollbackData = rollbackData;
 
       // Set timeout for the switch operation
@@ -345,45 +337,18 @@ class ProjectSwitchValidator {
       const isUUID = isValidUuid(sessionId);
       
       if (!isUUID) {
-        // For non-UUID session IDs, check if it exists in ProjectHandler's in-memory store
-        const handler = await getProjectHandler();
-        const sessionInfo = handler.getSessionInfo(sessionId);
-        if (sessionInfo && (sessionInfo.currentProjectId || sessionInfo.sessionId)) {
-          // Session exists in memory, this is valid
-          result.warnings.push(`Session ${sessionId} is in-memory session (not stored in database)`);
-          result.metadata.sessionType = 'in-memory';
-          result.metadata.sessionInfo = sessionInfo;
-          return result;
-        }
-        
-        // Session doesn't exist, but we can still allow switching as this will create the session state
-        result.warnings.push(`Session ${sessionId} will be created as new in-memory session`);
-        result.metadata.sessionType = 'new-in-memory';
+        // A connection id is not a database session: there is no row to validate.
+        result.warnings.push(`Session ${sessionId} is a connection id (not stored in database)`);
+        result.metadata.sessionType = 'connection';
         return result;
       }
 
       // For UUID session IDs, check the database
-      const sessionQuery = `
-        SELECT id, project_id, started_at, ended_at, agent_type, title, description
-        FROM sessions 
-        WHERE id = $1
-      `;
-      const sessionResult = await db.query(sessionQuery, [sessionId]);
+      const sessionResult = await readSessionForSwitch(db, sessionId);
 
       if (sessionResult.rows.length === 0) {
-        // If session doesn't exist in database, check if it exists in ProjectHandler's in-memory store
-        const handler = await getProjectHandler();
-        const sessionInfo = handler.getSessionInfo(sessionId);
-        if (sessionInfo && sessionInfo.currentProjectId) {
-          // Session exists in memory, this is valid (probably a temporary/in-memory session)
-          result.warnings.push(`Session ${sessionId} exists in memory but not in database (temporary session)`);
-          result.metadata.sessionType = 'in-memory';
-          result.metadata.sessionInfo = sessionInfo;
-          return result;
-        }
-        
-        // Session doesn't exist anywhere, but we can still allow switching as this will create the session state
-        result.warnings.push(`Session ${sessionId} not found in database or memory (will be created)`);
+        // Session doesn't exist, but we can still allow switching as this will create the session state
+        result.warnings.push(`Session ${sessionId} not found in database (will be created)`);
         result.metadata.sessionType = 'new';
         return result;
       }
@@ -423,7 +388,7 @@ class ProjectSwitchValidator {
 
     try {
       const handler = await getProjectHandler();
-      const project = await handler.getProject(targetIdentifier);
+      const project = await handler.resolveProject(targetIdentifier);
       if (!project) {
         result.isValid = false;
         result.errors.push({
@@ -452,7 +417,7 @@ class ProjectSwitchValidator {
     }
   }
 
-  private static async validateRecoveryCompatibility(sessionId: string, targetIdentifier: string): Promise<SwitchValidationResult> {
+  private static async validateRecoveryCompatibility(_sessionId: string, targetIdentifier: string): Promise<SwitchValidationResult> {
     const result: SwitchValidationResult = { isValid: true, errors: [], warnings: [], metadata: {} };
 
     try {
@@ -463,8 +428,8 @@ class ProjectSwitchValidator {
       const handler = await getProjectHandler();
       // PROJECT-SCOPE: rung3 — "is the target the same as what project_switch already set?"
       // is a question about the interactive slot, not about the effective scope.
-      const currentProjectId = await handler.getInteractiveProjectId(sessionId);
-      const targetProject = await handler.getProject(targetIdentifier);
+      const currentProjectId = await handler.getInteractiveProjectId();
+      const targetProject = await handler.resolveProject(targetIdentifier);
 
       if (currentProjectId && targetProject && currentProjectId === targetProject.id) {
         result.warnings.push('Target project is the same as current project');
@@ -555,7 +520,7 @@ class ProjectSwitchValidator {
     }
   }
 
-  private static async validateSwitchCompletion(sessionId: string, targetProjectId: string): Promise<SwitchValidationResult> {
+  private static async validateSwitchCompletion(_sessionId: string, targetProjectId: string): Promise<SwitchValidationResult> {
     const result: SwitchValidationResult = { isValid: true, errors: [], warnings: [], metadata: {} };
 
     try {
@@ -563,7 +528,7 @@ class ProjectSwitchValidator {
       // PROJECT-SCOPE: rung3 — this asserts the SWITCH LANDED, i.e. that rung 3 now holds the
       // target. Reading the effective scope here would let a binding satisfy the assertion
       // while the interactive slot silently failed to update (a guard passing by luck).
-      const currentProjectId = await handler.getInteractiveProjectId(sessionId);
+      const currentProjectId = await handler.getInteractiveProjectId();
       if (currentProjectId !== targetProjectId) {
         result.isValid = false;
         result.errors.push({
@@ -587,16 +552,15 @@ class ProjectSwitchValidator {
     }
   }
 
-  private static async validateStateConsistency(sessionId: string, targetProjectId: string): Promise<SwitchValidationResult> {
+  private static async validateStateConsistency(_sessionId: string, targetProjectId: string): Promise<SwitchValidationResult> {
     const result: SwitchValidationResult = { isValid: true, errors: [], warnings: [], metadata: {} };
 
     try {
       // Validate that the session state is consistent across all systems
       const handler = await getProjectHandler();
-      // const _sessionInfo = handler.getSessionInfo(sessionId);
       // PROJECT-SCOPE: rung3 — same reason as validateSwitchCompletion: the post-switch state
       // being validated IS the interactive slot.
-      const currentProject = await handler.getInteractiveProject(sessionId);
+      const currentProject = await handler.getInteractiveProject();
 
       if (!currentProject || currentProject.id !== targetProjectId) {
         result.isValid = false;
@@ -627,18 +591,8 @@ class ProjectSwitchValidator {
     try {
       // Test that context operations work with the new project
       // We'll do a simple read test to ensure database connectivity and project access
-      // SOFT-DELETE-EXEMPT: this is a CONNECTIVITY PROBE, not a reported population — it
-      // answers "can this session read the contexts table for the target project" and the
-      // number lands only in validation metadata, never on a tool surface a user reads.
-      // Filtering archived rows here would narrow what the probe touches without making any
-      // reported number more honest.
-      const testQuery = `
-        SELECT COUNT(*) as context_count 
-        FROM contexts 
-        WHERE project_id = $1
-      `;
-      
-      const testResult = await db.query(testQuery, [targetProjectId]);
+      // The probe's SOFT-DELETE-EXEMPT rationale lives with the statement in repos/projectsRepo.ts.
+      const testResult = await countTargetProjectContexts(db, targetProjectId);
       const contextCount = parseInt(testResult.rows[0].context_count);
       
       result.metadata.contextOperationsFunctional = true;
@@ -681,13 +635,11 @@ class ProjectSwitchValidator {
   // Private Switch Operation Methods
   // ===========================================
 
-  private static async prepareRollbackData(sessionId: string): Promise<any> {
+  private static async prepareRollbackData(): Promise<any> {
     const handler = await getProjectHandler();
     return {
-      // PROJECT-SCOPE: rung3 — rollback restores the INTERACTIVE slot, so it must capture the
-      // interactive value; restoring a binding-derived id would write the binding into rung 3.
-      previousProjectId: await handler.getInteractiveProjectId(sessionId),
-      sessionState: handler.getSessionInfo(sessionId),
+      // PROJECT-SCOPE: rung3 — the interactive value, never a binding-derived id.
+      previousProjectId: await handler.getInteractiveProjectId(),
       timestamp: new Date()
     };
   }
@@ -717,14 +669,9 @@ class ProjectSwitchValidator {
   private static async performRollback(switchContext: SwitchContext): Promise<void> {
     try {
       logger.info(`🔄 [TS012] Performing rollback for transaction ${switchContext.transactionId.substring(0, 8)}...`);
-
-      if (switchContext.rollbackData?.previousProjectId) {
-        const handler = await getProjectHandler();
-        handler.setCurrentProject(switchContext.rollbackData.previousProjectId, switchContext.sessionId);
-        logger.info(`✅ [TS012] Rollback completed: restored project ${switchContext.rollbackData.previousProjectId}`);
-      } else {
-        logger.info(`⚠️  [TS012] No previous project to rollback to`);
-      }
+      // persistPrincipalSwitch writes both state rows in one transaction, so a failed switch left
+      // nothing behind to restore.
+      logger.info(`✅ [TS012] Rollback: state unchanged (previous project ${switchContext.rollbackData?.previousProjectId ?? 'none'})`);
     } catch (error) {
       logger.error('❌ [TS012] Rollback failed', error as Error);
       // Rollback failures are logged but not thrown to avoid masking the original error
@@ -759,7 +706,7 @@ class ProjectSwitchValidator {
  */
 export async function switchProjectWithValidation(
   identifier: string,
-  sessionId: string = 'default-session'
+  sessionId: string
 ): Promise<ProjectInfo> {
   const handler = await getProjectHandler();
 
@@ -804,7 +751,7 @@ export async function switchProjectWithValidation(
       {
         sessionId,
         // PROJECT-SCOPE: rung3 — post-switch context describing the rung-3 transition.
-        sourceProjectId: await handler.getInteractiveProjectId(sessionId),
+        sourceProjectId: await handler.getInteractiveProjectId(),
         targetProjectId: targetProject.id,
         timestamp: new Date(),
         transactionId: 'post-validation'

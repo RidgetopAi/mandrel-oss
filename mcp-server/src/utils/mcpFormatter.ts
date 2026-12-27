@@ -4,6 +4,8 @@
  */
 
 import { actionableErrorText } from './actionableError.js';
+import { opCall } from '../services/callerOpCall.js';
+import { ToolValidationError } from '../config/validationErrorConfig.js';
 import { declaredFaultStatus, type HttpErrorStatus } from './mcpErrorStatus.js';
 
 export interface McpResponse {
@@ -83,38 +85,6 @@ export function rawValue<T>(value: T): T {
     .replace(/`(.+?)`/g, '$1') as unknown as T;
 }
 
-export interface FormatOptions {
-  emoji?: string;
-  includeDetails?: boolean;
-  detailFormatter?: (data: any) => string;
-}
-
-/**
- * Format successful MCP response with data
- */
-export function formatMcpResponse(
-  result: any,
-  successMessage: string,
-  options?: FormatOptions
-): McpResponse {
-  const emoji = options?.emoji || '✅';
-  const includeDetails = options?.includeDetails ?? true;
-
-  let text = `${emoji} ${successMessage}\n`;
-
-  if (includeDetails && result) {
-    if (options?.detailFormatter) {
-      text += '\n' + options.detailFormatter(result);
-    } else {
-      text += '\n' + formatDefaultDetails(result);
-    }
-  }
-
-  return {
-    content: [{ type: 'text', text }]
-  };
-}
-
 /**
  * Format error MCP response
  */
@@ -130,7 +100,7 @@ export function formatMcpError(
   // intact. The hand-built not-found messages (e.g. decision_get) are richer and live
   // handler-side; this is the safe central fallback for everything else.
   const message = actionableErrorText(rawMessage);
-  const contextStr = context ? `\n\nContext: ${context}` : '';
+  const contextStr = context ? `\n\nContext: ${opCall(context)}` : '';
 
   const result: McpResponse = {
     content: [{
@@ -153,31 +123,14 @@ export function formatMcpError(
   // verdict is never read out of a message. So the status the error DECLARED at construction
   // rides along on the result instead. An error that declared nothing sets nothing and stays a
   // plain `200 + isError` MCP tool error, which is what an ordinary tool failure should be.
+  // A NAMED CODE FOR ARGUMENT-VALIDATION REFUSALS, in the same form the
+  // task-gateway refusals use: `[CODE]` in the prose ONLY — a gateway-level rejection carries no structuredContent
+  // (httpEnvelopeAgreesWithResult.contract.test.ts §3).
+  if (error instanceof ToolValidationError) {
+    result.content[0].text = `❌ Error: [${error.code}] ${message}${contextStr}`;
+  }
+
   const declared = declaredFaultStatus(error);
   if (declared !== undefined) result.transportStatus = declared;
   return result;
-}
-
-/**
- * Default detail formatter
- */
-function formatDefaultDetails(data: any): string {
-  if (typeof data === 'string') return data;
-  if (typeof data === 'number' || typeof data === 'boolean') return String(data);
-
-  // Format object properties
-  const lines: string[] = [];
-  for (const [key, value] of Object.entries(data)) {
-    if (value !== null && value !== undefined) {
-      const label = key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
-      lines.push(`${label}: ${formatValue(value)}`);
-    }
-  }
-  return lines.join('\n');
-}
-
-function formatValue(value: any): string {
-  if (Array.isArray(value)) return `[${value.length} items]`;
-  if (typeof value === 'object') return JSON.stringify(value, null, 2);
-  return String(value);
 }

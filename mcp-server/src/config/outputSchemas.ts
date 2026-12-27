@@ -20,7 +20,7 @@
  *   - output shapes are declared ONCE as zod schemas (a handful of SHARED shapes
  *     reused across tools of the same response kind — list/get/mutate/status), and
  *   - `buildOutputSchema(toolName)` converts the tool's zod output schema to the
- *     JSON Schema the MCP `outputSchema` field requires (same zodToJsonSchema path
+ *     JSON Schema the MCP `outputSchema` field requires (same zodToPublishedJsonSchema path
  *     as the input side), so the two layers can never drift.
  *
  * Adding a tool? Give it an entry in `outputSchemas` below. A contract test
@@ -29,7 +29,8 @@
  */
 
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToPublishedJsonSchema } from './jsonSchemaConvert.js';
+import { attachmentShape } from './attachmentOutputSchema.js';
 
 /** JSON Schema shape the MCP SDK accepts for a tool's `outputSchema`. */
 export interface JsonObjectSchema {
@@ -128,7 +129,7 @@ const contextRecord = z
     relevance: z.number().optional(),
     projectId: z.string().nullable().optional(),
     sessionId: z.string().nullable().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
     createdAt: z.string().optional(),
     // TRUST (T2b) — default-on on recall rows (context_search / context_get_recent).
     trust: trustObject.optional(),
@@ -159,7 +160,7 @@ const decisionRecord = z
     // decision_discuss/decision_search(answerStatus) actually return.
     answerStatus: z.string().optional(),
     question: z.string().nullable().optional(),
-    options: z.array(z.record(z.any())).optional(),
+    options: z.array(z.record(z.string(), z.any())).optional(),
     chosen: z.string().nullable().optional(),
   })
   .passthrough();
@@ -222,7 +223,7 @@ const projectRecord = z
     isActive: z.boolean().optional(),
     gitRepoUrl: z.string().nullable().optional(),
     rootDirectory: z.string().nullable().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
     createdAt: z.string().optional(),
     updatedAt: z.string().optional(),
   })
@@ -247,7 +248,7 @@ const edgeRecord = z
      */
     mintVia: z.string().nullable().optional(),
     provenanceClass: z.string().nullable().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
   })
   .passthrough();
 
@@ -299,7 +300,7 @@ const threadEdge = z
  */
 const currentStateSection = z
   .object({
-    items: z.array(z.record(z.any())),
+    items: z.array(z.record(z.string(), z.any())),
     total: z.number(),
     omittedByCap: z.number(),
   })
@@ -318,7 +319,7 @@ const currentStateSection = z
 const historicalBucketSchema = z
   .object({
     count: z.number(),
-    byType: z.record(z.number()),
+    byType: z.record(z.string(), z.number()),
     sampleIds: z.array(z.string()),
     sampleOmitted: z.number(),
   })
@@ -326,14 +327,14 @@ const historicalBucketSchema = z
 
 const currentStatePayload: z.ZodTypeAny = z
   .object({
-    root: z.record(z.any()).nullable(),
+    root: z.record(z.string(), z.any()).nullable(),
     activeTasks: currentStateSection,
     blockers: currentStateSection,
     latestTrustedOutcomes: currentStateSection,
     // The recency door — same section shape, no trust gate.
     recentContexts: currentStateSection,
     currentDecisions: currentStateSection,
-    artifactHead: z.record(z.any()).nullable(),
+    artifactHead: z.record(z.string(), z.any()).nullable(),
     artifactIssues: z.array(z.string()),
     nextAction: z
       .object({
@@ -349,7 +350,7 @@ const currentStatePayload: z.ZodTypeAny = z
         superseded: z
           .object({
             count: z.number(),
-            byType: z.record(z.number()),
+            byType: z.record(z.string(), z.number()),
             sampleIds: z.array(z.string()),
             sampleOmitted: z.number(),
           })
@@ -359,7 +360,7 @@ const currentStatePayload: z.ZodTypeAny = z
         historical: z
           .object({
             count: z.number(),
-            byType: z.record(z.number()),
+            byType: z.record(z.string(), z.number()),
             completed: historicalBucketSchema,
             abandoned: historicalBucketSchema,
             unknown: historicalBucketSchema,
@@ -469,6 +470,7 @@ const branchPosition = z
     spineId: z.string(),
     spineType: z.string(),
     spineTitle: z.string().nullable().optional(),
+    branchName: z.string().nullable().optional(),
     spineUrl: z.string().nullable().optional(),
     openedAt: z.string().optional(),
   })
@@ -680,9 +682,7 @@ const listShape = <T extends z.ZodTypeAny>(item: T) =>
  * with no `found`, so `found` is optional (present on the success + not-found paths).
  */
 const getShape = <T extends z.ZodTypeAny>(recordKey: string, item: T) =>
-  z
-    .object({ ok, found: z.boolean().optional(), [recordKey]: item.optional() })
-    .passthrough();
+  z.object({ ok, found: z.boolean().optional(), [recordKey]: item.optional() }).passthrough();
 
 /**
  * MUTATE shape: the affected record + the action performed.
@@ -691,9 +691,7 @@ const getShape = <T extends z.ZodTypeAny>(recordKey: string, item: T) =>
  * (present on every SUCCESS path). This is the exact task_create-error break contoso hit.
  */
 const mutateShape = <T extends z.ZodTypeAny>(recordKey: string, item: T) =>
-  z
-    .object({ ok, action: z.string().optional(), [recordKey]: item.optional() })
-    .passthrough();
+  z.object({ ok, action: z.string().optional(), [recordKey]: item.optional() }).passthrough();
 
 /** STATUS/STATS shape: free-form raw status payload (always has `ok`). */
 const statusShape = z.object({ ok }).passthrough();
@@ -752,7 +750,7 @@ const artifactShape = z
     /** 'verified' | 'unverified' | 'blocked' when a specific reference was adjudicated. */
     verificationStatus: z.string().optional(),
     reason: z.string().optional(),
-    artifacts: z.array(z.record(z.any())).optional(),
+    artifacts: z.array(z.record(z.string(), z.any())).optional(),
     errors: z.array(z.string()).optional(),
   })
   .passthrough();
@@ -846,7 +844,7 @@ const captureContractShape = z
       )
       .optional(),
     /** A ready-to-send example of the block, generated from the vocabulary. */
-    example: z.record(z.any()).optional(),
+    example: z.record(z.string(), z.any()).optional(),
   })
   .passthrough();
 
@@ -896,6 +894,8 @@ export const outputZodSchemas = {
   session_start: statusShape,
   session_end: statusShape,
   session_status: statusShape,
+  session_heartbeat: statusShape,
+  session_activity: statusShape, session_git_push: statusShape, // git_push: the five counts, no record
   // Sessions Foundation Phase 2a — pin get/set/clear returns ok + action + the pin record
   // (actor/sessionId/pinnedAt) or null; passthrough keeps the free-form pin object.
   session_pin: statusShape,
@@ -921,7 +921,7 @@ export const outputZodSchemas = {
   // Soft-delete / archive — mutate shape (the archived/restored record).
   context_delete: mutateShape('context', contextRecord),
   context_restore: mutateShape('context', contextRecord),
-
+  context_bulk_delete: statusShape, // a count and the archived ids, no record
   // Project.
   project_list: listShape(projectRecord),
   project_create: mutateShape('project', projectRecord),
@@ -966,6 +966,9 @@ export const outputZodSchemas = {
   // Soft-delete / archive.
   task_delete: mutateShape('task', taskRecord),
   task_restore: mutateShape('task', taskRecord),
+  attachment_put: attachmentShape,
+  attachment_get: attachmentShape,
+  attachment_delete: attachmentShape,
   // Cancel convenience tool — sets status='cancelled'.
   cancel_task: mutateShape('task', taskRecord),
   // ATOMIC TASK CLAIM — a claim answer is NOT a task record: it is a
@@ -999,7 +1002,7 @@ export const outputZodSchemas = {
 
   // Mutable branch membership (P3) — declare / remove a record's branch.
   branch_assign: branchAssignShape,
-  branch_unassign: branchUnassignShape,
+  branch_unassign: branchUnassignShape, branch_pin: statusShape, mandrel_feedback: statusShape, // pin: outcome, no record; feedback: the stored record
 
   // DEPRECATED anchor aliases — they delegate to branch_*, so their structured shape IS the
   // branch position shape (the deprecated/replacement fields ride the passthrough). The old
@@ -1013,15 +1016,12 @@ export type OutputSchemaToolName = keyof typeof outputZodSchemas;
 
 /**
  * Build the JSON Schema (MCP `outputSchema`) for a tool from its zod output schema.
- * Mirrors toolDefinitions.buildInputSchema EXACTLY (same zodToJsonSchema options),
+ * Mirrors toolDefinitions.buildInputSchema EXACTLY (same zodToPublishedJsonSchema converter),
  * so input and output schemas are produced by one consistent mechanism.
  */
 export function buildOutputSchema(toolName: OutputSchemaToolName): JsonObjectSchema {
   const zodSchema = outputZodSchemas[toolName];
-  const json = zodToJsonSchema(zodSchema as any, {
-    target: 'jsonSchema7',
-    $refStrategy: 'none',
-  }) as any;
+  const json = zodToPublishedJsonSchema(zodSchema as any);
 
   return {
     type: 'object',

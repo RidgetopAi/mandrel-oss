@@ -23,7 +23,7 @@
  * it did, on the first run of this helper).
  *
  * The field that actually answers "can this server reach Postgres" is `pool.healthy`,
- * from `poolHealthCheck()` → `dbPool.healthCheck()`, which executes a real `SELECT 1` and
+ * from `poolHealthCheck()` (infra/db/poolHealth.ts), which executes a real `SELECT 1` and
  * returns false when that throws. That is precisely what goes false when the host is out
  * of connection slots. So we key on the product's own published field rather than
  * inventing a second notion of readiness that could drift from it.

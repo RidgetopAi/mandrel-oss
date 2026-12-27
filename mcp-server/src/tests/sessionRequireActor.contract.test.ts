@@ -42,6 +42,7 @@ import { routeExecutor, actorRequirementError } from '../routes/index.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { monitoring } from '../utils/monitoring.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 let projectId: string;
@@ -113,14 +114,14 @@ describe('requireActor gate — via routeExecutor(context_store)', () => {
   test('DEFAULT (off): a header-less context_store SUCCEEDS and is attributed to an anonymous session (+counter moves)', async () => {
     SESSION_CONFIG.requireActor = false;
     const conn = `ra-off-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(conn, ''));
 
     const before = monitoring.getLatestMetric('sessions_created_anonymous_actor')?.value ?? 0;
 
     const resp = await routeExecutor(
       'context_store',
       { content: 'requireActor OFF: anonymous as today', type: 'completion', tags: ['phase4', 'off'] },
-      { connectionId: conn } // NO actor
+      principalCtx(conn, '') // NO actor
     );
     expect(resp.isError).not.toBe(true);
 
@@ -135,7 +136,7 @@ describe('requireActor gate — via routeExecutor(context_store)', () => {
   test('ON: a header-less context_store is REJECTED with a clear error naming X-Actor-ID, and writes NO context', async () => {
     SESSION_CONFIG.requireActor = true;
     const conn = `ra-on-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(conn, ''));
 
     const countBefore = (
       await db.query('SELECT count(*)::int AS n FROM contexts WHERE project_id = $1', [projectId])
@@ -144,7 +145,7 @@ describe('requireActor gate — via routeExecutor(context_store)', () => {
     const resp = await routeExecutor(
       'context_store',
       { content: 'requireActor ON: should be rejected', type: 'completion', tags: ['phase4', 'on'] },
-      { connectionId: conn } // NO actor
+      principalCtx(conn, '') // NO actor
     );
 
     expect(resp.isError).toBe(true);
@@ -161,17 +162,17 @@ describe('requireActor gate — via routeExecutor(context_store)', () => {
   test('ON + an actor declared: the same context_store SUCCEEDS (only header-less writes are rejected)', async () => {
     SESSION_CONFIG.requireActor = true;
     const conn = `ra-on-actor-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(conn, 'named-actor'));
 
     const resp = await routeExecutor(
       'context_store',
       { content: 'requireActor ON but actor present', type: 'completion', tags: ['phase4', 'on-actor'] },
-      { connectionId: conn, actor: 'coordinator' }
+      principalCtx(conn, 'named-actor')
     );
     expect(resp.isError).not.toBe(true);
 
     const ctxId = parseContextId(resp);
-    expect(await sessionActorForContext(ctxId)).toBe('coordinator');
+    expect(await sessionActorForContext(ctxId)).toBe('named-actor');
     ActiveSessionStore.clear(conn);
   });
 });

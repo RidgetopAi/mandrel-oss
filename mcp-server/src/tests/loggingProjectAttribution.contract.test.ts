@@ -15,12 +15,9 @@
  *      log that misattributes the project is precisely what makes the next incident hard to
  *      trace, and it is the same "no surface reports the wrong project" class as the tools.
  *
- *   2. READING THE WRONG KEY SPACE — it looked a DB SESSION id (from `ActiveSessionStore`, and
- *      via `getCurrentSessionId()` with NO argument, so the 'default' connection's at that) up
- *      in `projectHandler['sessionStates']`, which is keyed by CONNECTION id. Those key spaces
- *      do not overlap, so the field resolved to `undefined` on essentially every request. The
- *      KEY-SPACE test below reproduces both lookups directly, so the claim in the source
- *      comment is a measurement and not a story.
+ *   2. READING THE WRONG KEY SPACE — it looked a DB SESSION id up in an in-memory map keyed by
+ *      CONNECTION id. Those key spaces did not overlap, so the field resolved to `undefined` on
+ *      essentially every request. That map is gone; the accessor is the only source.
  *
  * =============================================================================
  * HOW IT IS GUARDED
@@ -54,6 +51,7 @@ import { projectHandler } from '../handlers/project.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { RequestLogger } from '../middleware/requestLogger.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { ensureTestPrincipal, inCtxScope, principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const BOUND_PROJECT = `log-bound-${STAMP}`;
@@ -64,7 +62,12 @@ let otherId: string;
 /** The server under test — the real class, constructed but never `start()`ed. */
 let server: any;
 
+const ACTOR = 'log-attr-test';
+const interactiveOf = (conn: string) =>
+  inCtxScope(principalCtx(conn, ACTOR), () => projectHandler.getInteractiveProjectId());
+
 beforeAll(async () => {
+  await ensureTestPrincipal();
   boundId = (
     await db.query(`INSERT INTO projects (name, description) VALUES ($1,'bound') RETURNING id`, [
       BOUND_PROJECT,
@@ -95,8 +98,8 @@ async function connectionWithRung3OnTheWrongProject(label: string): Promise<stri
   const conn = `${label}-${STAMP}`;
   await routeExecutor('project_switch', validateToolArguments('project_switch', {
     project: OTHER_PROJECT,
-  }), { connectionId: conn, actor: 'log-attr-test' });
-  expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+  }), principalCtx(conn, ACTOR));
+  expect(await interactiveOf(conn)).toBe(otherId);
   return conn;
 }
 
@@ -119,9 +122,8 @@ async function loggedProjectIdFor(
     });
   try {
     await server['executeMcpTool'](tool, args, {
-      connectionId,
+      ...principalCtx(connectionId, ACTOR),
       projectBinding,
-      actor: 'log-attr-test',
     });
   } finally {
     spy.mockRestore();
@@ -142,7 +144,7 @@ describe('the request-log project attribution follows the EFFECTIVE scope', () =
     // The control that makes the assertion mean something: rung 3 is a DIFFERENT project, and
     // it is still exactly where it was — the binding did not write into it.
     expect(logged).not.toBe(otherId);
-    expect(await projectHandler.getInteractiveProjectId(conn)).toBe(otherId);
+    expect(await interactiveOf(conn)).toBe(otherId);
 
     ActiveSessionStore.clear(conn);
   }, 60000);
@@ -154,37 +156,13 @@ describe('the request-log project attribution follows the EFFECTIVE scope', () =
     const connB = `log-unbound-b-${STAMP}`;
     await routeExecutor('project_switch', validateToolArguments('project_switch', {
       project: BOUND_PROJECT,
-    }), { connectionId: connB, actor: 'log-attr-test' });
-    expect(await projectHandler.getInteractiveProjectId(connB)).toBe(boundId);
+    }), principalCtx(connB, ACTOR));
+    expect(await interactiveOf(connB)).toBe(boundId);
 
     expect(await loggedProjectIdFor('project_current', {}, connA)).toBe(otherId);
     expect(await loggedProjectIdFor('project_current', {}, connB)).toBe(boundId);
 
     ActiveSessionStore.clear(connA);
     ActiveSessionStore.clear(connB);
-  }, 60000);
-
-  test('KEY SPACE: the pre-fix lookup (session id → sessionStates) could never have resolved', async () => {
-    // The exact expression the old code evaluated:
-    //     projectHandler['sessionStates'].get(ActiveSessionStore.get(connectionId))
-    // A DB session id is a UUID minted by SessionTracker; `sessionStates` is keyed by the
-    // CONNECTION id the routes pass in. Measuring both lookups on the same live connection is
-    // what turns "wrong key space" from a claim into a fact.
-    const conn = await connectionWithRung3OnTheWrongProject('log-keyspace');
-    // A content write, so the connection definitely HAS a DB session to look up.
-    await routeExecutor('context_store', validateToolArguments('context_store', {
-      content: `log attribution keyspace ${STAMP}`,
-      type: 'completion',
-    }), { connectionId: conn, actor: 'log-attr-test' });
-
-    const sessionId = ActiveSessionStore.get(conn);
-    expect(typeof sessionId).toBe('string'); // there IS a session — the lookup had a real input
-    expect(sessionId).not.toBe(conn); // …and it is a different key space from the connection
-
-    const states = projectHandler['sessionStates'] as Map<string, { currentProjectId?: string }>;
-    expect(states.get(sessionId as string)).toBeUndefined(); // the OLD lookup: a miss
-    expect(states.get(conn)?.currentProjectId).toBe(otherId); // the NEW one: the real answer
-
-    ActiveSessionStore.clear(conn);
   }, 60000);
 });

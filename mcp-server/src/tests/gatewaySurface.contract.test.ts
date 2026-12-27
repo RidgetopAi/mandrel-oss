@@ -38,9 +38,12 @@ import {
   WRITE_ACTIONS,
   IDENTIFIER_PARAMS,
   UNGUESSABLE_READ_ACTIONS,
+  LAZY_PAGING_PARAMS,
 } from '../config/gatewayConfig.js';
 import { buildInputSchema } from '../config/toolDefinitions.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { dispatchDiscover } from '../handlers/discover.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -73,7 +76,11 @@ describe('legacy surface is byte-identical to HEAD (the dark invariant)', () => 
     // 70 -> 72 with the decision inbox:
     // decision_answer / decision_discuss.
     // 72 -> 67: the five code-scan ops removed.
-    expect(legacy).toHaveLength(67);
+    // 67 -> 68: session heartbeat: session_heartbeat.
+    // 68 -> 69: session activity: session_activity.
+    // 72 -> 73: context_bulk_delete.
+    // 74 -> 76: mandrel_feedback, branch_pin.
+    expect(legacy).toHaveLength(76);
   });
 
   test('the module default (no surface arg) is the legacy surface', () => {
@@ -154,7 +161,11 @@ describe('67/67 parity — every op reachable via BOTH the gateway path and the 
     // 70 -> 72: the decision inbox:
     // decision_answer / decision_discuss.
     // 72 -> 67: the five code-scan ops removed.
-    expect(ALL_OP_IDS).toHaveLength(67);
+    // 67 -> 68: session heartbeat: session_heartbeat.
+    // 68 -> 69: session activity: session_activity.
+    // 72 -> 73: context_bulk_delete.
+    // 74 -> 76: mandrel_feedback, branch_pin.
+    expect(ALL_OP_IDS).toHaveLength(76);
   });
 });
 
@@ -215,12 +226,15 @@ describe('gateway surface shape (surface=gateway)', () => {
       expect('outputSchema' in t).toBe(false); // §1.2 — never on the lazy list
     }
 
-    // Gateways with NO un-guessable WRITE contract (discover=all reads; session start/end/pin_*
-    // take no un-guessable required param) stay a PURE {action} envelope — nothing over-lifted.
-    for (const gw of ['discover', 'session'] as const) {
-      const props = tools.find((x) => x.name === gw)!.inputSchema.properties as any;
-      expect(Object.keys(props)).toEqual(['action']);
-    }
+    // discover has ONE un-guessable write contract: discover.feedback — its required `message`;
+    // nothing else is over-lifted (the other discover actions are reads).
+    const discoverProps = tools.find((x) => x.name === 'discover')!.inputSchema.properties as any;
+    expect(Object.keys(discoverProps)).toEqual(['action', 'message']);
+    // session has TWO un-guessable write contracts: session.activity — its required `kind`
+    // (closed enum) + `detail` — and session.git_push — its required `commits`;
+    // nothing else is over-lifted.
+    const sessionProps = tools.find((x) => x.name === 'session')!.inputSchema.properties as any;
+    expect(Object.keys(sessionProps).filter((k) => !LAZY_PAGING_PARAMS.includes(k))).toEqual(['action', 'kind', 'detail', 'commits']);
   });
 
   test('full mode = whole-tool action-discriminated oneOf per gateway', () => {
@@ -304,6 +318,8 @@ describe('lazy+core: registry-derived required-param hints on un-guessable write
       const oneOf = (full.find((t) => t.name === gw)!.inputSchema as any).oneOf as any[];
       for (const [name, lp] of Object.entries(lazyProps)) {
         if (name === 'action') continue;
+        // Paging params are published by name only (no REQUIRED description): not lifted hints.
+        if (LAZY_PAGING_PARAMS.includes(name) && !(lp as any).description) continue;
         // The lifted param must be REQUIRED in ≥1 full-mode branch (the real per-branch contract).
         const branches = oneOf.filter((b) => (b.required ?? []).includes(name));
         expect(branches.length, `${gw}.${name} lifted but required in no full branch`).toBeGreaterThan(0);

@@ -9,7 +9,6 @@ import { taskSchemas } from './tasks';
 import { mcpSchemas } from './mcp';
 import { contextSchemas } from './contexts';
 import { decisionSchemas } from './decisions';
-import { namingSchemas } from './naming';
 import { sessionSchemas } from './sessions';
 import { monitoringSchemas } from './monitoring';
 import { embeddingSchemas } from './embeddings';
@@ -23,7 +22,6 @@ export const schemas = {
   ...mcpSchemas,
   ...contextSchemas,
   ...decisionSchemas,
-  ...namingSchemas,
   ...sessionSchemas,
   ...monitoringSchemas,
   ...embeddingSchemas,
@@ -38,7 +36,6 @@ export {
   mcpSchemas,
   contextSchemas,
   decisionSchemas,
-  namingSchemas,
   sessionSchemas,
   monitoringSchemas,
   embeddingSchemas,

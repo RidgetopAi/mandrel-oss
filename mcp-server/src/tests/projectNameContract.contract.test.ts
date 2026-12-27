@@ -76,7 +76,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments, validationSchemas, declaredParamKeys } from '../middleware/validation.js';
 import { OP_REGISTRY } from '../config/opRegistry.js';
 import { PROJECT_REF_CONTRACT_PHRASE } from '../config/projectParamContract.js';

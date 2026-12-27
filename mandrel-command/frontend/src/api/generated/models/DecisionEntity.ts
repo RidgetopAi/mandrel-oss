@@ -9,7 +9,7 @@ export type DecisionEntity = (BaseEntity & {
     decision: string;
     rationale?: string;
     alternatives?: Array<string>;
-    status: 'active' | 'under_review' | 'superseded' | 'deprecated';
+    status: 'active' | 'deprecated' | 'superseded' | 'under_review';
     /**
      * Lifecycle outcome assessment
      */

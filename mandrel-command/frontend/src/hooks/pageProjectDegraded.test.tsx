@@ -77,7 +77,10 @@ vi.mock('../api/generated', () => ({
 
 vi.mock('../api', () => ({
   api: {
-    projects: { list: () => answer(server.projects, 'projects') },
+    projects: {
+      list: () => answer(server.projects, 'projects'),
+      latestSession: () => Promise.resolve(null),
+    },
     users: {
       getPreferences: () =>
         answer(server.defaultProjectId, 'preferences').then((defaultProjectId) => ({
@@ -304,36 +307,42 @@ describe('usePageProject — an empty list is NOT the same as an unreadable one'
   });
 });
 
-describe('usePageProject — THE BOUNDARY: the SETTINGS read is still collapsed', () => {
+describe('usePageProject — the SETTINGS read has three states (D2)', () => {
   /**
-   * These pin what the hook does today, NOT what it should do. The list read now has
-   * three states; the DEFAULT-PROJECT read still has two. `useSettings` reports the same
-   * `defaultProjectId: undefined` whether the user has no default or the preference
-   * endpoint could not be reached, so the fallback below cannot tell them apart and
-   * silently pins the most-recently-active project in both.
-   *
-   * Left open deliberately: closing it means deciding whether a page should stop dead
-   * when only `/api/users/preferences` is down, which is an availability trade this
-   * change is not the place to make. These two cases exist so the boundary is a red
-   * test away from moving rather than a paragraph, and so nobody reads the guard above
-   * as covering the whole function.
+   * The list read has three states and so does the DEFAULT-PROJECT read: `none` (the
+   * server answered, nothing set), `unreadable` (it could not be read and nothing cached
+   * covers for it) and `loaded`. Scope still resolves in every state — the page never
+   * blocks — but the hook now reports which one produced the fallback.
    */
-  it('no default SET → pins the first project (correct)', async () => {
+  it('no default SET → pins the first project and reports defaultProject === none', async () => {
     server.defaultProjectId = undefined;
     await mount('/sessions');
+    expect(hook.defaultProject).toBe('none');
     expect(hook.projectId).toBe(OTHER.id); // most recently active
     expect(hook.unavailable).toBe(false);
   });
 
-  it('default UNREADABLE with no cache → pins the same project, indistinguishably', async () => {
+  it('default UNREADABLE with no cache → same fallback project, but reported as unreadable', async () => {
     server.defaultProjectId = null; // the read rejects
     localStorage.clear(); // and nothing cached covers for it
     await mount('/sessions');
+    expect(hook.defaultProject).toBe('unreadable');
     expect(hook.projectId).toBe(OTHER.id);
-    // Identical to the case above in every observable the hook exposes. That identity IS
-    // the open gap; when the settings read grows a third state, this assertion is what
-    // will fail and point here.
     expect(hook.unavailable).toBe(false);
     expect(hook.ready).toBe(true);
+    expect(await headerOnTheWire(hook.scope())).toBe(OTHER.id);
+  });
+
+  it('default UNREADABLE but a cached id exists → the cache stands in: loaded', async () => {
+    server.defaultProjectId = null;
+    localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify({ defaultProjectId: HOME.id }));
+    await mount('/sessions');
+    expect(hook.defaultProject).toBe('loaded');
+    expect(hook.projectId).toBe(HOME.id);
+  });
+
+  it('the server returned an id → loaded', async () => {
+    await mount('/sessions');
+    expect(hook.defaultProject).toBe('loaded');
   });
 });

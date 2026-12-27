@@ -27,7 +27,7 @@ vi.mock('../api', () => ({
       updatePreferences: vi.fn(),
       revokeSessions: vi.fn(),
     },
-    projects: { setPrimary: vi.fn(), clearPrimary: vi.fn(), remove: vi.fn() },
+    projects: { remove: vi.fn() },
     apiTokens: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
   },
 }));
@@ -71,8 +71,6 @@ const mockApi = api as unknown as {
     revokeSessions: ReturnType<typeof vi.fn>;
   };
   projects: {
-    setPrimary: ReturnType<typeof vi.fn>;
-    clearPrimary: ReturnType<typeof vi.fn>;
     remove: ReturnType<typeof vi.fn>;
   };
   apiTokens: {

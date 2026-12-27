@@ -36,7 +36,8 @@ import {
   type BriefingConfig,
   type BriefingData,
 } from '../services/projectBriefing.js';
-import { NO_HANDOFF_STAMPS } from '../services/handoffStamp.js';
+import { CARRIED_FIELDS_SPINE_TITLE_CHARS } from '../config/handoffCarriedFieldsConfig.js';
+import { NO_HANDOFF_STAMPS, applyHandoffStamps } from '../services/handoffStamp.js';
 import { resolvedHead } from './helpers/handoffHeadFixture.js';
 import {
   READ_HANDOFF_HEAD_MAX_HOPS,
@@ -449,5 +450,38 @@ describe('P5.4 proof 5 — the write path warns and stores; it never rejects', (
     const stored = applyCarriedFields('handoff', undefined, { mode: 'yak-shaving' }).metadata;
     const s = carriedLines(render(data('no prose', stored)));
     expect(s).toContain('MODE: yak-shaving  [source: field]');
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════════════════
+// CONTEXT SPINE (task, D1a) — a context spine is a first-class branch. Its "title"
+// is `type: body` and unbounded, so the SPINE line must truncate it and the stamp overlay
+// (task-only) must stay inert over the context's id.
+// ═════════════════════════════════════════════════════════════════════════════════════════
+describe('D1a — a context spine renders as a bounded SPINE line', () => {
+  const CTX = 'c0ffee12';
+  const HEAD_BODY = `MODE: build\nSPINE: context ${CTX}\n\nbody`;
+
+  test('SPINE: context <ref> — line is truncated to CARRIED_FIELDS_SPINE_TITLE_CHARS + ellipsis', () => {
+    const out = render(
+      data(HEAD_BODY, { handoff: { spine: CTX } }, { kind: 'context', title: 'planning: ' + 'x'.repeat(2000) }),
+    );
+    const lines = out.split('\n').filter((l) => l.startsWith(`SPINE: context ${CTX} — `));
+    expect(lines).toHaveLength(1);
+    const prefix = `SPINE: context ${CTX} — `;
+    const suffix = '  [source: field]';
+    expect(lines[0].endsWith(suffix)).toBe(true);
+    const title = lines[0].slice(prefix.length, lines[0].length - suffix.length);
+    expect(title.endsWith('…')).toBe(true);
+    expect(title.length).toBeLessThanOrEqual(CARRIED_FIELDS_SPINE_TITLE_CHARS + 1);
+    expect(title.length).toBe(CARRIED_FIELDS_SPINE_TITLE_CHARS + 1);
+    expect(out).not.toContain('x'.repeat(CARRIED_FIELDS_SPINE_TITLE_CHARS + 1));
+  });
+
+  test('applyHandoffStamps leaves a context id untouched when the stamps (tasks only) lack it', () => {
+    const text = `SPINE: context ${CTX} is the charter`;
+    const stamped = applyHandoffStamps(text, { b341f00d: 'todo' }, ' [now: {status}]');
+    expect(stamped).toBe(text);
+    expect(stamped.slice(stamped.indexOf(CTX) + CTX.length)).not.toContain('[now:');
   });
 });

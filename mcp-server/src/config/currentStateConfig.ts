@@ -21,6 +21,7 @@
  * like threadConfig.envInt / trustConfig.envFloat.
  */
 
+import type { DecisionStatus, OutcomeStatus } from '@mandrel/contracts';
 import { TRUST_BANDS, type TrustBand } from './trustConfig.js';
 import { IMPLEMENTATION_STATUS_DEFAULT } from './decisionVocab.js';
 import { type ThreadContentAltitude, isContentAltitude } from './threadConfig.js';
@@ -103,14 +104,14 @@ export const CURRENT_BLOCKED_TASK_STATUSES: readonly string[] = ['blocked'];
  * domain: active | deprecated | superseded | under_review). `under_review` still stands —
  * it is live and being re-examined, which is exactly what an orienting agent must see.
  */
-export const CURRENT_STANDING_DECISION_STATUSES: readonly string[] = ['active', 'under_review'];
+export const CURRENT_STANDING_DECISION_STATUSES: readonly DecisionStatus[] = ['active', 'under_review'];
 
 /**
  * DECISION outcome_status values that mean "the learning loop is still OPEN" (the column
  * defaults to 'unknown'; the GAP1 evaluator writes successful/mixed/failed). A NULL/absent
  * value counts as open too — that is handled in code, not spellable here.
  */
-export const CURRENT_OPEN_OUTCOME_STATUSES: readonly string[] = ['unknown', 'too_early'];
+export const CURRENT_OPEN_OUTCOME_STATUSES: readonly OutcomeStatus[] = ['unknown', 'too_early'];
 
 /**
  * DECISION implementation_status values that mean "the thing we decided has NOT been built

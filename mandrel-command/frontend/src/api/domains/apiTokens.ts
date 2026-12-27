@@ -6,9 +6,13 @@
  * or logs it; the caller holds it in component state for the show-once modal and drops it.
  */
 import { http, unwrapData, type ApiEnvelope } from '../request';
+import type { ApiTokenRole } from '@mandrel/contracts';
 import type { ApiToken } from '../generated/models/ApiToken';
 
 export type { ApiToken };
+
+/** The role scopes a token can be minted with — the shared contract's type. */
+export type { ApiTokenRole };
 
 export interface CreatedApiToken {
   token: ApiToken;
@@ -24,8 +28,8 @@ export const apiTokensApi = {
   },
 
   /** POST /api/api-tokens — mint a token for the current user. */
-  async create(name: string): Promise<CreatedApiToken> {
-    const body = await http.post<ApiEnvelope<CreatedApiToken>>('/api-tokens', { name });
+  async create(name: string, role: ApiTokenRole = 'full'): Promise<CreatedApiToken> {
+    const body = await http.post<ApiEnvelope<CreatedApiToken>>('/api-tokens', { name, role });
     const data = unwrapData(body, 'Failed to create API token');
     if (!data?.plaintext || !data.token) {
       throw new Error('API token payload missing in response');

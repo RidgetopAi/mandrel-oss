@@ -1,38 +1,27 @@
+import { opCall, noCurrentProjectMessage } from '../services/callerOpCall.js';
 import { contextHandler, buildHonestyHeader, mapContextRow } from '../handlers/context.js';
 import { serializeContext } from '../services/serializers/contextSerializer.js';
 import { projectHandler } from '../handlers/project.js';
 import { formatRecordRef } from '../config/commandUrlConfig.js';
 import { SessionTrackingMiddleware } from '../api/middleware/sessionTracking.js';
-import { formatMcpError } from '../utils/mcpFormatter.js';
-import type { McpResponse } from '../utils/mcpFormatter.js';
+import { formatMcpError, type McpResponse } from '../utils/mcpFormatter.js';
+import { atTrunkLine as atTrunkHint } from '../services/positionHintText.js';
 import type { RouteContext } from './index.js';
 import { db } from '../config/database.js';
+import { handleContextBulkDelete } from '../handlers/contextBulkDelete.js';
+import { readContextById, readTagsOnlyPage, countTagsOnlyTotal } from '../repos/contextReadsRepo.js';
 import { logger } from '../utils/logger.js';
-import {
-  resolveEntityId,
-  idErrorResponse,
-  isFullUuid,
-  reservedArgPrefixInQuery,
-  reservedArgPrefixMessage,
-} from '../utils/idResolver.js';
+import { resolveEntityId, idErrorResponse, isFullUuid, reservedArgPrefixInQuery, reservedArgPrefixMessage } from '../utils/idResolver.js';
 import { buildWriteEcho } from '../utils/projectEcho.js';
-import {
-  RECALL_DEFAULT_ALTITUDE,
-  recallSnippetBudget,
-} from '../config/recallConfig.js';
+import { RECALL_DEFAULT_ALTITUDE, recallSnippetBudget } from '../config/recallConfig.js';
 import { resolveAltitude } from '../config/altitudeConfig.js';
 import { projectBody, projectTrust, projectTrustDirect } from '../services/altitudeProjection.js';
-import {
-  autoMintFromTags,
-  mintExplicitLinks,
-  hasTrustThreadingTag,
-  type LinkWarning,
-  type ReportedMintedEdge,
-} from '../services/links.js';
+import { hasTrustThreadingTag, type LinkWarning, type ReportedMintedEdge } from '../services/links.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
 import { trustForRecords, explainTrust, type RecordRef, type Trust } from '../services/trust.js';
 import { AUTO_THREAD_CONFIG } from '../config/autoThreadConfig.js';
 import { RELIABLE_THREADING_CONFIG } from '../config/reliableThreadingConfig.js';
+import { recordWorkedOn, describeMeaningfulChanges, workedOnResponseLine, serializeWorkedOn } from '../services/workedOn.js';
 import {
   mintPositional,
   serializePositionalReport,
@@ -90,26 +79,21 @@ const UNRESOLVED_THREAD_HEADING = 'THREADING REFERENCE UNRESOLVED';
 // the rendering needs its own test and therefore its own reachable name. The route itself is
 // still consumed as the `contextRoutes` singleton below — nothing about wiring changes.
 export class ContextRoutes {
-  /**
-   * Get session ID from context for connection-scoped isolation
-   * Uses connectionId if available, otherwise falls back to default
-   */
-  private getSessionId(context?: RouteContext): string {
-    return context?.connectionId || 'default-session';
+  /** The connection id the caller declared; undefined for a header-less caller (never a shared substitute). */
+  private getSessionId(context?: RouteContext): string | undefined {
+    return context?.connectionId;
   }
 
   /**
    * Resolve the project ID using connection-scoped session state
    * If args.projectId is explicit, use that. Otherwise resolve from switched project.
    */
-  private async resolveProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string | undefined> {
+  private async resolveProjectId(argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
 
-    const sessionId = this.getSessionId(context);
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
   /**
@@ -259,7 +243,7 @@ export class ContextRoutes {
   async handleStore(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
       const sessionId = this.getSessionId(context);
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       logger.info(`📝 Context store request received (session: ${sessionId}, project: ${projectId?.substring(0, 8)}...)`);
 
       const result = await contextHandler.storeContext({
@@ -276,7 +260,10 @@ export class ContextRoutes {
         spine: args.spine,
         projectId: projectId,
         sessionId: args.sessionId,
-        connectionId: context?.connectionId
+        connectionId: context?.connectionId, actor: context?.actor, call: context?.call,
+        // The tag and explicit-link edges are minted INSIDE the store's unit of work, each in
+        // its own savepoint (see the two blocks of notes below for what each path reports).
+        edgeMints: { links: args.links, tagCreatedBy: 'auto:context_store', linksCreatedBy: 'links:context_store' },
       });
 
       // Auto-track context_stored activity in session (connection-scoped)
@@ -287,37 +274,25 @@ export class ContextRoutes {
         context?.connectionId
       );
 
-      // AUTO-MINT TYPED EDGES (T2a Q3 — near-free, at write-time). The threading tags the
-      // writer already provided (task:/decision:/context:) ALSO mint typed edges from this
-      // context → the referent. Resolves id8→uuid project-scoped; a bad/unresolvable tag
-      // is skipped silently (never throws) so a typo can't break the store. Uses the
-      // NORMALIZED stored tags (result.tags) so a case-fixed tag still mints its edge.
-      // DENY + SURFACE: a threading tag whose referent does not resolve
-      // (nonexistent id, wrong project, ambiguous prefix) mints NOTHING and now RETURNS the
-      // reason, which is surfaced in BOTH channels below. Previously this was swallowed at
-      // debug level — which is precisely how the full-UUID hole stayed invisible: the write
-      // succeeded, the caller saw success, and the edge silently did not exist (or worse,
-      // pointed at a nonexistent node). The write is still never broken by a bad tag.
-      const tagMintResult = await autoMintFromTags({
-        fromId: result.id,
-        fromType: 'context',
-        tags: result.tags,
-        projectId,
-        createdBy: 'auto:context_store',
-      });
-
-      // FIRST-CLASS LINKS (T5a): the explicit `links` param. Unlike the
-      // silent tag path, `links` is EXPLICIT user intent — so each REJECTED link (bad
-      // edgeType / unresolvable ref / self-link) is surfaced as a WARNING in BOTH channels
-      // (text + structuredContent.context.linkWarnings), while the record + every good
-      // link still persist. mintExplicitLinks never throws (a bad link can't break store).
-      const linkResult = await mintExplicitLinks({
-        fromId: result.id,
-        fromType: 'context',
-        links: args.links,
-        projectId,
-        createdBy: 'links:context_store',
-      });
+      // AUTO-MINT TYPED EDGES (T2a Q3 — near-free, at write-time) and FIRST-CLASS LINKS (T5a).
+      // Both were minted INSIDE storeContext's unit of work, each edge in its own savepoint,
+      // so the typed edges commit (or roll back) with the record and a bad one can never fail
+      // the store. What they reported rides back on `result.edgeMints`:
+      //
+      //  * the threading tags (task:/decision:/context:) mint typed edges from this context →
+      //    the referent, resolved id8→uuid project-scoped, over the NORMALIZED stored tags. DENY
+      //    + SURFACE: a tag whose referent does not resolve (nonexistent id, wrong project,
+      //    ambiguous prefix) mints NOTHING and RETURNS the reason, which is surfaced in BOTH
+      //    channels below — never swallowed at debug level, which is how the full-UUID hole
+      //    stayed invisible.
+      //  * `links` is EXPLICIT user intent, so each REJECTED link (bad edgeType / unresolvable
+      //    ref / self-link) is a WARNING in BOTH channels (text + structuredContent.context.
+      //    linkWarnings), while the record + every good link still persist.
+      if (!result.edgeMints) {
+        throw new Error('storeContext reported no edge mints although they were requested');
+      }
+      const tagMintResult = result.edgeMints.tags;
+      const linkResult = result.edgeMints.links;
 
       // POSITIONAL MEMBERSHIP (PHASE 1) — REPLACES the
       // retired active-thread anchor. The session's CURRENT BRANCH (branch_open /
@@ -478,9 +453,7 @@ export class ContextRoutes {
       // joins nothing is exactly the invisible failure this whole feature exists to end.
       // (A capture never auto-opens (R1 is creates-only) and never triggers the fan-out
       // revert (R2 is creates-only), so those two lines belong only to the create paths.)
-      const atTrunkLine = positional.atTrunk
-        ? 'At trunk — no membership edge minted. branch_open <id> to stand on a branch.'
-        : null;
+      const atTrunkLine = positional.atTrunk ? atTrunkHint() : null;
       // PHASE 2 item g: the handoff-timeline supersession, surfaced like every other mint
       // path (an invisible mint is one nobody can notice going wrong).
       // the warning is shown WITH the edge line, not instead of it — an
@@ -511,7 +484,7 @@ export class ContextRoutes {
       );
 
       // PROJECT VISIBILITY: ONE line naming the RESOLVED target project.
-      const projectEcho = await buildWriteEcho(projectId, sessionId, args.projectId != null);
+      const projectEcho = await buildWriteEcho(projectId, args.projectId != null);
 
       // LINKING-GRAMMAR warnings (tool-native linking) — unchanged.
       const linkWarningLines = ContextRoutes.linkWarningLines(linkResult.warnings);
@@ -572,7 +545,7 @@ export class ContextRoutes {
                 (positional.keyRefusal ? `\nPosition skipped: ${positional.keyRefusal}` : '') +
                 // Multi-name matcher ambiguities + mint failures (never silent, never thrown).
                 (positional.warnings.length > 0
-                  ? `\nPositional notes:\n` + positional.warnings.map(w => `   - ${w}`).join('\n')
+                  ? `\nPositional notes:\n` + positional.warnings.map(w => `   - ${w.text}`).join('\n')
                   : '') +
                 // THE OFFER (spec item b): a write with no branch open names its OWN id8 as a
                 // ready-to-open spine. Literal `branch_open <id8>` — copyable as-is.
@@ -641,7 +614,7 @@ export class ContextRoutes {
    * Handle context search requests
    * Supports both semantic search (query) and direct ID lookup (id)
    */
-  async handleSearch(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleSearch(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       // RECALL payload control (T1 item 1): default 'concise' (truncate each content +
       // affordance) unless the caller asks for 'detailed' (full body). Resolved once here
@@ -675,7 +648,7 @@ export class ContextRoutes {
         if (isFullUuid(args.id)) {
           resolvedId = args.id;
         } else {
-          const projectIdForResolve = await this.resolveProjectId(args.projectId, context);
+          const projectIdForResolve = await this.resolveProjectId(args.projectId);
           try {
             resolvedId = await resolveEntityId('context', args.id, projectIdForResolve);
           } catch (e) {
@@ -685,18 +658,13 @@ export class ContextRoutes {
           }
         }
 
-        const result = await db.query(
-          `SELECT id, project_id, session_id, context_type, content,
-                  created_at, relevance_score, tags, metadata
-           FROM contexts WHERE id = $1`,
-          [resolvedId]
-        );
+        const result = await readContextById(db, resolvedId);
 
         if (result.rows.length === 0) {
           return {
             content: [{
               type: 'text',
-              text: `Context not found: ${args.id}\n\nUse context_get_recent to see recent context IDs`
+              text: `Context not found: ${args.id}\n\nUse ${opCall('context_get_recent')} to see recent context IDs`
             }],
             structuredContent: { ok: true, results: [], total: 0 },
           };
@@ -798,7 +766,7 @@ export class ContextRoutes {
       // ordering is contract-tested (namedRefs.contract.test.ts) — do not change it
       // to a score-ordered sort without updating that fuse.
       if (!args.query && Array.isArray(args.tags) && args.tags.length > 0) {
-        const projectId = await this.resolveProjectId(args.projectId, context);
+        const projectId = await this.resolveProjectId(args.projectId);
         logger.info(`🔍 Context tags-only search: [${args.tags.join(', ')}]`);
 
         // SINGLE SOURCE OF TRUTH for the tags-only filter set: build the
@@ -860,24 +828,21 @@ export class ContextRoutes {
         // and the COUNT below are drawn from the SAME `whereSql`/`whereParams`, so a
         // predicate added above (e.g. the created_at range) reaches both by construction.
         const params: any[] = [...whereParams];
-        let sql = `SELECT id, project_id, session_id, context_type, content,
-                          created_at, relevance_score, tags, metadata
-                   FROM contexts
-                   ${whereSql}`;
+        let tail = '';
         // `id DESC` makes the sort TOTAL. `created_at` alone is a partial
         // order — several handoffs stamped in the same instant tie, and the OFFSET below
         // then pages over an undefined order and can repeat or drop a row. The PK is unique,
         // stable under edits, and already indexed.
-        sql += ` ORDER BY created_at DESC, id DESC LIMIT $${pIdx}`;
+        tail += ` ORDER BY created_at DESC, id DESC LIMIT $${pIdx}`;
         params.push(args.limit && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 10);
         pIdx++;
         if (args.offset && Number.isInteger(args.offset) && args.offset > 0) {
-          sql += ` OFFSET $${pIdx}`;
+          tail += ` OFFSET $${pIdx}`;
           params.push(args.offset);
           pIdx++;
         }
 
-        const tagResult = await db.query(sql, params);
+        const tagResult = await readTagsOnlyPage(db, whereSql, tail, params);
 
         if (tagResult.rows.length === 0) {
           return {
@@ -932,10 +897,7 @@ export class ContextRoutes {
         // when args.includeArchived is falsy. This count exists precisely to run the SAME
         // WHERE as the page with no LIMIT; duplicating the predicate here
         // would create the drift it was added to remove.
-        const tagTotal = (await db.query(
-          `SELECT COUNT(*)::int AS count FROM contexts ${whereSql}`,
-          whereParams
-        )).rows[0]?.count ?? 0;
+        const tagTotal = (await countTagsOnlyTotal(db, whereSql, whereParams)).rows[0]?.count ?? 0;
 
         return {
           content: [{
@@ -948,7 +910,7 @@ export class ContextRoutes {
 
       logger.info(`🔍 Context search request: "${args.query}"`);
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const results = await contextHandler.searchContext({
         query: args.query,
         type: args.type,
@@ -1078,9 +1040,9 @@ export class ContextRoutes {
   /**
    * Handle context get recent requests
    */
-  async handleGetRecent(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleGetRecent(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       logger.info(`📋 Context get recent request (limit: ${args.limit || 5}, project: ${projectId?.substring(0, 8)}...)`);
 
       // RECALL payload control (T1 item 1): the boot path. Default 'concise' (truncate) so
@@ -1169,9 +1131,9 @@ export class ContextRoutes {
   /**
    * Handle context statistics requests
    */
-  async handleStats(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleStats(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       // SOFT-DELETE: archived contexts are EXCLUDED by default so these
       // counts reconcile with context_search. Same param name + meaning as context_search.
       const includeArchived = args.includeArchived === true;
@@ -1215,10 +1177,10 @@ export class ContextRoutes {
    * Resolve the project id, REQUIRING one (delete/restore are project-scoped — we must
    * never archive across projects). Throws an actionable error if no project is active.
    */
-  private async requireProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string> {
-    const projectId = await this.resolveProjectId(argsProjectId, context);
+  private async requireProjectId(argsProjectId: string | undefined, _context?: RouteContext): Promise<string> {
+    const projectId = await this.resolveProjectId(argsProjectId);
     if (!projectId) {
-      throw new Error('No current project set. Use project_switch to set an active project (or pass projectId).');
+      throw new Error(noCurrentProjectMessage());
     }
     return projectId;
   }
@@ -1243,12 +1205,12 @@ export class ContextRoutes {
         throw e;
       }
 
-      const result = await contextHandler.archiveContext(resolvedId, projectId);
+      const result = await contextHandler.archiveContext(resolvedId, projectId, context);
       if (!result.found) {
         return {
           content: [{ type: 'text',
             text: `Context not found: ${args.contextId}\n\n` +
-                  `Use context_get_recent to see this project's contexts and copy an ID.` }],
+                  `Use ${opCall('context_get_recent')} to see this project's contexts and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
@@ -1257,7 +1219,7 @@ export class ContextRoutes {
       return {
         content: [{ type: 'text',
           text: `Context ${verb} (soft-delete) — ${result.id}\n` +
-                `Hidden from search/recent but NOT deleted. Restore with: context_restore(contextId="${result.id}")` }],
+                `Hidden from search/recent but NOT deleted. Restore with: ${opCall('context_restore', { contextId: String(result.id) }, `(contextId="${result.id}")`)}` }],
         structuredContent: {
           action: 'archived',
           // ONE SERIALIZER: the archived record itself (archivedAt rides it),
@@ -1270,6 +1232,10 @@ export class ContextRoutes {
       return formatMcpError(error as Error, 'context_delete');
     }
   }
+
+  /** context_bulk_delete — see handlers/contextBulkDelete.ts. */
+  handleBulkDelete = (args: any, context?: RouteContext): Promise<McpResponse> =>
+    handleContextBulkDelete(args, context, (id) => this.requireProjectId(id, context));
 
   /**
    * Handle context RESTORE (un-archive) requests — context_restore.
@@ -1287,12 +1253,12 @@ export class ContextRoutes {
         throw e;
       }
 
-      const result = await contextHandler.restoreContext(resolvedId, projectId);
+      const result = await contextHandler.restoreContext(resolvedId, projectId, context);
       if (!result.found) {
         return {
           content: [{ type: 'text',
             text: `Context not found: ${args.contextId}\n\n` +
-                  `Use context_search(includeArchived:true) to see archived contexts and copy an ID.` }],
+                  `Use ${opCall('context_search', { includeArchived: true }, '(includeArchived:true)')} to see archived contexts and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
@@ -1340,19 +1306,29 @@ export class ContextRoutes {
         tags: args.tags,
         metadata: args.metadata,
         relevanceScore: args.relevanceScore,
-      });
+      }, context);
 
       if (!result.found || !result.context) {
         return {
           content: [{ type: 'text',
             text: `Context not found: ${args.contextId}\n\n` +
-                  `Use context_get_recent to see this project's contexts and copy an ID.` }],
+                  `Use ${opCall('context_get_recent')} to see this project's contexts and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
       }
 
       const ctx = result.context;
+      // WORKED-HERE EDGE: content edited from a declared branch.
+      const updateWorkedOn = await recordWorkedOn({
+        recordId: resolvedId,
+        recordType: 'context',
+        projectId,
+        sessionId: context?.connectionId,
+        actor: context?.actor,
+        changes: describeMeaningfulChanges('context', {}, args),
+      });
+      const workedOnLine = workedOnResponseLine(updateWorkedOn);
       // Report exactly which fields were edited (RAW). metadata shows the MERGED result.
       const applied: string[] = [];
       if (args.content !== undefined) applied.push('content');
@@ -1371,10 +1347,12 @@ export class ContextRoutes {
                 `Tags: [${ctx.tags.join(', ')}]` +
                 (ctx.metadata && Object.keys(ctx.metadata).length > 0
                   ? `\nMetadata: ${JSON.stringify(ctx.metadata)}` : '') +
-                warnText,
+                warnText +
+                (workedOnLine ? `\n${workedOnLine}` : ''),
         }],
         structuredContent: {
           action: 'updated',
+          positional: { workedOn: serializeWorkedOn(updateWorkedOn) },
           // ONE SERIALIZER: the edited record, whole; metadata is the MERGED result.
           context: serializeContext(ctx, { extras: { warnings: result.warnings ?? [] } }),
         },

@@ -72,6 +72,10 @@ import { describeDb } from './helpers/dbContractGate';
 // suite MUST own a distinct 8-hex fixture prefix — a shared prefix cross-contaminates
 // the OTHER suite's ambiguity/short-id assertions (silent flake). resolveNav.route.db
 // owns a*/b*/c*/f*; this suite owns a5*/c1*/d0*/e5*. Keep them disjoint.
+// Project NAMES are part of the namespace too: projects.name is UNIQUE
+// (projects_name_key) and `ON CONFLICT (id)` does not cover it, so two suites seeding the
+// same name under different ids make the second insert fail every case. This suite's
+// fixture projects are named resolve-json-*; resolveNav.route.db uses resolve-fixture-*.
 const PROJECT_ID = 'e5e5e5e5-0000-4000-8000-000000000011';
 const OTHER_PROJECT_ID = 'e5e5e5e5-0000-4000-8000-000000000012';
 const DEC_UNIQUE = 'd0d0d0d0-1000-4000-8000-000000000001'; // decision, unique prefix
@@ -115,7 +119,7 @@ describeDb('GET /api/resolve/:id — navigation JSON resolve (DB integration)', 
     // how a fixture drifts away from the real schema while nobody is running it.
     await db.query(
       `INSERT INTO projects (id, name) VALUES ($1,$2), ($3,$4) ON CONFLICT (id) DO NOTHING`,
-      [PROJECT_ID, 'resolve-fixture-project', OTHER_PROJECT_ID, 'resolve-fixture-other'],
+      [PROJECT_ID, 'resolve-json-fixture-project', OTHER_PROJECT_ID, 'resolve-json-fixture-other'],
     );
 
     await db.query('DELETE FROM technical_decisions WHERE id = ANY($1)', [[DEC_UNIQUE, DEC_AMB]]);

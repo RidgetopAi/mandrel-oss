@@ -161,6 +161,7 @@
  */
 
 import { db } from '../config/database.js';
+import { countCascadeChildRows } from '../repos/projectsRepo.js';
 import { logger } from '../utils/logger.js';
 import type { ProjectChildCounts } from '../types/project.js';
 
@@ -379,20 +380,8 @@ export async function countProjectChildren(
   // ONE branch per TABLE. Every cascading FK column on that table is ORed, so a row is
   // counted once no matter how many of its columns point at the victim — and there are no
   // duplicate labels for a plan ordering to arbitrate between.
-  // SOFT-DELETE-EXEMPT: this counts the BLAST RADIUS of a project delete, and an archived
-  // row is still a row that the FK cascade will destroy. Filtering archived rows out here
-  // would under-report what the operator is about to lose, which is the opposite of this
-  // probe's purpose — it exists to make a destructive action's cost visible before it runs.
-  // (The relation is interpolated from the FK catalog, so the sweep cannot read the target.)
-  const sql = children
-    .map(
-      (t) =>
-        `SELECT ${t.sqlLabel} AS t, COUNT(*)::int AS n FROM ${t.sqlRelation} WHERE ` +
-        t.sqlColumns.map((c) => `${c} = $1`).join(' OR ')
-    )
-    .join(' UNION ALL ');
-
-  const result = await db.query(sql, [projectId]);
+  // The SOFT-DELETE-EXEMPT rationale for this count lives with the statement in repos/projectsRepo.ts.
+  const result = await countCascadeChildRows(db, children, projectId);
 
   // Seed every discovered table at 0 first, so the map always describes the FULL set of
   // tables that were checked — not just the ones that happened to have rows.

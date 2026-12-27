@@ -9,7 +9,11 @@ export enum EmbeddingErrorType {
   INPUT_VALIDATION = 'INPUT_VALIDATION',
   MODEL_INITIALIZATION = 'MODEL_INITIALIZATION',
   MODEL_INFERENCE = 'MODEL_INFERENCE',
+  /** The model answered, but with a vector that has no direction (degenerate.ts). Same input → same result. */
+  DEGENERATE_OUTPUT = 'DEGENERATE_OUTPUT',
   NETWORK_ERROR = 'NETWORK_ERROR',
+  /** The backend did not answer within the configured request timeout. */
+  TIMEOUT = 'TIMEOUT',
   API_ERROR = 'API_ERROR',
   RESOURCE_EXHAUSTED = 'RESOURCE_EXHAUSTED',
   UNKNOWN = 'UNKNOWN'

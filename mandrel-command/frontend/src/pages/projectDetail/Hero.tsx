@@ -14,6 +14,7 @@ import React from 'react';
 import { StatusPill, Button } from '../../components/ui';
 import type { ProjectEntity } from '../../api/generated';
 import { ProjectIcon, EditIcon, ArrowRightIcon } from './icons';
+import { CopyProjectId } from '../../components/copyId/CopyProjectId';
 import { statusLabel, statusTone } from './config';
 import styles from './ProjectDetail.module.css';
 
@@ -47,6 +48,7 @@ export const Hero: React.FC<HeroProps> = ({
         <StatusPill tone={statusTone(active)}>{statusLabel(active)}</StatusPill>
       </div>
       <p className={styles.hdesc}>{project.description || 'No description yet.'}</p>
+      <CopyProjectId id={project.id} variant="full" projectName={project.name} />
     </div>
     <div className={styles.hactions}>
       <Button variant="ghost" onClick={onEdit}>

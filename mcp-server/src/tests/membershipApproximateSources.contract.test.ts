@@ -77,6 +77,7 @@ import {
   type MembershipSource,
 } from '../config/membershipSourceConfig.js';
 import { resolvedHead } from './helpers/handoffHeadFixture.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 /**
  * The fabricated corpus's ONE handoff id. Named so `handoffHead` can be DERIVED from it
@@ -263,7 +264,7 @@ let spineId: string;
 const CONN = `c4-conn-${STAMP}`;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
-  return routeExecutor(toolName, validateToolArguments(toolName, rawArgs), { connectionId: CONN });
+  return routeExecutor(toolName, validateToolArguments(toolName, rawArgs), principalCtx(CONN));
 }
 const responseText = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 
@@ -301,7 +302,7 @@ describe('C4 — branch_history reports a DECLARED membership as exact and unmar
         [`c4-approx-${STAMP}`]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
     const spine = await viaTool('task_create', { title: 'C4 spine', type: 'feature', priority: 'low' });
     spineId = spine.structuredContent.task.id;
     await viaTool('branch_close', {});

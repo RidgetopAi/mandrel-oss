@@ -2,32 +2,14 @@ import { Router , type RequestParamHandler } from 'express';
 import { GitController } from '../controllers/git';
 import { authenticateToken } from '../middleware/auth';
 import { validateUUIDParam } from '../middleware/validation';
-import { authenticateAgentOrUser } from '../middleware/agentAuth';
 import { authorizeEntityPathParam } from '../services/entityProjectScope';
 
 /**
  * Git Routes
- * Endpoints for pushing git stats from local agents
+ * Endpoints for reading git stats
  */
 
 const router = Router();
-
-/**
- * POST /git/push-stats — receive git data from the headless mandrel-watcher agent.
- *
- * CLOSED 2026-08-25. This was the ONLY state-changing route on the whole
- * served surface reachable with no credential: anyone on the internet could write git
- * statistics into a customer's instance. The flag it used to carry said the quiet part —
- * "security is handled via session_id + project_id validation" is possession of two ids,
- * not authentication.
- *
- * `authenticateAgentOrUser` accepts the MANDREL_AGENT_TOKEN service credential OR an
- * ordinary user JWT, and 401s a caller with neither. ⚠️ DEPLOY: the watcher must be given
- * MANDREL_AGENT_TOKEN in the same roll or its pushes start returning 401. Its READ path
- * fails soft (ConfigManager caches); its WRITE path has NOT been checked for the same
- * property — see the task.
- */
-router.post('/push-stats', authenticateAgentOrUser, GitController.pushStats);
 
 // Routes below require authentication
 router.use(authenticateToken);

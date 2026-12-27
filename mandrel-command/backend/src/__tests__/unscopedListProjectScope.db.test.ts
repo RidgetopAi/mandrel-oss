@@ -166,18 +166,6 @@ const RATCHET_EXCLUDED: readonly string[] = [
       '/api/monitoring/services',
       '/api/monitoring/stats',
       '/api/monitoring/alerts',
-      '/api/monitoring/alert-rules',
-      '/api/monitoring/status',
-      '/api/monitoring/dashboard',
-      '/api/validation/schemas',
-      '/api/validation/stats',
-      '/api/validation/test/projects',
-      '/api/validation/test/tasks',
-      '/api/validation/health',
-      '/api/type-safety/demo',
-      '/api/type-safety/consistency',
-      '/api/type-safety/schema-sync',
-      '/api/type-safety/health',
 ];
 
 describeDb('unscoped list reads are confined to the caller\'s projects', () => {
@@ -197,7 +185,7 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
   beforeAll(async () => {
     await assertDbReachable(pool);
 
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
@@ -208,7 +196,7 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
       await pool.query(`DELETE FROM ${t} WHERE project_id = ANY($1::uuid[])`, [[P_VICTIM, P_GRANTED]]);
     }
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_VICTIM, P_GRANTED]]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_GRANT, U_ZERO]]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_GRANT, U_ZERO]]);
 
     await pool.query('INSERT INTO projects (id, name, description) VALUES ($1,$2,$3),($4,$5,$6)', [
       P_VICTIM, `victim-${VICTIM_MARK}`, `desc ${VICTIM_MARK}`,
@@ -277,13 +265,13 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
     }
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active) VALUES
         ($1,'probeadmin','probeadmin@x.test',$4,'admin',true),
         ($2,'probegrant','probegrant@x.test',$4,'user',true),
         ($3,'probezero','probezero@x.test',$4,'user',true)`,
       [U_ADMIN, U_GRANT, U_ZERO, '$2b$04$notarealhashnotarealhashno']
     );
-    await pool.query('INSERT INTO user_project_access (user_id, project_id) VALUES ($1,$2)', [
+    await pool.query('INSERT INTO project_members (user_id, project_id) VALUES ($1,$2)', [
       U_GRANT, P_GRANTED,
     ]);
 
@@ -310,14 +298,14 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
     for (const t of ['tasks', 'contexts', 'technical_decisions', 'sessions']) {
       await pool.query(`DELETE FROM ${t} WHERE project_id = ANY($1::uuid[])`, [[P_VICTIM, P_GRANTED]]);
     }
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_VICTIM, P_GRANTED]]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_GRANT, U_ZERO]]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_GRANT, U_ZERO]]);
     // CLOSE THE POOL. An earlier version of this file said "deliberately NOT pool.end() —
     // this is the shared application pool; closing it would break every suite that runs
     // after this one." THAT WAS WRONG, and the repo already disproved it: jest gives each
@@ -612,7 +600,7 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
 
       // VOLATILE = differs from ITSELF with no perturbation in between. Measured, never a
       // name pattern: the first version of this exclusion listed health/monitoring/openapi
-      // and was falsified immediately by /api/validation/* and /api/type-safety/*.
+      // and was falsified immediately by a route whose payload varied between calls.
       selfJitter = new Set([
         ...changedBetween(baselineA.zero, baselineB.zero),
         ...changedBetween(baselineA.granted, baselineB.granted),
@@ -785,6 +773,7 @@ describeDb('unscoped list reads are confined to the caller\'s projects', () => {
       '/api/projects',
       '/api/projects/stats',
       '/api/projects/sessions/all',
+      '/api/projects/sessions/latest',
       '/api/sessions/current',
       '/api/sessions/stats',
       '/api/sessions',

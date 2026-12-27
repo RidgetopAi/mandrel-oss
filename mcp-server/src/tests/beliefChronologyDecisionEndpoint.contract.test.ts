@@ -57,7 +57,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { adjudicateNeighbourhood } from '../services/belief/beliefAdjudicator.js';
 import { expectPairingStageClean } from './helpers/beliefPairingWitness.js';
 import { readRecordCreatedAt } from '../services/belief/candidatePairing.js';

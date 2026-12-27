@@ -36,6 +36,8 @@ import {
   TAG_CENSUS_DEFAULT_LIMIT,
   type DisclosableEntity,
 } from '../config/archiveDisclosureConfig.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
+import { readTagCensus } from '../repos/archiveDisclosureRepo.js';
 
 export interface TagCensusRow {
   /** The tag value, verbatim as stored. */
@@ -102,42 +104,15 @@ export async function runTagCensus(
     };
   }
 
-  // $1 = projectId, $2 = prefix-or-null. The prefix is matched with a parameterised
-  // `LIKE` on an ESCAPED literal — a caller-supplied `%` or `_` is data, not syntax.
-  const params: any[] = [opts.projectId, prefix];
-  // SOFT-DELETE-VIA: `branches` — each UNION branch below carries `archived_at IS NULL`
-  // unless the caller passed includeArchived, so the aggregate further down (which reads
-  // the `filtered` CTE, not a table) is already scoped to the same population the
-  // search/list ops return. The predicate is assembled here rather than at the aggregate.
-  const branches = tables.map((t) => {
-    const archived = includeArchived ? '' : ` AND ${t.archivedColumn} IS NULL`;
-    return `SELECT '${t.entity}'::text AS entity, unnest(${t.tagsColumn}) AS tag
-              FROM ${t.table}
-             WHERE ${t.projectColumn} = $1${archived}
-               AND ${t.tagsColumn} IS NOT NULL`;
-  });
-
-  const sql = `
-    WITH exploded AS (
-      ${branches.join('\n      UNION ALL\n      ')}
-    ), filtered AS (
-      SELECT entity, tag FROM exploded
-       WHERE $2::text IS NULL
-          OR tag LIKE replace(replace(replace($2::text, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%'
-    )
-    SELECT tag,
-           -- SUM of the per-entity counts, NOT count(*): count(*) over this grouped
-           -- subquery would count (tag, entity) GROUPS — at most 3 — and every tag would
-           -- report a count of 1..3 while looking entirely plausible.
-           sum(per_entity)::int AS total,
-           jsonb_object_agg(entity, per_entity) AS by_entity
-      FROM (
-        SELECT tag, entity, count(*)::int AS per_entity FROM filtered GROUP BY tag, entity
-      ) g
-     GROUP BY tag
-     ORDER BY sum(per_entity) DESC, tag ASC`;
-
-  const res = await queryFn(sql, params);
+  // The statement (and its parameter order) lives in the repo; the soft-delete predicate is
+  // assembled there, per UNION branch, from the same includeArchived flag.
+  const res = await readTagCensus(
+    { query: ((sql: string, params?: any[]) => queryFn(sql, params as any[])) as Queryable['query'] },
+    tables,
+    includeArchived,
+    opts.projectId,
+    prefix,
+  );
   const all = res.rows;
 
   const tags: TagCensusRow[] = all.slice(0, limit).map((r: any) => ({

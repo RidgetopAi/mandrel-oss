@@ -28,6 +28,7 @@ const graphOf = (nodes: ThreadNode[], edges: ThreadEdge[] = [], over: Partial<Th
   trunkAnchorId: null,
   memberTotal: nodes.length,
   truncated: false,
+  workedHere: [],
   ...over,
 });
 const declared = (source: string, target: string, edgeType: string): ThreadEdge => ({

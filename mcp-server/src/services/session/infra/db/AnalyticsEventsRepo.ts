@@ -3,6 +3,7 @@
  */
 
 import { db } from '../../../../config/database.js';
+import type { Queryable } from '../../../../infra/db/unitOfWork.js';
 import { logger } from '../../../../utils/logger.js';
 
 export const AnalyticsEventsRepo = {
@@ -14,7 +15,8 @@ export const AnalyticsEventsRepo = {
     eventType: 'session_start' | 'session_end',
     projectId?: string | null,
     metadata: Record<string, any> = {},
-    durationMs?: number | null
+    durationMs?: number | null,
+    q?: Queryable
   ): Promise<string | null> {
     try {
       const sql = `
@@ -27,7 +29,7 @@ export const AnalyticsEventsRepo = {
       const status = eventType === 'session_start' ? 'open' : 'closed';
       const tags = ['session', 'lifecycle'];
 
-      const result = await db.query(sql, [
+      const result = await (q ?? db).query(sql, [
         'system',
         projectId || null,
         sessionId,
@@ -41,6 +43,7 @@ export const AnalyticsEventsRepo = {
       return result.rows[0]?.event_id || null;
 
     } catch (error) {
+      if (q) throw error; // inside a unit of work the failure must reach the unit, which rolls back
       logger.error('Failed to insert session event', error instanceof Error ? error : new Error('Unknown error'), {
         component: 'AnalyticsEventsRepo',
         operation: 'insertSessionEvent',

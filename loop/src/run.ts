@@ -35,7 +35,7 @@ export interface Deps {
   env: NodeJS.ProcessEnv;
   /** The board for this run, built from the loaded config. */
   board: (env: NodeJS.ProcessEnv, config: LoopConfig, fetch?: typeof globalThis.fetch) => Board;
-  planner: (env: NodeJS.ProcessEnv, onCost?: CostSink) => PlannerRunner;
+  planner: (env: NodeJS.ProcessEnv, onCost?: CostSink, agent?: string) => PlannerRunner;
   auth?: Partial<AuthDeps>;
   /** Overrides for the `doctor` live checks (git, filesystem). */
   doctor?: Partial<DoctorDeps>;
@@ -236,6 +236,8 @@ export async function run(argv: readonly string[], overrides: Partial<Deps> = {}
           live.forEach((p) => d.err(`doctor: ${p}`));
           return AUTH_CONFIG.refusalExit;
         }
+        d.out(`doctor: agents: plan=${config.plan.agent} worker=${config.worker.agent} critic=${config.critic.agent}`);
+        if (!config.worker.enabled) d.out('doctor: worker: off (critic + merge only)');
         d.out('doctor: all checks passed');
         return 0;
       }
@@ -270,7 +272,7 @@ export async function run(argv: readonly string[], overrides: Partial<Deps> = {}
       }
       const config = loadConfig(configFile, { home: d.env.HOME });
       const repoKeys = Object.keys(config.repos);
-      const punches = planFromSpec(readFileSync(planRest[0]!, 'utf8'), d.planner(d.env, (role, id, usd) => d.err(costLine(role, id, usd))), repoKeys);
+      const punches = planFromSpec(readFileSync(planRest[0]!, 'utf8'), d.planner(d.env, (role, id, usd) => d.err(costLine(role, id, usd)), config.plan.agent), repoKeys);
       writeFileSync(outFile, `${JSON.stringify(punches, null, 2)}\n`);
       const violations = lintPunches(punches, undefined, repoKeys);
       violations.forEach((v) => d.out(formatViolation(v)));

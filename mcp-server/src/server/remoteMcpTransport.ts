@@ -17,13 +17,16 @@
  *   - DNS-rebinding / Origin protection via the SDK transport options.
  */
 
+import { isHostAllowed, parseConfiguredHosts } from '../config/mcpAllowedHostsConfig.js';
 import type { Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest, LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { logger } from '../utils/logger.js';
+import { EvictedIdMemory, leastRecentlyUsed, resolveMaxSessionsPerConnection, type EvictionReason } from './sessionEviction.js';
 import { MANDREL_SERVER_NAME, MANDREL_VERSION } from '../version.js';
+import { summarizeRejectedMcpPost } from './mcpRejectSummary.js';
 import { registerMcpHandlers, type McpHandlerDeps } from './registerMcpHandlers.js';
 import { resolveInstructions } from '../utils/projectEcho.js';
 import { runWithProjectScope } from '../services/effectiveProjectScope.js';
@@ -31,7 +34,14 @@ import { PROJECT_INSTRUCTIONS_ENABLED } from '../config/projectEchoConfig.js';
 import { deriveActor } from '../config/actorRegistry.js';
 import { PROJECT_BINDING_HEADER } from '../config/projectBindingConfig.js';
 import { LOOP_ID_HEADER } from '../config/positionKeyConfig.js';
+import { tokenPrincipalOf } from '../middleware/bearerAuth.js';
+import { callerTokenRoleOf, type CallerTokenRole } from '../middleware/readOnlyTokenScope.js';
 import { MCP_MAX_REQUEST_BODY_BYTES } from '../config/mcpRequestLimitsConfig.js';
+import { SESSION_CONFIG, declaredConnectionIdOf } from '../config/sessionConfig.js';
+import { resolveOrCreateSession, type TransportRouteContext } from '../routes/index.js';
+import { attachGatewayCall, countGatewayCall } from '../identity/gatewayCall.js';
+import type { CallContext } from '../identity/callContext.js';
+import { beat as beatConnection, closeConnection } from '../services/session/connectionPresence.js';
 
 const MCP_SESSION_HEADER = 'mcp-session-id';
 // The stable per-connection identity the bridge / remote client sends (SR-1, migration
@@ -110,6 +120,8 @@ interface SessionEntry {
   server: Server;
   /** Epoch ms of the last request seen on this session; drives idle eviction + LRU. */
   lastActivity: number;
+  /** Per-connection limit key (see rehydratePrincipalKey). Identity only — never logged. */
+  connectionKey: string;
   /**
    * The connection identity to use for TOOL DISPATCH (project isolation key), updated on
    * every request from the X-Connection-ID header (falling back to the mcp-session-id).
@@ -147,6 +159,24 @@ interface SessionEntry {
    * is not, and nothing tells it otherwise.
    */
   loopId?: string;
+  /** Scoped API-token role of the CURRENT request (migration 114, D6); refreshed per request
+   *  (an unscoped request clears it) and enforced on punch writes. */
+  tokenRole?: CallerTokenRole;
+  /** The scoped token's own identity for the CURRENT request; set with tokenRole. */
+  tokenPrincipal?: string;
+  /** The X-Connection-ID the CURRENT request declared, refreshed per request;
+   *  undefined when it sent none — even though dispatchConnId then falls back to the
+   *  Mcp-Session-Id. Session keying (resolver mode 'connection') reads only this. */
+  declaredConnectionId?: string;
+  /**
+   * CONNECTION PRESENCE: the DB session this connection opened/reattached on
+   * `initialize` (declared actor required). Heartbeated from every request on this entry and
+   * ended (if this CONNECT minted it and nothing else holds it) when the entry goes away.
+   * Undefined = no presence (no actor declared, feature off, or the row has since ended).
+   */
+  presenceSessionId?: string;
+  /** True once an initialize declared an actor: presence is re-resolved if the row ends. */
+  presenceWanted?: boolean;
 }
 
 /**
@@ -166,21 +196,20 @@ interface RequestIdentity {
   actor?: string;
   projectBinding?: string;
   loopId?: string;
+  tokenRole?: CallerTokenRole;
+  /** the scoped token's own identity (set with tokenRole). */
+  tokenPrincipal?: string;
+  /** the client-DECLARED X-Connection-ID (never the Mcp-Session-Id fallback). */
+  declaredConnectionId?: string;
 }
 
 /**
- * Parse `MCP_ALLOWED_HOSTS` (comma-separated) into a list for DNS-rebinding protection.
- * Defaults to localhost variants so local dev / on-box never breaks.
+ * Parse `MCP_ALLOWED_HOSTS` (comma-separated) into the non-loopback exact-match list for
+ * DNS-rebinding protection. Loopback (localhost / 127.0.0.1 / [::1]) is accepted on ANY port
+ * by `isHostAllowed` (config/mcpAllowedHostsConfig.ts), so it needs no entry here.
  */
 function resolveAllowedHosts(): string[] {
-  const raw = process.env.MCP_ALLOWED_HOSTS;
-  const defaults = ['localhost', '127.0.0.1', 'localhost:8080', '127.0.0.1:8080'];
-  if (!raw || raw.trim() === '') {
-    return defaults;
-  }
-  const configured = raw.split(',').map(h => h.trim()).filter(Boolean);
-  // Always keep localhost reachable for on-box health/testing alongside the public host.
-  return Array.from(new Set([...configured, ...defaults]));
+  return parseConfiguredHosts(process.env.MCP_ALLOWED_HOSTS);
 }
 
 /**
@@ -192,6 +221,7 @@ export class RemoteMcpTransport {
   private sessions = new Map<string, SessionEntry>();
   private readonly allowedHosts: string[];
   private readonly maxSessions: number;
+  private readonly maxSessionsPerConnection: number;
   private readonly sessionIdleMs: number;
   private readonly rehydrateMaxPerWindow: number;
   private readonly rehydrateWindowMs: number;
@@ -199,10 +229,12 @@ export class RemoteMcpTransport {
   // rehydration rate limit. Pruned opportunistically; bounded by the number of distinct
   // authenticated principals/connections that have rehydrated within the window.
   private rehydrateHits = new Map<string, number[]>();
+  private readonly connectionLimitEvicted = new EvictedIdMemory();
 
   constructor(private readonly deps: McpHandlerDeps) {
     this.allowedHosts = resolveAllowedHosts();
     this.maxSessions = resolveMaxSessions();
+    this.maxSessionsPerConnection = resolveMaxSessionsPerConnection();
     this.sessionIdleMs = resolveSessionIdleMs();
     this.rehydrateMaxPerWindow = resolvePositiveIntEnv(
       'MCP_REHYDRATE_MAX_PER_WINDOW', DEFAULT_REHYDRATE_MAX_PER_WINDOW
@@ -211,10 +243,25 @@ export class RemoteMcpTransport {
       'MCP_REHYDRATE_WINDOW_MS', DEFAULT_REHYDRATE_WINDOW_MS
     );
     logger.info(
-      `🌐 Remote MCP transport configured (DNS-rebinding protection on; allowedHosts=${this.allowedHosts.join(',')}; ` +
-      `maxSessions=${this.maxSessions}; sessionIdleMs=${this.sessionIdleMs}; ` +
-      `rehydrate=${this.rehydrateMaxPerWindow}/${this.rehydrateWindowMs}ms)`
+      `🌐 Remote MCP transport configured (DNS-rebinding protection on; allowedHosts=loopback(any port),${this.allowedHosts.join(',')}; ` +
+      `maxSessions=${this.maxSessions}; maxSessionsPerConnection=${this.maxSessionsPerConnection}; sessionIdleMs=${this.sessionIdleMs}; rehydrate=${this.rehydrateMaxPerWindow}/${this.rehydrateWindowMs}ms)`
     );
+  }
+
+  /**
+   * DNS-rebinding guard: 403 any request whose Host is neither loopback (any port) nor an
+   * exact MCP_ALLOWED_HOSTS entry. Returns true when it rejected (caller must return).
+   * Same JSON-RPC error shape the SDK used for "Invalid Host header".
+   */
+  private rejectDisallowedHost(req: Request, res: Response): boolean {
+    const host = req.headers.host;
+    if (isHostAllowed(host, this.allowedHosts)) return false;
+    res.status(403).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: `Invalid Host header: ${host}` },
+      id: null,
+    });
+    return true;
   }
 
   /**
@@ -276,6 +323,9 @@ export class RemoteMcpTransport {
       actor: this.actorFor(req),
       projectBinding: this.projectBindingFor(req),
       loopId: this.loopIdFor(req),
+      tokenRole: callerTokenRoleOf(req),
+      tokenPrincipal: tokenPrincipalOf(req),
+      declaredConnectionId: declaredConnectionIdOf(req.header(CONNECTION_ID_HEADER)),
     };
   }
 
@@ -287,7 +337,7 @@ export class RemoteMcpTransport {
    * naming its active project. Returns undefined when the feature is disabled (→ the Server
    * is built with NO instructions, i.e. the exact prior behavior). Never throws.
    */
-  private async resolveSessionInstructions(req: Request): Promise<string | undefined> {
+  private async resolveSessionInstructions(req: Request, call: CallContext | undefined): Promise<string | undefined> {
     if (!PROJECT_INSTRUCTIONS_ENABLED) return undefined;
     const connId = this.dispatchConnectionId(req, undefined);
     // EFFECTIVE-SCOPE WRAP. The connect-time instructions are the ONE project
@@ -298,7 +348,7 @@ export class RemoteMcpTransport {
     // and routeExecutor's are the complete set (both are asserted by
     // src/tests/projectScopeChokePoint.contract.test.ts).
     return runWithProjectScope(
-      { connectionId: connId, projectBinding: this.projectBindingFor(req) },
+      { connectionId: connId, projectBinding: this.projectBindingFor(req), call },
       () => resolveInstructions(connId)
     );
   }
@@ -348,10 +398,7 @@ export class RemoteMcpTransport {
    */
   private evictIdleSessions(now: number): void {
     for (const [sid, entry] of this.sessions) {
-      if (now - entry.lastActivity > this.sessionIdleMs) {
-        logger.debug(`♻️  Evicting idle MCP HTTP session ${sid.substring(0, 8)}… (idle > ${this.sessionIdleMs}ms)`);
-        this.evictSession(sid, entry);
-      }
+      if (now - entry.lastActivity > this.sessionIdleMs) this.evictSession(sid, entry, 'idle');
     }
   }
 
@@ -364,30 +411,32 @@ export class RemoteMcpTransport {
     this.evictIdleSessions(now);
 
     while (this.sessions.size >= this.maxSessions) {
-      // Find the least-recently-used live session.
-      let lruSid: string | undefined;
-      let lruEntry: SessionEntry | undefined;
-      for (const [sid, entry] of this.sessions) {
-        if (!lruEntry || entry.lastActivity < lruEntry.lastActivity) {
-          lruSid = sid;
-          lruEntry = entry;
-        }
-      }
-      if (!lruSid || !lruEntry) break;
-      logger.debug(
-        `♻️  Evicting LRU MCP HTTP session ${lruSid.substring(0, 8)}… ` +
-        `(cap=${this.maxSessions} reached; live=${this.sessions.size})`
-      );
-      this.evictSession(lruSid, lruEntry);
+      const { sid, entry } = leastRecentlyUsed(this.sessions);
+      if (!sid || !entry) break;
+      this.evictSession(sid, entry, 'global-cap');
     }
+  }
+
+  /** Register a session. Its own connection's LRU goes first once that key is at its limit; then the global cap, unchanged. */
+  private registerSession(sid: string, entry: SessionEntry): void {
+    for (;;) {
+      const { sid: lru, entry: e, count } = leastRecentlyUsed(this.sessions, x => x.connectionKey === entry.connectionKey);
+      if (count < this.maxSessionsPerConnection || !lru || !e) break;
+      this.evictSession(lru, e, 'connection-limit');
+    }
+    this.enforceSessionCap();
+    this.sessions.set(sid, entry);
   }
 
   /**
    * Evict a single session: remove it from the map FIRST (so transport.onclose's
    * cleanupSession is a no-op) and close its SDK transport to free resources.
    */
-  private evictSession(sessionId: string, entry: SessionEntry): void {
+  private evictSession(sessionId: string, entry: SessionEntry, reason: EvictionReason): void {
+    logger.info(`♻️  Evicting MCP HTTP session ${sessionId.substring(0, 8)}… (reason=${reason}; live=${this.sessions.size})`);
     this.sessions.delete(sessionId);
+    if (reason === 'connection-limit') this.connectionLimitEvicted.add(sessionId);
+    this.releasePresence(entry);
     // Close asynchronously; we don't await inside the hot path. Errors are swallowed
     // since the entry is already gone from the map.
     void Promise.resolve(entry.transport.close()).catch(() => { /* already evicted */ });
@@ -399,6 +448,7 @@ export class RemoteMcpTransport {
    * session identified by the `Mcp-Session-Id` header.
    */
   public handlePost = async (req: Request, res: Response): Promise<void> => {
+    if (this.rejectDisallowedHost(req, res)) return;
     const sessionId = req.header(MCP_SESSION_HEADER) || undefined;
 
     try {
@@ -410,6 +460,8 @@ export class RemoteMcpTransport {
         // isolation key tracks the (stable) connection, not the ephemeral session id.
         entry.dispatchConnId = this.dispatchConnectionId(req, sessionId);
         Object.assign(entry, this.identityFor(req));
+        const call = await attachGatewayCall(req, this.actorFor(req), sessionId);
+        await this.refreshPresence(sessionId, entry, call);
         await entry.transport.handleRequest(req, res, req.body);
         return;
       }
@@ -435,8 +487,7 @@ export class RemoteMcpTransport {
         return;
       }
 
-      // No session id and not an initialize request → genuine protocol error.
-      logger.warn('MCP POST rejected: no session id on a non-initialize request');
+      logger.warn(`MCP POST rejected: no session id on a non-initialize request; ${summarizeRejectedMcpPost(req.body, req.get('user-agent'))}`);
       res.status(400).json({
         jsonrpc: '2.0',
         error: {
@@ -465,6 +516,7 @@ export class RemoteMcpTransport {
    * Both require a valid existing session id.
    */
   public handleSessionRequest = async (req: Request, res: Response): Promise<void> => {
+    if (this.rejectDisallowedHost(req, res)) return;
     const sessionId = req.header(MCP_SESSION_HEADER) || undefined;
     if (!sessionId || !this.sessions.has(sessionId)) {
       res.status(400).send('Invalid or missing session ID');
@@ -474,6 +526,9 @@ export class RemoteMcpTransport {
     try {
       const entry = this.sessions.get(sessionId)!;
       this.touch(sessionId);
+      // A DELETE is the connection going away — it must not heartbeat on its way out.
+      const call = await attachGatewayCall(req, this.actorFor(req), sessionId);
+      if (req.method !== 'DELETE') await this.refreshPresence(sessionId, entry, call);
       await entry.transport.handleRequest(req, res, req.body);
     } catch (error) {
       logger.error('Error handling MCP session request (GET/DELETE)', error as Error);
@@ -493,7 +548,8 @@ export class RemoteMcpTransport {
    */
   private buildSession(
     autoRegister: boolean,
-    instructions?: string
+    instructions?: string,
+    connectionKeyFor?: (sid: string) => string
   ): { server: Server; transport: StreamableHTTPServerTransport } {
     // A per-session SDK Server with the SAME capabilities as stdio. PROJECT VISIBILITY
     //: pass connect-time `instructions` (the SDK surfaces them in the
@@ -510,19 +566,17 @@ export class RemoteMcpTransport {
 
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
-      enableDnsRebindingProtection: true,
-      allowedHosts: this.allowedHosts,
+      // The SDK can only exact-match Host INCLUDING port, so it cannot express "loopback on
+      // any port". Host validation is done by OUR guard (rejectDisallowedHost, called at
+      // the top of every handler before the SDK sees the request) — see mcpAllowedHostsConfig.ts.
+      enableDnsRebindingProtection: false,
       // Applies only when the SDK reads the body itself. Every handleRequest call in this file
       // passes the express-parsed body, which healthServer.ts bounds to the same number after
       // auth — see config/mcpRequestLimitsConfig.ts.
       maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
       onsessioninitialized: (sid: string) => {
         if (!autoRegister) return; // rehydration registers under the OLD id itself
-        // Bound the map BEFORE inserting: evict idle/LRU sessions so an authenticated
-        // caller spamming `initialize` cannot grow memory without limit.
-        this.enforceSessionCap();
-        // Store under the SDK-generated id so subsequent requests resolve.
-        this.sessions.set(sid, { transport, server, lastActivity: Date.now() });
+        this.registerSession(sid, { transport, server, lastActivity: Date.now(), connectionKey: connectionKeyFor?.(sid) ?? sid });
         logger.info(`🟢 MCP HTTP session initialized: ${sid.substring(0, 8)}… (live=${this.sessions.size})`);
       },
       onsessionclosed: (sid: string) => {
@@ -530,10 +584,8 @@ export class RemoteMcpTransport {
       },
     });
 
-    // The connectionId for tool dispatch is resolved at CALL time: prefer the live
-    // dispatchConnId stored on the session entry (set per-request from X-Connection-ID),
-    // falling back to the transport's session id. transport.sessionId is only assigned
-    // during handleRequest(init), so reading it lazily is correct for both paths.
+    // The tool-dispatch connectionId is resolved at CALL time: the live dispatchConnId on the
+    // session entry (X-Connection-ID), else transport.sessionId (assigned during init).
     registerMcpHandlersWithDynamicConnectionId(
       server,
       this.deps,
@@ -543,10 +595,8 @@ export class RemoteMcpTransport {
         return entry?.dispatchConnId ?? sid;
       },
       // THE LIVE IDENTITY GETTER — one call reading one entry, returning the whole
-      // RequestIdentity (declared actor / project binding / loop id). It replaced three
-      // separate positional getters that each re-read the same entry: the loop id was
-      // never added as a fourth, which is exactly how the streamable surface came to drop
-      // a declared identity that the flat surface honoured.
+      // RequestIdentity. It replaced three positional getters (the loop id was never added as
+      // a fourth, so this surface dropped an identity the flat one honoured).
       () => {
         const sid = transport.sessionId;
         const entry = sid ? this.sessions.get(sid) : undefined;
@@ -554,6 +604,9 @@ export class RemoteMcpTransport {
           actor: entry?.actor,
           projectBinding: entry?.projectBinding,
           loopId: entry?.loopId,
+          tokenRole: entry?.tokenRole,
+          tokenPrincipal: entry?.tokenPrincipal,
+          declaredConnectionId: entry?.declaredConnectionId,
         };
       },
     );
@@ -573,13 +626,11 @@ export class RemoteMcpTransport {
    * let the transport handle the initialize request.
    */
   private async createSession(req: Request, res: Response): Promise<void> {
-    // PROJECT VISIBILITY: resolve the connect-time instructions BEFORE
-    // building the Server (they are baked into the initialize result at construction).
-    // DYNAMIC per-connection — keyed by the SAME dispatch id tool calls use (X-Connection-ID
-    // when present) so the named project matches where the first write will land. Best-effort:
-    // resolveInstructions never throws (falls back to the STATIC reminder).
-    const instructions = await this.resolveSessionInstructions(req);
-    const { server, transport } = this.buildSession(/* autoRegister */ true, instructions);
+    // PROJECT VISIBILITY: resolve the connect-time instructions BEFORE building the Server
+    // (baked into the initialize result), under the handshake's CallContext. Never throws.
+    const call = await attachGatewayCall(req, this.actorFor(req), undefined);
+    const instructions = await this.resolveSessionInstructions(req, call);
+    const { server, transport } = this.buildSession(true, instructions, sid => this.rehydratePrincipalKey(req, sid));
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
     // Stamp the dispatch connection id on the freshly-created entry so the FIRST
@@ -590,6 +641,65 @@ export class RemoteMcpTransport {
     if (entry) {
       entry.dispatchConnId = this.dispatchConnectionId(req, sid);
       Object.assign(entry, this.identityFor(req));
+      // CONNECT = PRESENCE: a client declaring an actor shows up the moment it connects.
+      if (sid) await this.openPresence(sid, entry, call);
+    }
+  }
+
+  /**
+   * Open/reattach the declared actor's session for this connection and stamp the first
+   * heartbeat. Resolved by the SAME function the content-write gate uses
+   * (resolveOrCreateSession), keyed by the SAME dispatch connection id, so a later write
+   * lands in the SAME session. Requires a declared actor (X-Actor-ID / verified OAuth sub);
+   * without one nothing is opened. Never throws — presence is best-effort and must not fail
+   * a handshake.
+   */
+  private async openPresence(sid: string, entry: SessionEntry, call: CallContext | undefined): Promise<void> {
+    if (!SESSION_CONFIG.connectPresenceEnabled || !entry.actor) return;
+    entry.presenceWanted = true;
+    try {
+      // Resolve under the connection's OWN ambient scope (the wrap routeExecutor and the
+      // instructions resolver use), carrying the handshake's CallContext: the project step
+      // inside resolveOrCreateSession sees the binding and the principal's ladder.
+      const connId = entry.dispatchConnId ?? sid;
+      entry.presenceSessionId = await runWithProjectScope(
+        {
+          connectionId: connId,
+          projectBinding: entry.projectBinding,
+          actor: entry.actor,
+          loopId: entry.loopId,
+          // the presence session is keyed like a tool call's — by the DECLARED
+          // X-Connection-ID only, never by the Mcp-Session-Id fallback in connId.
+          declaredConnectionId: entry.declaredConnectionId,
+          suppressActivityTouch: true, call,
+        },
+        () => resolveOrCreateSession('mcp_initialize', connId, entry.actor, 'connect')
+      );
+      await beatConnection(entry.presenceSessionId);
+    } catch (error) {
+      logger.warn('MCP connect: could not open presence session', {
+        metadata: { error: (error as Error)?.message },
+      });
+    }
+  }
+
+  /**
+   * Every authenticated request on a presence connection (any tool, reads included) refreshes
+   * the session's heartbeat, throttled inside connectionPresence.beat. If the row has since
+   * ended (idle-ended, session_end, a sweep), re-resolve so a connection that is still talking
+   * does not sit on a dead id. Best-effort; never throws.
+   */
+  private async refreshPresence(sid: string, entry: SessionEntry, call: CallContext | undefined): Promise<void> {
+    if (!SESSION_CONFIG.connectPresenceEnabled || !entry.presenceWanted || !entry.actor) return;
+    try {
+      if (entry.presenceSessionId) {
+        const r = await beatConnection(entry.presenceSessionId);
+        if (r !== 'ended' && r !== 'not_found') return;
+        entry.presenceSessionId = undefined;
+      }
+      await this.openPresence(sid, entry, call);
+    } catch (error) {
+      logger.warn('MCP presence refresh failed', { metadata: { error: (error as Error)?.message } });
     }
   }
 
@@ -623,7 +733,7 @@ export class RemoteMcpTransport {
   private async rehydrateAndHandle(oldSessionId: string, req: Request, res: Response): Promise<void> {
     // GUARD 1 — id format. A garbage / forged id is NOT rehydrated: fall back to the
     // original self-healing 404 so an attacker can't spawn arbitrary sessions by id.
-    if (!UUID_V4_RE.test(oldSessionId)) {
+    if (!UUID_V4_RE.test(oldSessionId) || this.connectionLimitEvicted.has(oldSessionId)) {
       this.respondSessionExpired(oldSessionId, req, res);
       return;
     }
@@ -668,21 +778,24 @@ export class RemoteMcpTransport {
     inner.sessionId = oldSessionId;
 
     // Register under the OLD id (autoRegister was false, so nothing is in the map yet).
-    this.enforceSessionCap();
-    this.sessions.set(oldSessionId, {
+    const revived: SessionEntry = {
       transport,
       server,
       lastActivity: Date.now(),
+      connectionKey: principalKey,
       dispatchConnId: this.dispatchConnectionId(req, oldSessionId),
       ...this.identityFor(req),
-    });
+    };
+    this.registerSession(oldSessionId, revived);
+    // The client reconnected after a restart/eviction: it is present again.
+    const call = await attachGatewayCall(req, this.actorFor(req), oldSessionId);
+    await this.openPresence(oldSessionId, revived, call);
     logger.info(
       `✅ Rehydrated session ${oldSessionId.substring(0, 8)}… ` +
       `(connId=${(this.dispatchConnectionId(req, oldSessionId) ?? '∅').substring(0, 16)}; live=${this.sessions.size})`
     );
 
-    // Now handle the ORIGINAL request on the revived session — the exact Express 3-arg
-    // shape used everywhere else in this file.
+    // Now handle the ORIGINAL request on the revived session (the Express 3-arg shape).
     await transport.handleRequest(req, res, req.body);
   }
 
@@ -710,7 +823,7 @@ export class RemoteMcpTransport {
     };
     // A minimal Web-standard POST Request whose Host is in allowedHosts so the SDK's
     // DNS-rebinding validation passes for the synthetic init.
-    const syntheticHost = this.allowedHosts[0] ?? 'localhost';
+    const syntheticHost = 'localhost';
     // Use the global (Web-standard) Request/Response, NOT the Express Request type imported
     // at the top of this file — the SDK's inner transport speaks the Fetch API surface.
     const WebRequest = globalThis.Request;
@@ -742,7 +855,7 @@ export class RemoteMcpTransport {
    */
   private respondSessionExpired(sessionId: string, req: Request, res: Response): void {
     logger.info(
-      `MCP POST: unknown session ${sessionId.substring(0, 8)}… with non-conforming id → asking client to re-initialize`
+      `MCP POST: unknown session ${sessionId.substring(0, 8)}… that is not restorable → asking client to re-initialize`
     );
     res.status(404).json({
       jsonrpc: '2.0',
@@ -767,6 +880,22 @@ export class RemoteMcpTransport {
     if (!entry) return;
     this.sessions.delete(sessionId);
     logger.info(`🔴 MCP HTTP session closed: ${sessionId.substring(0, 8)}… (live=${this.sessions.size})`);
+    this.releasePresence(entry);
+  }
+
+  /**
+   * The connection is gone (transport DELETE / idle or LRU eviction / transport close). End the
+   * session it opened iff nothing else holds it; otherwise just stop heartbeating. Fire-and-
+   * forget: a DB hiccup must not delay or fail the close. NOT called by closeAll() — a server
+   * shutdown is not a client disconnect (markAllInterrupted owns that path).
+   */
+  private releasePresence(entry: SessionEntry): void {
+    const sid = entry.presenceSessionId;
+    if (!sid) return;
+    entry.presenceSessionId = undefined;
+    entry.presenceWanted = false;
+    const heldElsewhere = Array.from(this.sessions.values()).some((e) => e.presenceSessionId === sid);
+    void closeConnection(sid, heldElsewhere);
   }
 
   /** Close all sessions on shutdown. */
@@ -805,6 +934,12 @@ function registerMcpHandlersWithDynamicConnectionId(
       const actor = context?.actor ?? identity?.actor;
       const projectBinding = context?.projectBinding ?? identity?.projectBinding;
       const loopId = context?.loopId ?? identity?.loopId;
+      // Migration 114 / D6: ALWAYS from the session's live credential, never caller context.
+      const tokenRole = identity?.tokenRole;
+      const tokenPrincipal = identity?.tokenPrincipal;
+      // what the client DECLARED, as distinct from `connectionId` below, which
+      // falls back to the Mcp-Session-Id for a header-less client (project isolation keeps that).
+      const declaredConnectionId = context?.declaredConnectionId ?? identity?.declaredConnectionId;
       // TRANSPORT IDENTITY MARKER. On this surface `connectionId` is
       // dispatchConnectionId()'s output: the client's X-Connection-ID header if it sent one,
       // else the per-session Mcp-Session-Id. BOTH are presented identities — the SDK session
@@ -813,10 +948,7 @@ function registerMcpHandlersWithDynamicConnectionId(
       // shared flat slot moved under neither). It is undefined only when the client has
       // neither, and that caller IS the unidentified population.
       const identified = connectionId !== undefined && connectionId !== '';
-      const ctx =
-        connectionId || actor || projectBinding || loopId
-          ? { connectionId, identified, actor, projectBinding, loopId }
-          : { identified };
+      const ctx: TransportRouteContext = { connectionId, identified, declaredConnectionId, actor, projectBinding, loopId, tokenRole, tokenPrincipal, call: countGatewayCall(context?.call, { toolName, args, identified }) };
       return deps.executeMcpTool(toolName, args, ctx);
     },
   };

@@ -1,7 +1,9 @@
 /**
  * Guard test (blue-tape FIX #4, extended by an earlier task): the backend ContextTypeSchema
  * must be Mandrel's CANONICAL context types — the same set `context_store` accepts
- * (mcp-server/src/config/contextTypes.ts) and the DB CHECK constraint stores. The prior enum
+ * (both derive from CONTEXT_TYPES in @mandrel/contracts) and the DB CHECK constraint stores.
+ * The list below is written out as literals on purpose: the test must fail if the shared
+ * declaration moves, not follow it. The prior enum
  * was STALE ('research'/'issue'/'note'/'test'), so the Contexts tag/type filter 400'd for real
  * types and REST creation of those types was blocked (this one enum gates BOTH
  * ContextSearchQuerySchema and CreateContextSchema). It then drifted AGAIN — `lessons` (a
@@ -10,11 +12,12 @@
  * `note` is now canonical (the generic capture type). `fact` is the value the model reached
  * for in the eval and is deliberately NOT a type — pinned rejected so no one aliases it.
  */
+import { CONTEXT_TYPES } from '@mandrel/contracts';
 import { ContextTypeSchema, CreateContextSchema } from '../validation/schemas';
 
 const CANONICAL_TYPES = [
   'code', 'decision', 'error', 'discussion', 'planning',
-  'completion', 'milestone', 'reflections', 'handoff', 'lessons', 'note',
+  'completion', 'milestone', 'reflections', 'handoff', 'lessons', 'note', 'report',
 ] as const;
 
 // The specific types the customer reported as broken (rejected → 400) before the fix.
@@ -46,6 +49,13 @@ describe('ContextTypeSchema — canonical context types', () => {
     for (const t of ['research', 'issue', 'test', 'fact']) {
       expect(ContextTypeSchema.safeParse(t).success).toBe(false);
     }
+  });
+});
+
+describe('ContextTypeSchema — built from the shared declaration', () => {
+  it('is an enum over the @mandrel/contracts tuple', () => {
+    expect(CONTEXT_TYPES).toBeDefined();
+    expect([...ContextTypeSchema.options]).toEqual([...CONTEXT_TYPES]);
   });
 });
 

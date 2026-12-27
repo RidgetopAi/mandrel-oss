@@ -3,7 +3,7 @@
  *
  * N5: with more than one admin row, the seed's link-to-existing-admin step must not match by
  *     email (an admin can set their own email to the owner's) — it requires an operator-named
- *     admin_users.id. With exactly one admin it behaves as before.
+ *     principals.id. With exactly one admin it behaves as before.
  * N3: expired better-auth "session" rows are deleted; live ones stay.
  *
  * Runs against the disposable migrated scratch DB (DATABASE_*), directly against
@@ -27,7 +27,7 @@ let parked: string[] = [];
 
 async function insertAdmin(username: string, email: string): Promise<string> {
   const id = (await pool.query(
-    `INSERT INTO admin_users (username, email, password_hash, role, is_active)
+    `INSERT INTO principals (username, email, password_hash, role, is_active)
      VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', 'admin', true) RETURNING id`,
     [`${username}-${tag}`, email],
   )).rows[0].id as string;
@@ -62,7 +62,7 @@ beforeAll(() => {
 });
 
 afterAll(async () => {
-  if (createdAdminIds.length) await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [createdAdminIds]);
+  if (createdAdminIds.length) await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [createdAdminIds]);
   if (createdUserIds.length) await pool.query('DELETE FROM "user" WHERE id = ANY($1::text[])', [createdUserIds]);
   await pool.end();
 });
@@ -71,10 +71,10 @@ describe('N5: the seed link names the admin row when more than one admin exists'
   // A shared scratch DB accumulates admin rows from other suites; park them so "exactly one
   // admin" / "two admins" are the DB's real state during each test.
   beforeEach(async () => {
-    parked = (await pool.query(`UPDATE admin_users SET role = 'user' WHERE role = 'admin' RETURNING id`)).rows.map((r) => r.id as string);
+    parked = (await pool.query(`UPDATE principals SET role = 'user' WHERE role = 'admin' RETURNING id`)).rows.map((r) => r.id as string);
   });
   afterEach(async () => {
-    if (parked.length) await pool.query(`UPDATE admin_users SET role = 'admin' WHERE id = ANY($1::uuid[])`, [parked]);
+    if (parked.length) await pool.query(`UPDATE principals SET role = 'admin' WHERE id = ANY($1::uuid[])`, [parked]);
   });
 
   it('admin B set their email to the owner\'s: no row id → refused; owner\'s row id → owner linked, never B', async () => {
@@ -87,11 +87,11 @@ describe('N5: the seed link names the admin row when more than one admin exists'
     expect(refused.reason).toBe('admin-row-id-required');
     expect(refused.message).toMatch(/row id is required/);
     expect(refused.message).toContain('MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID');
-    expect((await pool.query('SELECT count(*)::int AS n FROM admin_users WHERE auth_user_id = $1', [authUserId])).rows[0].n).toBe(0);
+    expect((await pool.query('SELECT count(*)::int AS n FROM principals WHERE auth_user_id = $1', [authUserId])).rows[0].n).toBe(0);
 
     const linked = await linkDashboardOwner(pool, { authUserId, email: ownerEmail, linkAdminId: ownerRow });
     expect(linked).toMatchObject({ action: 'linked-existing', adminUserId: ownerRow });
-    const rows = await pool.query('SELECT id, auth_user_id FROM admin_users WHERE id = ANY($1::uuid[]) ORDER BY username', [[ownerRow, rowB]]);
+    const rows = await pool.query('SELECT id, auth_user_id FROM principals WHERE id = ANY($1::uuid[]) ORDER BY username', [[ownerRow, rowB]]);
     expect(rows.rows.find((r) => r.id === ownerRow).auth_user_id).toBe(authUserId);
     expect(rows.rows.find((r) => r.id === rowB).auth_user_id).toBeNull();
   });

@@ -49,22 +49,15 @@ const STATIC_TOKEN = 'test-internal-mcp-service-token-abc123';
 const UUID = '11111111-1111-4111-8111-111111111111';
 
 // Every /api/v2/sessions sub-route enumerated from api/v2/sessionRoutes.ts — the full family
-// the ONE mount-level guard must cover (list, active, stats, compare, start, :id, activities
-// GET+POST, files GET+POST, sync-files, productivity, end).
+// the ONE mount-level guard must cover (list, active, stats, compare, :id, activities, files).
 const ROUTES: Array<{ name: string; method: 'get' | 'post'; path: string }> = [
   { name: 'GET  /api/v2/sessions (list)', method: 'get', path: '/api/v2/sessions' },
   { name: 'GET  /api/v2/sessions/active', method: 'get', path: '/api/v2/sessions/active' },
   { name: 'GET  /api/v2/sessions/stats', method: 'get', path: '/api/v2/sessions/stats' },
   { name: 'GET  /api/v2/sessions/compare', method: 'get', path: '/api/v2/sessions/compare' },
-  { name: 'POST /api/v2/sessions/start', method: 'post', path: '/api/v2/sessions/start' },
   { name: 'GET  /api/v2/sessions/:id', method: 'get', path: `/api/v2/sessions/${UUID}` },
   { name: 'GET  /api/v2/sessions/:id/activities', method: 'get', path: `/api/v2/sessions/${UUID}/activities` },
-  { name: 'POST /api/v2/sessions/:id/activities', method: 'post', path: `/api/v2/sessions/${UUID}/activities` },
   { name: 'GET  /api/v2/sessions/:id/files', method: 'get', path: `/api/v2/sessions/${UUID}/files` },
-  { name: 'POST /api/v2/sessions/:id/files', method: 'post', path: `/api/v2/sessions/${UUID}/files` },
-  { name: 'POST /api/v2/sessions/:id/sync-files', method: 'post', path: `/api/v2/sessions/${UUID}/sync-files` },
-  { name: 'POST /api/v2/sessions/:id/productivity', method: 'post', path: `/api/v2/sessions/${UUID}/productivity` },
-  { name: 'POST /api/v2/sessions/:id/end', method: 'post', path: `/api/v2/sessions/${UUID}/end` },
 ];
 
 describe('mcp-server /api/v2/sessions REST gate', () => {

@@ -6,7 +6,7 @@
  *   - the markdown/HAST pipeline (utils/highlightText → MarkdownContent),
  *   - the plain-text path (components/common/LinkifiedText — decision fields, task
  *     description, tags/deps),
- *   - the list-card excerpts (utils/contextHelpers.highlightSearchTermsAsNodes).
+ *   - the list-card excerpts (formerly utils/contextHelpers, deleted as dead).
  *
  * Matching rules (mirrors the prior contextHelpers behavior so the list view and
  * the detail view agree):

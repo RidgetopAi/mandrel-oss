@@ -13,12 +13,18 @@
  * THREE places the MANDREL_EMBEDDER default is written down in this repo, and this file
  * reads all three —
  *   1. the mcp-server code default        (mcp-server/src/config/embeddingConfig.ts)
- *   2. the Command backend code default   (mandrel-command/backend/src/config/embeddingColumn.ts)
+ *   2. the Command backend code default   (mandrel-command/backend/src/config/embeddingColumn.ts;
+ *                                          both readers take EMBEDDER_DEFAULTS.key from @mandrel/contracts)
  *   3. the compose default(s)             (docker-compose.yml, declared per service)
  * (1) is read from the RUNNING module, not from its text — the strongest available rung
  * (CLASSES.md C1: observed value beats a regex over source). (2)(3) live outside this
  * package's tsconfig/workspace and cannot be imported, so they are parsed, exactly as the
  * sibling shell guards parse them.
+ *
+ * NOT IN THE POPULATION, ON PURPOSE: the root .env.example. In this repository it ships
+ * MANDREL_EMBEDDER=minilm (in-process, needs no service) while the code default is gemma (needs
+ * Ollama, which the public compose file does not run), so a fresh install works out of the box.
+ * That line is pinned by scripts/test/compose-fresh-clone.test.sh, not here.
  *
  * NOTHING HERE HARDCODES THE VALUE. The test does not know or care whether the answer is
  * `gemma` or `minilm`; it asserts only that all three agree. Pinning the literal would make
@@ -33,6 +39,7 @@ import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EMBEDDER_DEFAULTS } from '@mandrel/contracts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** <repo>/mcp-server/src/tests -> <repo> */
@@ -53,18 +60,6 @@ function allMatches(text: string, re: RegExp): string[] {
   return [...out];
 }
 
-/** Exactly-one-distinct-value extraction; zero matches fails loudly (C1 third state). */
-function soleValue(text: string, re: RegExp, label: string): string {
-  const vals = allMatches(text, re);
-  expect(
-    vals.length,
-    `COULD NOT MEASURE ${label}: pattern ${re} matched ${vals.length} distinct value(s) ` +
-      `(${JSON.stringify(vals)}). Zero means the declaration moved and this guard went blind; ` +
-      `more than one means the same default is written down twice and they disagree.`,
-  ).toBe(1);
-  return vals[0];
-}
-
 describe(`${VAR}: the code default is the fleet default`, () => {
   const PRIOR = process.env[VAR];
 
@@ -82,14 +77,27 @@ describe(`${VAR}: the code default is the fleet default`, () => {
     return mod.activeEmbedderKey();
   }
 
-  /** (2) The Command backend's independent mirror of the same rule. */
+  /**
+   * (2) The Command backend's mirror of the same rule. Its default is the shared
+   * `EMBEDDER_DEFAULTS.key`; what this guard must prove is that the backend source still READS
+   * that declaration, exactly once, rather than a literal of its own.
+   */
   function backendCodeDefault(): string {
     const src = readRepoFile('mandrel-command/backend/src/config/embeddingColumn.ts');
-    return soleValue(
-      src,
-      new RegExp(`process\\.env\\.${VAR}\\s*\\|\\|\\s*'([^']*)'`, 'g'),
-      'the Command backend code default',
-    );
+    const reads = [...src.matchAll(new RegExp(`process\\.env\\.${VAR}\\s*\\|\\|\\s*EMBEDDER_DEFAULTS\\.key\\b`, 'g'))];
+    expect(
+      reads.length,
+      `COULD NOT MEASURE the Command backend code default: expected \`process.env.${VAR} || ` +
+        `EMBEDDER_DEFAULTS.key\` exactly once in embeddingColumn.ts, found ${reads.length}. ` +
+        `Zero means the default moved (a literal there would let the backend and the mcp-server ` +
+        `drift apart); more than one means it is written down twice.`,
+    ).toBe(1);
+    expect(
+      /import\s*\{[^}]*\bEMBEDDER_DEFAULTS\b[^}]*\}\s*from\s*'@mandrel\/contracts'/.test(src),
+      'embeddingColumn.ts does not import EMBEDDER_DEFAULTS from @mandrel/contracts — the name it ' +
+        'reads is not the shared declaration this guard measures',
+    ).toBe(true);
+    return EMBEDDER_DEFAULTS.key;
   }
 
   /** (3) The compose default(s) — declared once per service, and they must be identical. */

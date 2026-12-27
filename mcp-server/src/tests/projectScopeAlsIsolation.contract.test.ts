@@ -68,6 +68,7 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
+import { principalCtx } from './helpers/principalCtx.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { PROJECT_BINDING_ENV_VAR, PROJECT_BINDING_HEADER } from '../config/projectBindingConfig.js';
@@ -206,9 +207,8 @@ let cId: string;
 /** Call a tool exactly the way the live surface does: validated args, through routeExecutor. */
 async function call(tool: string, args: any, conn: string, binding?: string): Promise<any> {
   return routeExecutor(tool, validateToolArguments(tool, args), {
-    connectionId: conn,
+    ...principalCtx(conn, 'als-isolation-test'),
     projectBinding: binding,
-    actor: 'als-isolation-test',
   });
 }
 

@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { db as pool } from '../database/connection';
 import { User, JWTPayload, LoginRequest, RegisterRequest } from '../types/auth';
 import { logger } from '../config/logger';
+import { DASHBOARD_AUTH_CONFIG } from '../config/dashboardAuth';
 import { signInThroughBetterAuth, type BetterAuthSignIn } from './betterAuthSignIn';
 
 // Helper function to get environment variable with MANDREL_ prefix and AIDIS_ fallback
@@ -75,8 +76,8 @@ export class AuthService {
 
   static async findUserByUsername(username: string): Promise<User | null> {
     const result = await pool.query(
-      'SELECT * FROM admin_users WHERE username = $1 AND is_active = true',
-      [username]
+      'SELECT * FROM principals WHERE username = $1 AND is_active = true AND role IS DISTINCT FROM $2',
+      [username, DASHBOARD_AUTH_CONFIG.serviceRole]
     );
     return result.rows[0] || null;
   }
@@ -87,16 +88,16 @@ export class AuthService {
    */
   static async findUserByAuthUserId(authUserId: string): Promise<User | null> {
     const result = await pool.query(
-      'SELECT * FROM admin_users WHERE auth_user_id = $1 AND is_active = true',
-      [authUserId]
+      'SELECT * FROM principals WHERE auth_user_id = $1 AND is_active = true AND role IS DISTINCT FROM $2',
+      [authUserId, DASHBOARD_AUTH_CONFIG.serviceRole]
     );
     return result.rows[0] || null;
   }
 
   static async findUserById(id: string): Promise<User | null> {
     const result = await pool.query(
-      'SELECT * FROM admin_users WHERE id = $1 AND is_active = true',
-      [id]
+      'SELECT * FROM principals WHERE id = $1 AND is_active = true AND role IS DISTINCT FROM $2',
+      [id, DASHBOARD_AUTH_CONFIG.serviceRole]
     );
     return result.rows[0] || null;
   }
@@ -105,7 +106,7 @@ export class AuthService {
     const hashedPassword = await this.hashPassword(userData.password);
 
     const result = await pool.query(
-      `INSERT INTO admin_users (username, email, password_hash, role)
+      `INSERT INTO principals (username, email, password_hash, role)
        VALUES ($1, $2, $3, $4)
        RETURNING id, username, email, role, theme, is_active, created_at, updated_at, last_login`,
       [userData.username, userData.email, hashedPassword, userData.role || 'admin']
@@ -181,14 +182,14 @@ export class AuthService {
 
   static async updateLastLogin(userId: string): Promise<void> {
     await pool.query(
-      'UPDATE admin_users SET last_login = NOW() WHERE id = $1',
+      'UPDATE principals SET last_login = NOW() WHERE id = $1',
       [userId]
     );
   }
 
   /**
    * Sign in to the dashboard. ONE LOGIN, in this order:
-   *   1. a dashboard password: an active admin_users row with this USERNAME and a password
+   *   1. a dashboard password: an active principals row with this USERNAME and a password
    *      hash that matches — every pre-existing login (prod's admin, a self-hoster's admin, a
    *      tenant's operator `admin`), unchanged;
    *   2. otherwise, if the identifier is an email address, better-auth's own email+password
@@ -196,7 +197,7 @@ export class AuthService {
    *      linked to that better-auth user, and the dashboard session is bound to the
    *      better-auth session. No linked row → `no-dashboard-access`; the row is never created
    *      here (linking is the operator's provisioning act — services/dashboardOwner.ts).
-   * The role, and so every permission, comes from admin_users — never from better-auth.
+   * The role, and so every permission, comes from principals — never from better-auth.
    */
   static async login(
     credentials: LoginRequest,

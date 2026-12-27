@@ -8,6 +8,17 @@ import {
 } from './projectListScope';
 import { contextCountSql } from './sessionCounts';
 import { McpService } from './mcp';
+import { UNASSIGNED_PROJECT_ID } from '../utils/uuid';
+
+/** UpdateProjectRequest field → `project_update` tool param (the tool's names are camelCase). */
+const PROJECT_UPDATE_PARAMS: ReadonlyArray<readonly [keyof UpdateProjectRequest, string]> = [
+  ['name', 'name'],
+  ['description', 'description'],
+  ['status', 'status'],
+  ['git_repo_url', 'gitRepoUrl'],
+  ['root_directory', 'rootDirectory'],
+  ['metadata', 'metadata'],
+];
 
 /**
  * The blast radius of a project delete, as MEASURED BY the mcp-server's schema-derived
@@ -18,6 +29,13 @@ import { McpService } from './mcp';
  * code that produces it; re-deriving anything from these fields here would re-create the
  * second source this fix removes.
  */
+/** The one-row answer of {@link ProjectService.getLatestSessionProject}. */
+export interface LatestSessionProject {
+  project_id: string;
+  project_name: string;
+  started_at: Date | string | null;
+}
+
 export interface ProjectDeleteImpact {
   /** Cascading child table name → rows this project owns in it. ONE entry per TABLE. */
   byTable: Record<string, number>;
@@ -145,39 +163,7 @@ export interface UpdateProjectRequest {
   metadata?: Record<string, any>;
 }
 
-export interface WatchableProject {
-  id: string;
-  name: string;
-  root_directory: string;
-}
-
 export class ProjectService {
-  /**
-   * Get projects that have root_directory set (for mandrel-watcher)
-   * Returns minimal data needed for git watching
-   */
-  static async getWatchableProjects(): Promise<WatchableProject[]> {
-    try {
-      const result = await pool.query(`
-        SELECT id, name, root_directory
-        FROM projects
-        WHERE root_directory IS NOT NULL
-          AND root_directory != ''
-          AND status = 'active'
-        ORDER BY name
-      `);
-
-      return result.rows.map(row => ({
-        id: row.id,
-        name: row.name,
-        root_directory: row.root_directory
-      }));
-    } catch (error) {
-      logger.error('Get watchable projects error', { error });
-      throw new Error('Failed to get watchable projects');
-    }
-  }
-
   /**
    * Get all projects with statistics
    */
@@ -271,155 +257,109 @@ export class ProjectService {
   }
 
   /**
-   * Create new project, AND grant its creator access to it — in ONE transaction.
+   * Create a project and grant its creator access — DELEGATES to the mcp-server `project_create`
+   * tool, which writes the project and the creator grant in ONE transaction (so "a project with
+   * no grant" is unreachable). The grantee is `createdBy`, the AUTHENTICATED caller's principals
+   * id (never a client-supplied field), sent as the delegated user; an admin creator is granted
+   * too, so the grant table stays the honest record of who can reach what.
    *
-   * ── THE GAP THIS CLOSES (scope addition) ──────────────────────────────
-   * Nothing granted project access on CREATION. `user_project_access` had exactly one
-   * writer in the whole backend — the admin-only endpoint at routes/users.ts:418 — and no
-   * UI drives it (`grep -rn "project-access" frontend/src` → 0 hits). So every project
-   * created was invisible to every non-admin FOREVER, until somebody hand-curled a grant.
-   * That was masked while every human in the fleet is role=admin, and it inverts the first
-   * time a real non-admin exists — precisely when the F-04 closure in this same commit
-   * makes the deny actually bite on all four doors.
+   * A taken name is detected by a read BEFORE the call (the tool answers it as prose, never
+   * parsed) -> 'Project name already exists' (409); a transport failure or an answer without the
+   * created record throws (500).
    *
-   * ONE TRANSACTION, NOT TWO STEPS. "A project exists with no grant" is the exact state
-   * being eliminated, so it must not be reachable by a partial failure. Both rows commit
-   * or neither does.
-   *
-   * THE GRANT IS WRITTEN EVEN FOR AN ADMIN CREATOR. Admins short-circuit inside
-   * ProjectAccessService.userHasProjectAccess and do not need the row — but writing it
-   * makes the grant table the honest record of who can reach what, rather than something
-   * that silently depends on the `role` column, and it means DEMOTING an admin later does
-   * not silently strip them of every project they built. It costs one indexed insert.
-   *
-   * IDEMPOTENT: `ON CONFLICT DO NOTHING`, so a re-run or a pre-existing row is not an error.
-   *
-   * @param createdBy the AUTHENTICATED caller's admin_users id — never a client-supplied
-   *        field. Optional only because the type allows it; the sole caller
-   *        (ProjectController.createProject) sits behind `router.use(authenticateToken)`
-   *        and refuses the request when it is absent, rather than creating a grantless
-   *        project.
+   * @param createdBy the caller's principals id (ProjectController.createProject refuses the
+   *        request when absent, rather than creating a grantless project).
+   * @param actor the caller's username, forwarded for session attribution.
    */
   static async createProject(
     projectData: CreateProjectRequest,
-    createdBy?: string
+    createdBy?: string,
+    actor?: string
   ): Promise<Project> {
     const { name, description, git_repo_url, root_directory, metadata } = projectData;
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await client.query(`
-        INSERT INTO projects (name, description, git_repo_url, root_directory, metadata)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING id, name, description, status, git_repo_url, root_directory,
-                  metadata, created_at, updated_at
-      `, [name, description, git_repo_url, root_directory, JSON.stringify(metadata || {})]);
-
-      const row = result.rows[0];
-
-      if (createdBy) {
-        await client.query(
-          `INSERT INTO user_project_access (user_id, project_id, granted_by)
-           VALUES ($1, $2, $1)
-           ON CONFLICT (user_id, project_id) DO NOTHING`,
-          [createdBy, row.id]
-        );
-      }
-
-      await client.query('COMMIT');
-      logger.info('[project] created with creator grant', { projectId: row.id, createdBy });
-      return {
-        id: row.id,
-        name: row.name,
-        description: row.description,
-        status: row.status,
-        git_repo_url: row.git_repo_url,
-        root_directory: row.root_directory,
-        metadata: row.metadata,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        context_count: 0,
-        session_count: 0
-      };
-    } catch (error: any) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      logger.error('Create project error', { error });
-      if (error.code === '23505') { // Unique constraint violation
-        throw new Error('Project name already exists');
-      }
-      throw new Error('Failed to create project');
-    } finally {
-      client.release();
+    // project_create answers a taken name as prose with no record (never parsed), so the
+    // collision is detected by a read BEFORE the call.
+    const taken = await pool.query('SELECT 1 FROM projects WHERE name = $1 LIMIT 1', [name]);
+    if (taken.rows.length > 0) {
+      throw new Error('Project name already exists');
     }
+
+    const args: Record<string, unknown> = { name };
+    if (description != null) args.description = description;
+    if (git_repo_url != null) args.gitRepoUrl = git_repo_url;
+    if (root_directory != null) args.rootDirectory = root_directory;
+    if (metadata != null) args.metadata = metadata;
+
+    // mcp-write-scope: self-scoped — the call creates a NEW project and names no ambient slot;
+    // the creator grant goes to the delegated user, never to a body field.
+    const result = await McpService.callTool('project_create', args, actor, createdBy);
+
+    // Machine channel: { action:'created', project:{id,…} }; prose without a record is a failure.
+    const createdId = result.data?.project?.id;
+    if (!result.success || result.data?.action !== 'created' || typeof createdId !== 'string') {
+      logger.error('Create project delegation failed', { name, error: result.error });
+      throw new Error('Failed to create project');
+    }
+
+    const created = await ProjectService.getProjectById(createdId);
+    if (!created) {
+      throw new Error('Failed to create project');
+    }
+    logger.info('[project] created with creator grant', { projectId: createdId, createdBy });
+    return created;
   }
 
   /**
-   * Update project
+   * Update project — DELEGATES to the mcp-server `project_update` tool. That tool answers absence
+   * and a rename collision as prose with no project record (never parsed), so both are detected
+   * with reads BEFORE the call: absent -> null (404), taken name -> 'Project name already exists'
+   * (409); a transport failure or an answer without the record throws (500).
    */
-  static async updateProject(id: string, updates: UpdateProjectRequest): Promise<Project | null> {
-    const setClauses: string[] = [];
-    const values: any[] = [];
-    let paramIndex = 1;
-
-    if (updates.name !== undefined) {
-      setClauses.push(`name = $${paramIndex++}`);
-      values.push(updates.name);
+  static async updateProject(
+    id: string,
+    updates: UpdateProjectRequest, actor?: string, delegatedUser?: string
+  ): Promise<Project | null> {
+    const args: Record<string, unknown> = {};
+    for (const [field, param] of PROJECT_UPDATE_PARAMS) {
+      if (updates[field] !== undefined) {
+        args[param] = updates[field];
+      }
     }
 
-    if (updates.description !== undefined) {
-      setClauses.push(`description = $${paramIndex++}`);
-      values.push(updates.description);
-    }
-
-    if (updates.status !== undefined) {
-      setClauses.push(`status = $${paramIndex++}`);
-      values.push(updates.status);
-    }
-
-    if (updates.git_repo_url !== undefined) {
-      setClauses.push(`git_repo_url = $${paramIndex++}`);
-      values.push(updates.git_repo_url);
-    }
-
-    if (updates.root_directory !== undefined) {
-      setClauses.push(`root_directory = $${paramIndex++}`);
-      values.push(updates.root_directory);
-    }
-
-    if (updates.metadata !== undefined) {
-      setClauses.push(`metadata = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.metadata));
-    }
-
-    if (setClauses.length === 0) {
+    if (Object.keys(args).length === 0) {
       throw new Error('No updates provided');
     }
 
-    setClauses.push(`updated_at = CURRENT_TIMESTAMP`);
-    values.push(id);
+    const existing = await ProjectService.getProjectById(id);
+    if (!existing) {
+      return null;
+    }
 
-    try {
-      const result = await pool.query(`
-        UPDATE projects 
-        SET ${setClauses.join(', ')}
-        WHERE id = $${paramIndex}
-        RETURNING id, name, description, status, git_repo_url, root_directory,
-                  metadata, created_at, updated_at
-      `, values);
-
-      if (result.rows.length === 0) {
-        return null;
-      }
-
-      return result.rows[0];
-    } catch (error: any) {
-      logger.error('Update project error', { error });
-      if (error.code === '23505') { // Unique constraint violation
+    if (updates.name !== undefined && updates.name !== existing.name) {
+      const taken = await pool.query(
+        'SELECT 1 FROM projects WHERE name = $1 AND id <> $2 LIMIT 1',
+        [updates.name, id]
+      );
+      if (taken.rows.length > 0) {
         throw new Error('Project name already exists');
       }
+    }
+
+    // mcp-write-scope: self-scoped — the call names its target (`project: id`), never the ambient slot.
+    const result = await McpService.callTool('project_update', { project: id, ...args }, actor, delegatedUser);
+
+    // Machine channel: { action:'updated', project:{id,…} }; prose without a record is a failure.
+    if (!result.success || result.data?.action !== 'updated' || result.data?.project?.id !== id) {
+      logger.error('Update project delegation failed', { id, error: result.error });
       throw new Error('Failed to update project');
     }
+
+    const updated = await ProjectService.getProjectById(id);
+    if (!updated) {
+      throw new Error('Failed to update project');
+    }
+    return updated;
   }
 
   /**
@@ -463,9 +403,7 @@ export class ProjectService {
    * things). Nothing is rendered here.
    */
   static async deleteProject(
-    id: string,
-    confirm: boolean,
-    actor?: string
+    id: string, confirm: boolean, actor?: string, delegatedUser?: string
   ): Promise<ProjectDeleteOutcome> {
     logger.info('ProjectService.deleteProject delegating to project_delete', { id, confirm });
 
@@ -473,7 +411,7 @@ export class ProjectService {
     // never consults the ambient slot. This is the EXEMPT-target case the mcp-server guard
     // recognises too (services/projectBinding.ts explicitProjectTargetParams), which is why
     // requireWriteProjectId is wrong here: there is no separate project to scope it TO.
-    const result = await McpService.callTool('project_delete', { project: id, confirm }, actor);
+    const result = await McpService.callTool('project_delete', { project: id, confirm }, actor, delegatedUser);
 
     // TOOL ERROR / isError → callTool sets success:false. Never a phantom success over a
     // failed destructive call (and never a local fallback delete).
@@ -616,6 +554,46 @@ export class ProjectService {
     } catch (error) {
       logger.error('Get all sessions error', { error });
       throw new Error('Failed to get sessions');
+    }
+  }
+
+  /**
+   * The project of the MOST RECENT session within `scope` — exactly one row, no counts.
+   *
+   * This is what the frontend's ambient-project fallback needs (ProjectContext)
+   * and nothing more. It replaces fetching `getAllSessions` (every session, with
+   * a per-row child-count subquery) just to read element 0 — measured on prod at 19.1% of
+   * DB time. The selection rule is the one the client applied to the full list:
+   *   - newest by `started_at` (the list's own ORDER BY; ties broken by id so the answer
+   *     is deterministic),
+   *   - a real project only (the UNASSIGNED sentinel and NULL project_id are skipped),
+   *   - the project must still EXIST (inner join) and be inside `scope`.
+   * Returns null when no session qualifies.
+   */
+  static async getLatestSessionProject(
+    scope: ProjectListScope
+  ): Promise<LatestSessionProject | null> {
+    try {
+      const params: unknown[] = [UNASSIGNED_PROJECT_ID];
+      const scoped = scopePredicate(scope, 's.project_id', params);
+      const result = await pool.query(`
+        SELECT s.project_id, p.name AS project_name, s.started_at
+        FROM sessions s
+        JOIN projects p ON p.id = s.project_id
+        WHERE s.project_id <> $1::uuid${scoped}
+        ORDER BY s.started_at DESC NULLS LAST, s.id DESC
+        LIMIT 1
+      `, params);
+      const row = result.rows[0];
+      if (!row) return null;
+      return {
+        project_id: row.project_id,
+        project_name: row.project_name,
+        started_at: row.started_at,
+      };
+    } catch (error) {
+      logger.error('Get latest session project error', { error });
+      throw new Error('Failed to get latest session');
     }
   }
 

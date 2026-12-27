@@ -13,14 +13,15 @@
  * SOURCE-OF-TRUTH NOTE: the actor TAXONOMY (which principals exist + their kind)
  * lives in the mcp-server (`mcp-server/src/config/actorRegistry.ts`); this file
  * intentionally holds ONLY the read-boundary VALIDATION RULE (a pure function), not
- * a second copy of the registry. The Command backend and the mcp-server are separate
- * services with no shared package, so the normalization rule is mirrored here (kept
- * byte-compatible with `normalizeActor`): lowercase slug of [a-z0-9-].
+ * a second copy of the registry. The normalization rule itself is the shared
+ * `normalizeActor` in @mandrel/contracts: lowercase slug of [a-z0-9-].
  *
  * TRUST MODEL: `actor` is ATTRIBUTION on the single-tenant container, NOT an authz
  * boundary — see the migration 062 comment. This filter is a read-side slice, never
  * an access-control decision.
  */
+
+import { normalizeActor as normalizeActorShared } from '@mandrel/contracts';
 
 /**
  * Config knobs for the actor filter (configs-not-hardcoded — no magic numbers inline).
@@ -37,21 +38,19 @@ export const SESSION_ACTOR_CONFIG = {
 } as const;
 
 /**
+ * Actor a request authenticated by the agent service credential (MANDREL_AGENT_TOKEN) is
+ * attributed to when the controller delegates to an mcp-server op: that credential has no
+ * user, and a deployment that requires an actor refuses an unattributed op.
+ */
+export const AGENT_CREDENTIAL_ACTOR = 'command-agent';
+
+/**
  * Normalize a raw actor string so equivalent values collapse to one stable key:
  * trim → lowercase → whitespace runs to a single hyphen → collapse repeated hyphens
  * → strip edge hyphens. Empty/blank/undefined/null → undefined (no actor). Idempotent.
- * (Mirrors mcp-server `normalizeActor`; kept here because the services don't share a
- * package.)
  */
 export function normalizeActor(input?: unknown): string | undefined {
-  if (input === undefined || input === null) return undefined;
-  const normalized = String(input)
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return normalized === '' ? undefined : normalized;
+  return normalizeActorShared(input) ?? undefined;
 }
 
 /**

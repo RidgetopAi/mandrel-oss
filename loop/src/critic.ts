@@ -2,10 +2,11 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseClaudeResult, type CostSink } from './claudeRun.js';
+import { requireAgent } from './agents/index.js';
+import type { CostSink } from './claudeRun.js';
 import { childEnv } from './auth.js';
 import { loopPunch, type Board, type DoneWhenClause, type Task } from './board.js';
-import { CLAUDE_RUN_CONFIG, CRITIC_CONFIG as C, LOOP_EXHAUSTED_TAG, PLAN_CONFIG, PROOF_REQUIRED_OWNER, REPO_TAG_PREFIX, type CRITIC_VERDICTS } from './config.js';
+import { CLAUDE_RUN_CONFIG, CRITIC_CONFIG as C, LOOP_EXHAUSTED_TAG, PROOF_REQUIRED_OWNER, REPO_TAG_PREFIX, type CRITIC_VERDICTS } from './config.js';
 import type { LoopConfig } from './settings.js';
 
 export type Verdict = (typeof CRITIC_VERDICTS)[number];
@@ -200,6 +201,10 @@ export async function runCritic(
   rmSync(ws.evidence, { recursive: true, force: true });
   mkdirSync(ws.evidence, { recursive: true });
   git(['worktree', 'prune']);
+  // A bring-your-own builder may have pushed from another machine: fetch its branch when the sha is not here yet.
+  const hasSha = (): boolean => git(['cat-file', '-e', `${sha}^{commit}`]).status === 0;
+  if (!hasSha()) git(['fetch', repo.remote, branch]);
+  if (!hasSha()) return cannot(`builder branch not pushed: ${branch}@${sha} is on neither this checkout nor remote ${repo.remote}`);
   const added = git(['worktree', 'add', '--detach', ws.tree, sha]);
   if (added.status !== 0) return cannot(`cannot check out ${branch}@${sha}: ${tail(added.stderr)}`);
 
@@ -221,16 +226,19 @@ export async function runCritic(
       renderDoneWhen(task),
       '',
     ].join('\n');
-    const bin = deps.env[PLAN_CONFIG.binEnv] || PLAN_CONFIG.defaultBin;
-    const ran = deps.exec(bin, [...C.args, C.permissionModeFlag, config.critic.permissionMode, C.modelFlag, config.models.critic], {
+    const agent = requireAgent(config.critic.agent);
+    const cmd = agent.buildCommand({ role: 'critic', brief: prompt, model: config.models.critic, permissionMode: config.critic.permissionMode, env: deps.env });
+    const bin = cmd.bin;
+    const ran = deps.exec(bin, cmd.args, {
       cwd: ws.tree,
-      input: prompt,
-      env: { ...childEnv(deps.env), [C.evidenceEnv]: ws.evidence },
+      input: cmd.input,
+      env: { ...childEnv(deps.env, { allowRoot: config.worker.allowRoot }), [C.evidenceEnv]: ws.evidence },
       timeoutMs: C.timeoutMs,
     });
 
-    const result = parseClaudeResult(ran.stdout);
+    const result = agent.parseResult(ran.stdout);
     deps.onCost?.(CLAUDE_RUN_CONFIG.roles.critic, task.id.slice(0, C.idPrefixLength), result.costUsd);
+    if (result.error !== undefined) return cannot(`${agent.name} run failed: ${result.error}`);
     let verdict: CriticVerdict;
     try {
       verdict = readVerdict(ws.evidence, result.text);

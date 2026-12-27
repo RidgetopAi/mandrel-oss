@@ -410,6 +410,195 @@
       }
     },
     {
+      "name": "session_heartbeat",
+      "description": "Prove this session is alive (owner heartbeat). Stamps last_heartbeat_at on the caller's OPEN session and nothing else: it is NOT content activity, never starts a session and never reopens an ended one. Optional expectNextWithinSec (positive integer seconds, capped by MANDREL_SESSION_EXPECT_NEXT_MAX_SEC) declares when the next beat is due: a scheduled actor then reads Dormant between runs and LOST only after that + a grace; the latest beat value wins and a beat without it clears it. Errors with a named code: no_open_session | session_ended | session_not_found | expect_next_out_of_range. Send periodically (the Command UI shows Live / Quiet / LOST from it).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "expectNextWithinSec": {
+            "type": "number",
+            "description": "Optional integer seconds: when the NEXT explicit heartbeat is due. LOST then fires only after this + the cadence grace. Positive, capped by MANDREL_SESSION_EXPECT_NEXT_MAX_SEC; omit to clear."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "session_activity",
+      "description": "Write a handoff/event onto the caller's OPEN session (the loop uses it to leave assigned/received/built/walk_*/merge_* events on an agent's session). Stores one row in the session activity timeline (kind, detail, optional taskId, onBehalfOf, and a declared toSessionId link to another session in the SAME project). Counts as session activity (unlike the heartbeat), never starts a session and never reopens an ended one. Errors with a named code, nothing written: no_open_session | session_ended | session_not_found | unknown_kind | detail_too_long | to_session_not_found | to_session_other_project | task_not_found | task_ambiguous.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "assigned",
+              "received",
+              "built",
+              "walk_start",
+              "walk_pass",
+              "walk_fail",
+              "walk_unmeasured",
+              "rootcheck",
+              "merge_start",
+              "merge_skip",
+              "merge_gate_red",
+              "merged",
+              "note"
+            ],
+            "description": "Event kind (closed enum): assigned | received | built | walk_start | walk_pass | walk_fail | walk_unmeasured | rootcheck | merge_start | merge_skip | merge_gate_red | merged | note"
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "What happened, at most 500 characters"
+          },
+          "toSessionId": {
+            "type": "string",
+            "description": "Optional. Full UUID or 8+-hex short id of ANOTHER session in the same project this event is linked to (e.g. who assigned it)"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "Optional. Task id (full UUID or 8+-hex short id) the event concerns"
+          },
+          "onBehalfOf": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000000,
+            "description": "Optional. The actor the write is recorded for (renders as \"recorded by <caller> for X\")"
+          }
+        },
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "session_git_push",
+      "description": "Record the git commits an agent made during a session (what the mandrel-watcher pushes), in ONE unit of work with one op_events row: the commits, their file changes, the session's file list and totals, and the commit-to-session links. A commit with an invalid sha is skipped; a commit already stored for the project is not re-written (only linked to the session if it is not yet). Answers commitsCreated, commitsSkipped, filesCreated, linksCreated and totalCommitsProcessed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Full UUID of the session the commits belong to"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Project ID or name the commits belong to"
+          },
+          "branch": {
+            "type": "string",
+            "description": "Optional. Branch the push came from"
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sha": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "authorName": {
+                  "type": "string"
+                },
+                "authorEmail": {
+                  "type": "string"
+                },
+                "authorDate": {
+                  "type": "string"
+                },
+                "branch": {
+                  "type": "string"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "oldPath": {
+                        "type": "string"
+                      },
+                      "changeType": {
+                        "type": "string"
+                      },
+                      "linesAdded": {
+                        "type": "number"
+                      },
+                      "linesRemoved": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "description": "Commits to record: [{ sha, message?, authorName?, authorEmail?, authorDate?, branch?, files?: [{ path, oldPath?, changeType?, linesAdded?, linesRemoved? }] }]"
+          }
+        },
+        "required": [
+          "sessionId",
+          "projectId",
+          "commits"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
       "name": "session_list",
       "description": "List sessions for correlation (read-only): full session id, resolved actor, project, state, creation reason, timestamps, and context/task counts. Project-scoped by default (this connection's current project); filter by actor or open-only. Newest activity first. Use this to enumerate sessions and VERIFY which one produced a record — every context row reports its sessionId. Counts are over live (non-archived) records only and this op deliberately has no includeArchived: a session's counts are attribution of what it produced that is still findable. To see a session's archived records, pass its id with includeArchived:true to context_search / decision_search / task_list.",
       "inputSchema": {
@@ -556,9 +745,10 @@
               "reflections",
               "handoff",
               "lessons",
-              "note"
+              "note",
+              "report"
             ],
-            "description": "Context type: code, decision, error, discussion, planning, completion, milestone, reflections, handoff, lessons, note. `note` is the generic capture for anything that fits no other type — there is no \"fact\" type and it is not aliased. SERVER-SIDE GUARANTEE: a `handoff` store ALWAYS ends up tagged `ref:resume` — if you do not supply it, Mandrel APPENDS it (reported in the response as a tag note and as structuredContent.context.resumePointer.added=true). Your other tags are never dropped or reordered, and supplying it yourself changes nothing. This is what makes the NEWEST handoff resolvable by context_search({tags:[\"ref:resume\"]}), which is how boot/recall finds the live one."
+            "description": "Context type: code, decision, error, discussion, planning, completion, milestone, reflections, handoff, lessons, note, report. `note` is the generic capture for anything that fits no other type — there is no \"fact\" type and it is not aliased. SERVER-SIDE GUARANTEE: a `handoff` store ALWAYS ends up tagged `ref:resume` — if you do not supply it, Mandrel APPENDS it (reported in the response as a tag note and as structuredContent.context.resumePointer.added=true). Your other tags are never dropped or reordered, and supplying it yourself changes nothing. This is what makes the NEWEST handoff resolvable by context_search({tags:[\"ref:resume\"]}), which is how boot/recall finds the live one."
           },
           "tags": {
             "type": "array",
@@ -601,6 +791,7 @@
                         "produced_outcome",
                         "depends_on",
                         "subtask_of",
+                        "worked_on",
                         "related_to"
                       ]
                     },
@@ -812,9 +1003,10 @@
               "reflections",
               "handoff",
               "lessons",
-              "note"
+              "note",
+              "report"
             ],
-            "description": "Filter by context type (code, decision, error, discussion, planning, completion, milestone, reflections, handoff, lessons, note)"
+            "description": "Filter by context type (code, decision, error, discussion, planning, completion, milestone, reflections, handoff, lessons, note, report)"
           },
           "tags": {
             "type": "array",
@@ -1614,6 +1806,44 @@
               "tags"
             ],
             "additionalProperties": true
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "context_bulk_delete",
+      "description": "Soft-delete (archive) many contexts of ONE project in a single call (1–500 ids) — hides them from default search/recent but does NOT permanently delete them (reversible per context via context_restore). Ids in another project, already archived, or unknown are skipped; the answer reports the count archived and which ids.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contextIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 500,
+            "description": "Full context UUIDs to archive (1–500); only live contexts of the project are archived"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Project ID or name the contexts must belong to (defaults to current project)"
+          }
+        },
+        "required": [
+          "contextIds"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2590,6 +2820,7 @@
                         "produced_outcome",
                         "depends_on",
                         "subtask_of",
+                        "worked_on",
                         "related_to"
                       ]
                     },
@@ -4180,6 +4411,7 @@
                         "produced_outcome",
                         "depends_on",
                         "subtask_of",
+                        "worked_on",
                         "related_to"
                       ]
                     },
@@ -4325,10 +4557,7 @@
                             },
                             "owner": {
                               "type": "string",
-                              "enum": [
-                                "lane",
-                                "human"
-                              ]
+                              "maxLength": 64
                             },
                             "proof": {
                               "type": "string",
@@ -4398,7 +4627,9 @@
                   "type": "string"
                 },
                 "maxItems": 10
-              }
+              },
+              "build": {},
+              "verdict": {}
             },
             "additionalProperties": false,
             "description": "The punch — { doneWhen, proofKind, source?, touches?, dependsOn? }. Shallow-merged into metadata.punch (fill it in progressively across calls without erasing earlier fields). doneWhen: an array of { text, owner: \"lane\"|\"human\", proof? } clauses — proof is REQUIRED when owner is \"lane\" (a repo-relative path or test id, the artifact the critic opens); the legacy bare-string shape is only accepted before stage:\"ready\". proofKind: how it will be proven — one of test, browser, look. source: where this came from — one of form, chat, machine. touches: repo-relative paths/globs this change will edit. dependsOn: SERVER-MIRRORED from the `dependencies` argument — set it here directly without `dependencies` in the same call and the write is refused with [PUNCH_DEPENDS_ON_DIRECT]."
@@ -4944,10 +5175,7 @@
                             },
                             "owner": {
                               "type": "string",
-                              "enum": [
-                                "lane",
-                                "human"
-                              ]
+                              "maxLength": 64
                             },
                             "proof": {
                               "type": "string",
@@ -5017,7 +5245,9 @@
                   "type": "string"
                 },
                 "maxItems": 10
-              }
+              },
+              "build": {},
+              "verdict": {}
             },
             "additionalProperties": false,
             "description": "The punch — { doneWhen, proofKind, source?, touches?, dependsOn? }. Shallow-merged into metadata.punch: an omitted field is left untouched, an explicit null deletes it. doneWhen is an array of { text, owner: \"lane\"|\"human\", proof? } clauses — proof is REQUIRED when owner is \"lane\"; the legacy bare-string shape is only accepted before stage:\"ready\". touches: repo-relative paths/globs this change will edit. dependsOn is SERVER-MIRRORED from the `dependencies` argument — set it here directly without `dependencies` in the same call and the write is refused with [PUNCH_DEPENDS_ON_DIRECT]. A `metadata:{punch:{...}}` argument on this same call is folded into this SAME punch merge (never a wholesale metadata.punch replace), so an unrelated note-only edit cannot delete sibling punch sub-keys like intake/walkthrough/merge. Fill it in progressively across calls, then set stage:\"ready\" once doneWhen/proofKind are in place."
@@ -5351,10 +5581,7 @@
                             },
                             "owner": {
                               "type": "string",
-                              "enum": [
-                                "lane",
-                                "human"
-                              ]
+                              "maxLength": 64
                             },
                             "proof": {
                               "type": "string",
@@ -5424,7 +5651,9 @@
                   "type": "string"
                 },
                 "maxItems": 10
-              }
+              },
+              "build": {},
+              "verdict": {}
             },
             "additionalProperties": false,
             "description": "The punch — { doneWhen, proofKind, source?, touches? } — shallow-merged into EACH targeted task's metadata.punch (a `metadata:{punch:{...}}` argument is folded into this same merge, never a wholesale replace). This tool has no `dependencies` channel, so `punch.dependsOn` cannot be set here — it is always refused with [PUNCH_DEPENDS_ON_DIRECT]."
@@ -5821,6 +6050,256 @@
               "title"
             ],
             "additionalProperties": true
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "attachment_put",
+      "description": "Attach a file to a task: the metadata row and the bytes are written together in one transaction, with one audit event. The declared mime is checked against the bytes (images are sniffed and the detected type is stored). Max 5 MiB decoded; allowed types: png, jpeg, webp, gif, text/plain, application/json.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Task UUID the file is attached to"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Project ID or name the task belongs to (defaults to current project); the task must be in it"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "before",
+              "evidence"
+            ],
+            "default": "before",
+            "description": "What the file is — one of: before, evidence (default: before)"
+          },
+          "filename": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "File name to store (control characters are stripped; long names are truncated keeping the extension)"
+          },
+          "mime": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "Declared mime type of the file"
+          },
+          "bytes": {
+            "type": "string",
+            "maxLength": 6990508,
+            "description": "The file bytes as standard padded base64 (decoded size at most 5 MiB)"
+          }
+        },
+        "required": [
+          "taskId",
+          "filename",
+          "mime",
+          "bytes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "attachment": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "byteSize": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "taskId",
+              "kind",
+              "mime",
+              "byteSize"
+            ],
+            "additionalProperties": true
+          },
+          "bytes": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "attachment_get",
+      "description": "Read one task attachment: its metadata and its bytes (base64, in structuredContent.bytes).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "attachmentId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Attachment UUID"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Optional. Project ID or name the attachment must belong to; when given, an attachment in another project is treated as absent"
+          }
+        },
+        "required": [
+          "attachmentId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "attachment": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "byteSize": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "taskId",
+              "kind",
+              "mime",
+              "byteSize"
+            ],
+            "additionalProperties": true
+          },
+          "bytes": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "attachment_delete",
+      "description": "Delete one task attachment — the metadata row and its bytes together, in one transaction, with one audit event. The task itself is untouched.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "attachmentId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Attachment UUID"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Project ID or name the attachment belongs to (required); an attachment in another project is treated as absent"
+          }
+        },
+        "required": [
+          "attachmentId",
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "attachment": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "byteSize": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "taskId",
+              "kind",
+              "mime",
+              "byteSize"
+            ],
+            "additionalProperties": true
+          },
+          "bytes": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
           }
         },
         "required": [
@@ -6568,6 +7047,7 @@
               "produced_outcome",
               "depends_on",
               "subtask_of",
+              "worked_on",
               "related_to"
             ],
             "description": "The typed edge (see the v1 domain). Stored from→to."
@@ -6685,6 +7165,7 @@
               "produced_outcome",
               "depends_on",
               "subtask_of",
+              "worked_on",
               "related_to"
             ],
             "description": "The typed edge to remove"
@@ -6802,6 +7283,7 @@
                 "produced_outcome",
                 "depends_on",
                 "subtask_of",
+                "worked_on",
                 "related_to"
               ]
             },
@@ -6942,6 +7424,7 @@
                 "produced_outcome",
                 "depends_on",
                 "subtask_of",
+                "worked_on",
                 "related_to"
               ]
             },
@@ -7622,22 +8105,30 @@
     },
     {
       "name": "branch_open",
-      "description": "Stand on a BRANCH (positional membership — the git model). `id` is the branch SPINE: any real record — context, decision, or task (full UUID or 8+-hex short id; resolved project-scoped across all three tables, never first-match). While the branch is open, a write (context_store, decision_record, task_create) stamps a DECLARED `informs` edge (provenance auto:positional) to the spine — standing there IS membership; no TTL, no similarity gate. ONE exception, decided by the record and not by you: a context of type `handoff` is always a TRUNK record and never a branch member, whatever branch is open. Re-opening onto a different spine MOVES the position (the interrupt/switch semantic) and reports what it replaced. task_claim and a task_update to in_progress open the branch on that task automatically (work-start is the byproduct signal).",
+      "description": "Stand on a BRANCH (positional membership — the git model). Give `id`, `name`, or both. `name` is the branch's unique-per-project handle (lowercase `<prefix>-<topic>`, 2-4 hyphen-separated words; the prefix is a product prefix from a fixed list OR the current project's own name, e.g. `ridgy-auth` inside project ridgy; a refusal lists both): `name` alone opens the branch holding that name OR alias (unknown name → no write, an offer to create — UNLESS `purpose` is given: then a branch-charter CONTEXT (type planning, tag branch-charter, content `Branch charter: <name>` + the purpose) is written top-level, named and opened, no task created; `purpose` with an `id` or an already-held name writes nothing and returns an offer); `id`+`name` NAMES an unnamed spine, or RENAMES a named one (the old name stays as an alias and still opens it); a name already held by another branch writes nothing, moves nothing and returns `nameTaken` with an offer to open that branch. `id` is the branch SPINE: any real record — context, decision, or task (full UUID or 8+-hex short id; resolved project-scoped across all three tables, never first-match). While the branch is open, a write (context_store, decision_record, task_create) stamps a DECLARED `informs` edge (provenance auto:positional) to the spine — standing there IS membership; no TTL, no similarity gate. ONE exception, decided by the record and not by you: a context of type `handoff` is always a TRUNK record and never a branch member, whatever branch is open. Re-opening onto a different spine MOVES the position (the interrupt/switch semantic) and reports what it replaced. task_claim and a task_update to in_progress open the branch on that task automatically (work-start is the byproduct signal).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "id": {
             "type": "string",
-            "description": "The spine record to stand on — a context, decision, or task (full UUID or 8+-hex short id)"
+            "description": "The spine record to stand on — a context, decision, or task (full UUID or 8+-hex short id). Optional when `name` is given"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The branch name (lowercase <product>-<topic>, e.g. mandrel-branch-naming). Alone: open the branch with this name or alias. With `id`: name or rename that spine"
+          },
+          "purpose": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Start a NEW branch: with an unknown `name` (and no `id`), writes a branch-charter CONTEXT (type planning, tag branch-charter) holding this purpose, names it, and opens it — no task is created. With an `id` or an already-held name nothing is written and an offer is returned"
           },
           "projectId": {
             "type": "string",
             "description": "Project ID or name to scope short-id resolution (defaults to current project)"
           }
         },
-        "required": [
-          "id"
-        ],
+        "required": [],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -7661,6 +8152,12 @@
                     "type": "string"
                   },
                   "spineTitle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "branchName": {
                     "type": [
                       "string",
                       "null"
@@ -7780,6 +8277,12 @@
                       "null"
                     ]
                   },
+                  "branchName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "spineUrl": {
                     "type": [
                       "string",
@@ -7889,6 +8392,12 @@
                     "type": "string"
                   },
                   "spineTitle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "branchName": {
                     "type": [
                       "string",
                       "null"
@@ -8307,6 +8816,107 @@
       }
     },
     {
+      "name": "mandrel_feedback",
+      "description": "Submit a feedback item (a bug, idea or question) as the CALLING USER, in ONE unit of work with one op_events row. The row is owned by the call's principal — never by an argument. type: bug | idea | question (default bug); severity: low | medium | high (default medium); message is required and at most 5000 characters; page is truncated to 1000. Answers the stored feedback record (id, username, type, severity, message, page, created_at).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 5000,
+            "description": "The feedback text (required, non-empty, at most 5000 characters)"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "bug",
+              "idea",
+              "question"
+            ],
+            "description": "Optional. bug | idea | question (default bug)"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "description": "Optional. low | medium | high (default medium)"
+          },
+          "page": {
+            "type": "string",
+            "description": "Optional. The page or URL path the feedback is about (truncated to 1000 characters)"
+          },
+          "username": {
+            "type": "string",
+            "description": "Optional. Display label stored with the row (the caller's username); ownership is the call's principal, not this"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "branch_pin",
+      "description": "Pin or unpin a branch for the CALLING USER in one project, in ONE unit of work with one op_events row. `spineId` must be a live (not archived) top-level branch of the project — a section of another branch, an archived record or a record of another project answers outcome `not_found` and writes nothing. pinned:true (default) adds the pin: idempotent, and a NEW pin past the per-user per-project cap (MANDREL_TW_PINS_MAX, or a lower `max` the caller passes) answers outcome `limit` (with `max`) and writes nothing. pinned:false removes it: idempotent (outcome `absent` when there was none). One op serves both directions. Answers outcome (`pinned` | `unpinned` | `absent` | `not_found` | `limit`), spineId and pinned.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "spineId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Full UUID of the branch (the spine record) to pin or unpin"
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Optional. true (default) pins, false unpins"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Project ID or name the branch belongs to"
+          },
+          "max": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "description": "Optional. A LOWER pin cap for this call; it can never raise the server's cap (MANDREL_TW_PINS_MAX)"
+          }
+        },
+        "required": [
+          "spineId",
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
       "name": "thread_set",
       "description": "DEPRECATED — the active-thread anchor is retired (positional membership): use branch_open instead. This alias WARNS and delegates: thread_set({task}) → branch_open(task); thread_set({decision}) → branch_open(decision); both given → the branch opens on the TASK (a position is ONE spine) and the response says so. `replace` is accepted but inert.",
       "inputSchema": {
@@ -8353,6 +8963,12 @@
                     "type": "string"
                   },
                   "spineTitle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "branchName": {
                     "type": [
                       "string",
                       "null"
@@ -8467,6 +9083,12 @@
                       "null"
                     ]
                   },
+                  "branchName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "spineUrl": {
                     "type": [
                       "string",
@@ -8576,6 +9198,12 @@
                       "null"
                     ]
                   },
+                  "branchName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "spineUrl": {
                     "type": [
                       "string",
@@ -8671,12 +9299,16 @@
       "mandrel_help",
       "mandrel_explain",
       "mandrel_examples",
-      "mandrel_contract"
+      "mandrel_contract",
+      "mandrel_feedback"
     ],
     "Session Management": [
       "session_start",
       "session_end",
       "session_status",
+      "session_heartbeat",
+      "session_activity",
+      "session_git_push",
       "session_list",
       "session_get",
       "session_pin"
@@ -8689,7 +9321,8 @@
       "context_stats",
       "context_artifact",
       "context_delete",
-      "context_restore"
+      "context_restore",
+      "context_bulk_delete"
     ],
     "Project Management": [
       "project_list",
@@ -8725,6 +9358,9 @@
       "task_delete",
       "task_restore",
       "cancel_task",
+      "attachment_put",
+      "attachment_get",
+      "attachment_delete",
       "task_claim",
       "task_renew",
       "task_release"
@@ -8744,6 +9380,7 @@
       "branch_history",
       "branch_assign",
       "branch_unassign",
+      "branch_pin",
       "thread_set",
       "thread_current",
       "thread_clear"

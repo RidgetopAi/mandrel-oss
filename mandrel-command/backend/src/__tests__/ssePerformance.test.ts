@@ -258,7 +258,7 @@ describe('SSE Performance and Load Tests', () => {
 
       // All clients should receive heartbeat
       clients.forEach(({ mockWrite }) => {
-        expect(mockWrite).toHaveBeenCalledWith(': keep-alive\n\n');
+        expect(mockWrite).toHaveBeenCalledWith('event: heartbeat\ndata: {}\n\n');
       });
 
       // Heartbeat should execute without errors for all 100 clients

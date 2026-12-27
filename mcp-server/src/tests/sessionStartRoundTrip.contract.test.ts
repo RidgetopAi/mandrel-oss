@@ -2,9 +2,8 @@
  * Session-Start FULL Round-Trip Contract Test  (the executable fuse for Fault 3)
  *
  * Fault 2 (migration 041) made the INSERT succeed: SessionRepo.create() can write
- * session_goal / tags / ai_model. But POST /api/v2/sessions/start STILL returned
- * `data: null` because SessionAnalyticsHandler.startSession() immediately calls
- * SessionTracker.getSessionData() -> SessionRepo.getSessionData(), whose SELECT
+ * session_goal / tags / ai_model. But the read-back STILL returned
+ * null because SessionTracker.getSessionData() -> SessionRepo.getSessionData() has a SELECT
  * references MORE columns the app DB lacked (lines_added/deleted/net,
  * productivity_score, files_modified_count, activity_count, decisions_created, ...).
  * That SELECT threw, getSessionData() returned null, and the handler returned
@@ -28,7 +27,7 @@
 
 import { describe, test, expect, afterAll } from 'vitest';
 import { db } from '../config/database.js';
-import SessionAnalyticsHandler from '../handlers/sessionAnalytics.js';
+import { SessionTracker } from '../services/session/SessionTracker.js';
 
 describe('Session-start full round-trip contract (Fault 3 fuse)', () => {
   const createdSessionIds: string[] = [];
@@ -43,15 +42,15 @@ describe('Session-start full round-trip contract (Fault 3 fuse)', () => {
     await db.end();
   });
 
-  test('start returns a NON-NULL session read back from the DB (would be null on pre-042 schema)', async () => {
+  test('start then read-back returns a NON-NULL session read back from the DB (would be null on pre-042 schema)', async () => {
     const title = `roundtrip-contract-${Date.now()}`;
     const goal = 'verify read-back';
     const tags = ['smoke', 'roundtrip'];
     const aiModel = 'claude-roundtrip-test';
 
-    // Same handler the POST /api/v2/sessions/start controller invokes. Internally it
-    // calls getSessionData() and returns its result as `data`.
-    const result = await SessionAnalyticsHandler.startSession(
+    // Start through the tracker (the path the automatic flow and the session_start tool
+    // use), then read the session back through getSessionData().
+    const startedId = await SessionTracker.startSession(
       undefined,
       title,
       'full round-trip regression guard',
@@ -60,8 +59,10 @@ describe('Session-start full round-trip contract (Fault 3 fuse)', () => {
       aiModel
     );
 
-    // 1) The start call reports success.
-    expect(result.success).toBe(true);
+    // 1) The start call returns a session id.
+    expect(startedId).toBeTruthy();
+    createdSessionIds.push(startedId);
+    const result = { data: await SessionTracker.getSessionData(startedId) };
 
     // 2) THE FAULT-3 ASSERTION: data must be a populated object, not null/undefined.
     //    On the pre-042 schema getSessionData()'s SELECT throws on the missing
@@ -70,7 +71,6 @@ describe('Session-start full round-trip contract (Fault 3 fuse)', () => {
     expect(result.data).not.toBeNull();
 
     const data = result.data!;
-    if (data.session_id) createdSessionIds.push(data.session_id);
 
     // 3) The round-tripped object carries the values we sent, read BACK from the DB
     //    through getSessionData (not the raw INSERT params).

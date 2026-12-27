@@ -1,4 +1,5 @@
 import { tasksHandler } from '../handlers/tasks.js';
+import { opCall, noCurrentProjectMessage } from '../services/callerOpCall.js';
 import { projectHandler } from '../handlers/project.js';
 import { formatMcpError, rawValue } from '../utils/mcpFormatter.js';
 import { formatRecordRef } from '../config/commandUrlConfig.js';
@@ -21,6 +22,7 @@ import {
   type MintSkip,
 } from '../services/links.js';
 import { TASK_EDGE_MINT_CONFIG, TASK_EDGE_CREATED_BY } from '../config/tagEdgeConfig.js';
+import { recordWorkedOn, describeMeaningfulChanges, workedOnResponseLine, serializeWorkedOn } from '../services/workedOn.js';
 import {
   mintPositional,
   setPositionByproduct,
@@ -30,8 +32,11 @@ import {
   positionalResponseLines,
 } from '../services/positionalMint.js';
 import { db } from '../config/database.js';
-import { taskClaimService, TaskClaimFencedError } from '../services/taskClaim.js';
+import { readTaskPunchProbe, readTaskStageAndPunchProbe, readTaskStatusAndStage, readTaskTags } from '../repos/tasksRepo.js';
+import { taskClaimService, TaskClaimFencedError, claimCallOf } from '../services/taskClaim.js';
+import { TASK_UPDATE_OP_ID, CANCEL_TASK_OP_ID } from '../services/taskUpdateUow.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
+import { punchLoopOff, PunchLoopDisabledError, PUNCH_METADATA_KEY, PUNCH_RULES_CONFIG, PunchEntryStageError, evaluateClaimEntry, type EntryRuleReport } from '../config/taskStageConfig.js';
 import { ACTOR_ANONYMOUS, normalizeActor, refineActor } from '../config/actorRegistry.js';
 import { assertAgentMayCreateTask } from '../services/agentFoldInGuard.js';
 import { cap } from '../config/fieldLimits.js';
@@ -39,28 +44,69 @@ import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
 import { TASK_NOTE_LOG_KEY, TASK_DESCRIPTION_HISTORY_KEY } from '../config/taskNotes.js';
 import { assertDueAtQueryable } from '../services/taskBlockedOnCapability.js';
 import { PunchIncompleteError, PunchDependsOnDirectError } from '../services/taskPunchCompleteness.js';
+import { PunchStageRuleError } from '../config/taskStageConfig.js';
+import { PunchMergeRuleError, PunchEvidenceShapeError } from '../config/punchMergeRuleConfig.js';
+import { PunchTokenRoleError } from '../config/punchTokenRoleConfig.js';
 import { splitMetadataPunch, reconcilePunchDependsOn } from '../utils/punchMerge.js';
 import { assertClosedAtQueryable } from '../services/taskClosedAtCapability.js';
 import { readMembershipOf } from '../services/branchMembership.js';
 import type { TaskListOptions } from '../handlers/tasks.js';
 import { serializeTask } from '../services/serializers/taskSerializer.js';
-
 /**
  * Task Management Routes
  * Handles: task_create, task_list, task_update, task_details, task_bulk_update, task_progress_summary
  */
+/** Max claim events task_details returns (named, not inline). */
+const TASK_DETAILS_CLAIM_EVENT_LIMIT = 50;
+
+/** One redacted claim audit event as task_details publishes it (no claim tokens). */
+interface ClaimEventView {
+  id: string;
+  eventType: string;
+  outcome: string;
+  actor: string | null;
+  reason: string | null;
+  occurredAt: string;
+  overrodeActor: string | null;
+  overrodeExpiresAt: string | null;
+  metadata: Record<string, unknown>;
+}
+
+/** Reads + redacts a task's claim audit events. A pre-claim-table deployment yields []. */
+async function readClaimEventsView(taskId: string): Promise<ClaimEventView[]> {
+  let rows: any[];
+  try {
+    rows = await taskClaimService.listEvents(taskId, TASK_DETAILS_CLAIM_EVENT_LIMIT);
+  } catch {
+    return [];
+  }
+  return rows.map(r => {
+    const md: Record<string, unknown> = r.metadata && typeof r.metadata === 'object' ? r.metadata : {};
+    const { claimId: _c, claim_id: _c2, ...safeMeta } = md;
+    return {
+      id: String(r.id),
+      eventType: r.event_type,
+      outcome: r.outcome,
+      actor: r.actor ?? null,
+      reason: r.reason ?? null,
+      occurredAt: new Date(r.occurred_at).toISOString(),
+      overrodeActor: typeof md.overroteActor === 'string' ? md.overroteActor : null,
+      overrodeExpiresAt: r.event_type === 'force_override' && r.expires_at ? new Date(r.expires_at).toISOString() : null,
+      metadata: safeMeta,
+    };
+  });
+}
+
 class TasksRoutes {
   /**
    * Resolve project ID using connection-scoped session state
    */
-  private async resolveProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string> {
+  private async resolveProjectId(argsProjectId: string | undefined): Promise<string> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
-    if (!projectId) throw new Error('No current project set. Use project_switch to set an active project.');
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
+    if (!projectId) throw new Error(noCurrentProjectMessage());
     return projectId;
   }
   /* ═══════════════════════════════════════════════════════════════════════════════════
@@ -164,21 +210,27 @@ class TasksRoutes {
     const hint: Record<string, string> = {
       held: `Someone else holds it. Wait for the lease to expire, or pick another task.`,
       'wrong-status': `Only claimable statuses can be claimed. A completed/cancelled task is NOT re-opened by a claim.`,
-      archived: `Restore it first: task_restore(taskId="${refusal.taskId}").`,
-      'version-stale': `The task changed underneath you — re-read it (task_details) and retry.`,
-      'not-found': `Check the id with task_list.`,
-      'claim-lost': `Re-acquire it: task claim(taskId="${refusal.taskId}").`,
+      archived: `Restore it first: ${opCall('task_restore', { taskId: refusal.taskId }, `(taskId="${refusal.taskId}")`)}.`,
+      'version-stale': `The task changed underneath you — re-read it (${opCall('task_details')}) and retry.`,
+      'not-found': `Check the id with ${opCall('task_list')}.`,
+      'claim-lost': `Re-acquire it: ${opCall('task_claim', { taskId: refusal.taskId }, `(taskId="${refusal.taskId}")`)}.`,
       disabled: `Ask an operator to set MANDREL_TASK_CLAIM_ENABLED=true.`,
       'lease-out-of-bounds': `Pick a lease between ${TASK_CLAIM_CONFIG.minLeaseSeconds} and ${TASK_CLAIM_CONFIG.maxLeaseSeconds} seconds.`,
       conflict: `Transient race — retry.`,
     };
+    // an earlier change: a refused claim is an ERROR with a NAMED CODE (TASK_CLAIM_CONFIG.refusalCodes),
+    // never a normal-looking result — a caller that checks only success must not read a lost
+    // race as a win. `claimed:false` + `reason` stay for callers that already key on them.
+    const code = TASK_CLAIM_CONFIG.refusalCodes[refusal.reason] ?? TASK_CLAIM_CONFIG.refusalFallbackCode;
     return {
       content: [{
         type: 'text',
-        text: `${refusal.message}\n\n${hint[refusal.reason] ?? 'See task claim.'}`,
+        text: `[${code}] ${refusal.message}\n\n${hint[refusal.reason] ?? `See ${opCall('task_claim')}.`}`,
       }],
+      isError: true,
       structuredContent: {
-        ok: true,
+        ok: false,
+        code,
         claimed: false,
         reason: refusal.reason,
         taskId: refusal.taskId,
@@ -196,11 +248,12 @@ class TasksRoutes {
     // Reason-specific next step: "re-claim" is only actionable when nobody
     // else holds the task — telling a claim-mismatch caller to claim would just hand it a
     // typed `held` on the next call.
+    const claimCall = (extra = '', gwExtra = {}) => opCall('task_claim', { taskId: error.taskId, ...gwExtra }, `(taskId="${error.taskId}"${extra})`);
     const hint: Record<string, string> = {
-      held: `Acquire it first: task claim(taskId="${error.taskId}") — then pass the returned claimId to ${tool}. A human override is force:true (audited).`,
-      'claim-mismatch': `Someone else holds the live claim. Wait for the lease, have the holder release it (task release), or override deliberately with force:true (audited).`,
-      'claim-expired': `Your lease ran out but nobody took over. Re-claim it: task claim(taskId="${error.taskId}", allowedStatuses=["todo","in_progress"]) — then retry ${tool} with the NEW claimId.`,
-      'claim-lost': `Re-acquire it: task claim(taskId="${error.taskId}") — then retry ${tool} with the NEW claimId.`,
+      held: `Acquire it first: ${claimCall()} — then pass the returned claimId to ${opCall(tool)}. A human override is force:true (audited; under enforce only a full, non-scoped token may force).`,
+      'claim-mismatch': `Someone else holds the live claim. Wait for the lease, have the holder release it (${opCall('task_release')}), or override deliberately with force:true (audited).`,
+      'claim-expired': `Your lease ran out but nobody took over. Re-claim it: ${claimCall(', allowedStatuses=["todo","in_progress"]', { allowedStatuses: ['todo', 'in_progress'] })} — then retry ${opCall(tool)} with the NEW claimId.`,
+      'claim-lost': `Re-acquire it: ${claimCall()} — then retry ${opCall(tool)} with the NEW claimId.`,
     };
     return {
       content: [{
@@ -210,6 +263,8 @@ class TasksRoutes {
       isError: true,
       structuredContent: {
         ok: false,
+        // an earlier change: the fence's NAMED code, so a refused non-holder write (force or not) is machine-readable.
+        code: TASK_CLAIM_CONFIG.refusalCodes[error.reason] ?? TASK_CLAIM_CONFIG.refusalFallbackCode,
         claimed: false,
         reason: error.reason,
         taskId: error.taskId,
@@ -228,9 +283,31 @@ class TasksRoutes {
    */
   async handleClaim(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const resolved = await this.resolveTaskOrError('task_claim', args, projectId);
       if ('response' in resolved) return resolved.response;
+
+      // P2c: with the punch loop off on this instance a punch cannot be claimed. A punch is a
+      // task carrying a metadata.punch block (every task has a stage, so stage cannot tell);
+      // plain tasks claim as before.
+      if (punchLoopOff()) {
+        const kind = await readTaskPunchProbe(db, resolved.id, PUNCH_METADATA_KEY);
+        if (kind?.is_punch) throw new PunchLoopDisabledError('task_claim', `punch ${String(resolved.id).slice(0, 8)} cannot be claimed`);
+      }
+
+      // SIDE DOOR: task_claim goes through the same stage rules as task_update.
+      // A punch at draft would skip `ready` (and the ready-time completeness check) straight to
+      // claimed. enforce refuses before the claim UPDATE runs, so the row is untouched; observe
+      // lets the claim through and reports. A task with no punch is exempt.
+      let claimEntryRule: EntryRuleReport | undefined;
+      if (PUNCH_RULES_CONFIG.mode !== 'off') {
+        const cur = await readTaskStageAndPunchProbe(db, resolved.id, PUNCH_METADATA_KEY);
+        const report = cur?.is_punch ? evaluateClaimEntry(cur.stage) : null;
+        if (report) {
+          if (PUNCH_RULES_CONFIG.mode === 'enforce') throw new PunchEntryStageError(report);
+          claimEntryRule = report;
+        }
+      }
 
       const claimActor = this.claimActor(args, context);
       const tooLong = this.claimActorTooLong(claimActor);
@@ -243,7 +320,7 @@ class TasksRoutes {
         allowedStatuses: args.allowedStatuses,
         expectedVersion: args.expectedVersion,
         leaseSeconds: args.leaseSeconds,
-        claimId: args.claimId,
+        claimId: args.claimId, unit: claimCallOf(context),
       });
 
       if (!result.claimed) return this.claimConflictResponse(result);
@@ -253,7 +330,7 @@ class TasksRoutes {
       // separate ceremony (the D2 principle: the lapse-prone habit is deleted, not taught).
       // Never throws; surfaced below so a position move is visible, never silent.
       const claimPosition = await setPositionByproduct({
-        sessionId: context?.connectionId || 'default-session',
+        sessionId: context?.connectionId,
         projectId,
         spineId: result.taskId,
         spineType: 'task',
@@ -270,8 +347,7 @@ class TasksRoutes {
                 `Actor: ${result.actor}\n` +
                 `Status: ${result.status} | Version: ${result.version}\n` +
                 `Lease: ${result.leaseSeconds}s (expires ${result.expiresAt})\n\n` +
-                `Carry the claimId on every task_update while you hold the claim: task_update(taskId="${result.taskId}", ` +
-                `claimId="${result.claimId}", status="..."). Extend with task renew, hand it back with task release.` +
+                `Carry the claimId on every ${opCall('task_update')} while you hold the claim: ${opCall('task_update', { taskId: result.taskId, claimId: result.claimId, status: '...' }, `(taskId="${result.taskId}", claimId="${result.claimId}", status="...")`)}. Extend with ${opCall('task_renew')}, hand it back with ${opCall('task_release')}.` +
                 claimPositionLine,
         }],
         structuredContent: {
@@ -295,9 +371,15 @@ class TasksRoutes {
           // position. Structured, not only prose — a caller that reads the text line is not
           // the caller this failure mode was measured on.
           positionYielded: claimPosition.yieldedTo !== null,
+          ...(claimEntryRule ? { entryRule: claimEntryRule } : {}),
         },
       };
     } catch (error) {
+      if (error instanceof PunchEntryStageError) {
+        const resp = formatMcpError(error, 'task_claim');
+        resp.structuredContent = { ok: false, code: error.code, entry: error.report };
+        return resp;
+      }
       return formatMcpError(error as Error, 'task_claim');
     }
   }
@@ -305,7 +387,7 @@ class TasksRoutes {
   /** task_renew — extend the lease on a claim you hold. Typed `claim-lost` if you no longer do. */
   async handleRenew(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const resolved = await this.resolveTaskOrError('task_renew', args, projectId);
       if ('response' in resolved) return resolved.response;
 
@@ -313,7 +395,7 @@ class TasksRoutes {
         taskId: resolved.id,
         projectId,
         claimId: args.claimId,
-        leaseSeconds: args.leaseSeconds,
+        leaseSeconds: args.leaseSeconds, unit: claimCallOf(context),
       });
       if (!result.claimed) return this.claimConflictResponse(result);
 
@@ -344,14 +426,14 @@ class TasksRoutes {
   /** task_release — hand the claim back so the next worker can take it. */
   async handleRelease(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const resolved = await this.resolveTaskOrError('task_release', args, projectId);
       if ('response' in resolved) return resolved.response;
 
       const result = await taskClaimService.release({
         taskId: resolved.id,
         projectId,
-        claimId: args.claimId,
+        claimId: args.claimId, unit: claimCallOf(context),
       });
       if (!('released' in result)) return this.claimConflictResponse(result);
 
@@ -386,7 +468,7 @@ class TasksRoutes {
       // tenant, by default) → no-op. See services/agentFoldInGuard.ts for the rule.
       assertAgentMayCreateTask({ actor: context?.actor, tags: args.tags });
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       // SHORT-ID RESOLUTION for `dependencies`: every OTHER id-taking arg
       // (taskId on update/details/delete, task_ids on bulk) already routes through the ONE
@@ -465,9 +547,9 @@ class TasksRoutes {
         // identical to the pre-P5.5 statement; an explicit value on a pre-093 deployment is
         // a TYPED ERROR naming the migration, never a silent drop.
         { blockedOn: args.blockedOn, dueAt: args.dueAt },
-        // THE PUNCH LIST LANE (migration 101).
-        args.stage,
+        args.stage, // THE PUNCH LIST LANE (migration 101).
         finalPunch,
+        context?.call,
       );
 
       // Activity tracking is already handled in tasksHandler.createTask()
@@ -564,7 +646,7 @@ class TasksRoutes {
       // The old "NOT DONE HERE, deliberately" reasoning (the anchor prior is weak for
       // tasks) retired WITH the anchor: position is not a prior, it is a declaration.
       // mintPositional NEVER throws (the task is already persisted).
-      const positionalSessionId = context?.connectionId || 'default-session';
+      const positionalSessionId = context?.connectionId;
       const positional = await mintPositional({
         recordId: task.id,
         recordType: 'task',
@@ -595,8 +677,7 @@ class TasksRoutes {
       // PROJECT VISIBILITY: append ONE line naming the RESOLVED target
       // project (name + id8), with an extra hint when it's the DEFAULT (not switched this
       // session) — so a wrong-project write is caught the moment the model reads the result.
-      const sessionId = context?.connectionId || 'default-session';
-      const projectEcho = await buildWriteEcho(projectId, sessionId, args.projectId != null);
+      const projectEcho = await buildWriteEcho(projectId, args.projectId != null);
 
       return {
         content: [{
@@ -638,6 +719,8 @@ class TasksRoutes {
               // array (never absent) — an absent key would leave a JSON reader unable to tell
               // "no warnings" from "this build does not report them".
               tagWarnings: tagNoteLines,
+              // an earlier change: observe-mode report of a punch born at a non-entry stage.
+              ...(task.entryRule ? { entryRule: task.entryRule } : {}),
               // an earlier change: the edges this task was born with, per source, plus every ref that
               // resolved to nothing. Mirrors how context_store/decision_record report theirs.
               edgesMinted,
@@ -668,6 +751,22 @@ class TasksRoutes {
         return resp;
       }
       // THE `dependsOn` MIRROR: same structured carry as PunchIncompleteError.
+      // P2b: malformed build/verdict on create; nothing written.
+      if (error instanceof PunchTokenRoleError) {
+        const resp = formatMcpError(error, 'task_create');
+        resp.structuredContent = { ok: false, code: error.code, role: error.role, problems: error.problems };
+        return resp;
+      }
+      if (error instanceof PunchEvidenceShapeError) {
+        const resp = formatMcpError(error, 'task_create');
+        resp.structuredContent = { ok: false, code: error.code, problems: error.problems };
+        return resp;
+      }
+      if (error instanceof PunchEntryStageError) {
+        const resp = formatMcpError(error, 'task_create');
+        resp.structuredContent = { ok: false, code: error.code, entry: error.report };
+        return resp;
+      }
       if (error instanceof PunchDependsOnDirectError) {
         const resp = formatMcpError(error, 'task_create');
         resp.structuredContent = { ok: false, code: error.code };
@@ -680,9 +779,9 @@ class TasksRoutes {
   /**
    * Handle task list requests
    */
-  async handleList(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleList(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       // DEADLINE-AWARE LISTING (acceptance 3): "what is due in the next N
       // days" must be answerable through the tool, without SQL and WITHOUT the
       // blocked_on='human' precondition the briefing's waiting section imposes. Built as
@@ -756,7 +855,7 @@ class TasksRoutes {
               ? `No tasks in this window (offset ${offset}), but ${total} match this filter.\n\n` +
                 `Lower the offset (or omit it) to see them.`
               : `No tasks found for this project\n\n` +
-                `Create tasks with: task_create`
+                `Create tasks with: ${opCall('task_create')}`
           }],
           structuredContent: { ok: true, results: [], total, returned: 0, limit: args.limit ?? null, offset, hasMore },
         };
@@ -806,7 +905,7 @@ class TasksRoutes {
         ? `showing ${offset + 1}-${offset + returned} of ${total}`
         : `${total}`;
       const moreHint = hasMore
-        ? `\n\n${total - (offset + returned)} more match — page with: task_list(offset=${offset + returned}${args.limit ? `, limit=${args.limit}` : ''})`
+        ? `\n\n${total - (offset + returned)} more match — page with: ${opCall('task_list', { offset: offset + returned, ...(args.limit ? { limit: args.limit } : {}) }, `(offset=${offset + returned}${args.limit ? `, limit=${args.limit}` : ''})`)}`
         : '';
 
       return {
@@ -842,7 +941,7 @@ class TasksRoutes {
       // full UUID, SCOPED to this project (project-scoped table → a prefix can't collide
       // across projects), BEFORE we mutate. Ambiguous / unknown short ids are surfaced as
       // actionable errors and DO NOT mutate (resolution throws before the UPDATE runs).
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       let resolvedId: string;
       try {
         resolvedId = await resolveEntityId('task', args.taskId, projectId);
@@ -860,7 +959,7 @@ class TasksRoutes {
             content: [{
               type: 'text',
               text: `Task not found: ${args.taskId}\n\n` +
-                    `The id may be wrong. Use task_list to see this project's tasks and copy an ID.`
+                    `The id may be wrong. Use ${opCall('task_list')} to see this project's tasks and copy an ID.`
             }],
             isError: true,
             structuredContent: { ok: false, found: false },
@@ -924,16 +1023,16 @@ class TasksRoutes {
       // deciding here.
       const dependsOnMirrorOnly = updateSplit.punch === undefined && args.dependencies !== undefined;
 
+      // WORKED-HERE EDGES: the stored status/stage BEFORE the write, so a
+      // status/stage CHANGE (not a re-send) can be told from a no-op.
+      const workedOnBefore = await readTaskStatusAndStage(db, resolvedId);
+
       const updateResult = await tasksHandler.updateTaskStatus(
         resolvedId,
         args.status,
         args.assignedTo,
         updateSplit.metadata,
-        // LANE M-10 — this argument used to be a literal `undefined`, which made the
-        // handler's own session-activity block (getActiveSession → updateSessionActivity
-        // → recordTaskUpdated) UNREACHABLE through the tool surface: the handler could
-        // never resolve a session to touch. Thread the caller's connection, exactly as
-        // handleCreate and handleBulkUpdate already do.
+        // LANE M-10 — the caller's connection, so the handler's session-activity block is reachable (as handleCreate/handleBulkUpdate).
         context?.connectionId,
         args.priority,
         args.progress,
@@ -943,27 +1042,19 @@ class TasksRoutes {
         context?.actor,
         args.claimId,
         args.force === true,
-        // P5.5 / migration 093 — omitted leaves the SET clause unchanged; an explicit value
-        // on a pre-093 deployment is a typed error naming the migration, never a drop.
+        // migration 093 — omitted leaves the SET clause unchanged; an explicit value pre-093 is a typed error.
         { blockedOn: args.blockedOn, dueAt: args.dueAt },
-        // DEPENDENCIES, RESOLVED — short id or full UUID, project-scoped,
-        // through the SAME shared resolver handleCreate uses, BEFORE the UPDATE. Passing raw
-        // short ids into the `dependencies uuid[]` column is the exact cast-error defect an earlier task
-        // fixed on the create path; this path must not reintroduce it.
+        // DEPENDENCIES, RESOLVED (short id or UUID, project-scoped) by the resolver handleCreate uses, BEFORE the UPDATE.
         resolvedUpdateDependencies,
-        // an earlier change — the append affordance. Appends to metadata.noteLog; never touches
-        // description.
+        // append affordance: appends to metadata.noteLog; never touches description.
         { notes: args.notes },
-        // Batch-5 lane K — RE-CLASSIFY. `type` is validated at the edge against the same
-        // taskTypeEnum task_create uses; omitted leaves the SET clause unchanged. Forwarded
-        // here because a param this route does not pass is a param the handler can never
-        // write, which is the declared-but-unreachable defect this surface has now hit
-        // four times (see the DRIFT-FIX notes on task_update in middleware/validation.ts).
+        // RE-CLASSIFY: `type` validated at the edge; omitted leaves the SET clause unchanged. A param this
+        // route does not forward is one the handler can never write (see DRIFT-FIX notes in middleware/validation.ts).
         { type: args.type },
-        // THE PUNCH LIST LANE (migration 101).
-        args.stage,
+        args.stage, // THE PUNCH LIST LANE (migration 101).
         updateFinalPunch,
         dependsOnMirrorOnly,
+        context?.call ? { call: context.call, opId: TASK_UPDATE_OP_ID } : undefined,
       );
 
       // ── ADDITIVE RE-MINT ON TAG EDIT (an earlier task Q4) ──────────────────────
@@ -987,11 +1078,11 @@ class TasksRoutes {
       if (args.tags !== undefined && TASK_EDGE_MINT_CONFIG.enabled) {
         // Re-read the task so we mint from the NORMALIZED stored tags (a case-fixed tag
         // still mints its edge) — same reason decision_update uses decision.tags.
-        const stored = await db.query('SELECT tags FROM tasks WHERE id = $1', [resolvedId]);
+        const stored = await readTaskTags(db, resolvedId);
         updateTagMint = await autoMintFromTags({
           fromId: resolvedId,
           fromType: 'task',
-          tags: stored.rows[0]?.tags ?? args.tags,
+          tags: stored?.tags ?? args.tags,
           projectId,
           createdBy: TASK_EDGE_CREATED_BY.taskUpdate,
         });
@@ -1019,13 +1110,26 @@ class TasksRoutes {
         });
       }
 
+      // WORKED-HERE EDGE: a meaningful update from a declared branch mints
+      // one worked_on edge record → spine. Runs BEFORE the in_progress byproduct below so the
+      // standing it reads is the caller's own, not one this very call opened.
+      const updateWorkedOn = await recordWorkedOn({
+        recordId: resolvedId,
+        recordType: 'task',
+        projectId,
+        sessionId: context?.connectionId,
+        actor: context?.actor,
+        changes: describeMeaningfulChanges('task', workedOnBefore ?? {}, args),
+      });
+      const workedOnLine = workedOnResponseLine(updateWorkedOn);
+
       // BYPRODUCT POSITION (PHASE 1 spec item b): flipping a task to
       // in_progress is explicit work-start — the session's branch position moves to it,
       // exactly like task_claim. Never throws; surfaced in both channels below.
       let updatePosition: Awaited<ReturnType<typeof setPositionByproduct>> | null = null;
       if (args.status === 'in_progress') {
         updatePosition = await setPositionByproduct({
-          sessionId: context?.connectionId || 'default-session',
+          sessionId: context?.connectionId,
           projectId,
           spineId: resolvedId,
           spineType: 'task',
@@ -1112,7 +1216,8 @@ class TasksRoutes {
                   ? `\nEdges skipped:\n` +
                     updateSkips.map(s => `   - ${s.reason}`).join('\n')
                   : '') +
-                updatePositionLine,
+                updatePositionLine +
+                (workedOnLine ? `\n${workedOnLine}` : ''),
         }],
         structuredContent: {
           action: 'updated',
@@ -1123,6 +1228,7 @@ class TasksRoutes {
           task: serializeTask(updatedTask, { extras: { ...appliedReport, applied: Object.keys(appliedFields).filter((k) => k !== 'id') } }),
           // PHASE 1: the byproduct position an in_progress flip opened
           // (absent on other updates; null + reason when it could not be keyed).
+          positional: { workedOn: serializeWorkedOn(updateWorkedOn) },
           ...(updatePosition
             ? {
                 position: updatePosition.position
@@ -1132,6 +1238,8 @@ class TasksRoutes {
                 positionYielded: updatePosition.yieldedTo !== null,
               }
             : {}),
+          ...(updateResult.stageRule ? { stageRule: updateResult.stageRule } : {}),
+          ...(updateResult.mergeRule ? { mergeRule: updateResult.mergeRule } : {}),
           ...this.claimInertEcho(args),
         },
       };
@@ -1148,6 +1256,28 @@ class TasksRoutes {
       if (error instanceof PunchIncompleteError) {
         const resp = formatMcpError(error, 'task_update');
         resp.structuredContent = { ok: false, code: error.code, missing: error.missing };
+        return resp;
+      }
+      // P2b: enforce-mode merge refusal / malformed build-verdict; nothing written.
+      if (error instanceof PunchTokenRoleError) {
+        const resp = formatMcpError(error, 'task_update');
+        resp.structuredContent = { ok: false, code: error.code, role: error.role, problems: error.problems };
+        return resp;
+      }
+      if (error instanceof PunchMergeRuleError) {
+        const resp = formatMcpError(error, 'task_update');
+        resp.structuredContent = { ok: false, code: error.code, failures: error.failures };
+        return resp;
+      }
+      if (error instanceof PunchEvidenceShapeError) {
+        const resp = formatMcpError(error, 'task_update');
+        resp.structuredContent = { ok: false, code: error.code, problems: error.problems };
+        return resp;
+      }
+      // P2a STAGE RULES: enforce-mode refusal; nothing was written.
+      if (error instanceof PunchStageRuleError) {
+        const resp = formatMcpError(error, 'task_update');
+        resp.structuredContent = { ok: false, code: error.code, moves: error.moves };
         return resp;
       }
       // THE `dependsOn` MIRROR: same structured carry as PunchIncompleteError.
@@ -1172,7 +1302,7 @@ class TasksRoutes {
    */
   async handleBulkUpdate(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       // SHORT-ID RESOLUTION: resolve every id (full UUID or 8+-hex short
       // id) → full UUID, SCOPED to this project, BEFORE the atomic bulk update. Any
@@ -1197,7 +1327,7 @@ class TasksRoutes {
             content: [{
               type: 'text',
               text: `Bulk update aborted: task not found "${e.shortId}"\n\n` +
-                    `The id may be wrong. Use task_list to see this project's tasks; nothing was changed.`
+                    `The id may be wrong. Use ${opCall('task_list')} to see this project's tasks; nothing was changed.`
             }],
             isError: true,
             structuredContent: { ok: false, found: false },
@@ -1235,7 +1365,7 @@ class TasksRoutes {
         // THE PUNCH LIST LANE, BULK (migration 101).
         stage: args.stage,
         punch: bulkFinalPunch,
-      }, context?.connectionId, context?.actor);
+      }, context?.connectionId, context?.actor, context?.call);
 
       // RAW applied-fields object (no markup/icons) for the machine channel.
       const appliedUpdates: Record<string, any> = {};
@@ -1265,6 +1395,8 @@ class TasksRoutes {
           appliedUpdates,
           updatedTaskIds: result.updatedTaskIds,
           errors: result.errors,
+          ...(result.stageRules && result.stageRules.length > 0 ? { stageRules: result.stageRules } : {}),
+          ...(result.mergeRules && result.mergeRules.length > 0 ? { mergeRules: result.mergeRules } : {}),
           ...this.claimInertEcho(args),
         },
       };
@@ -1278,6 +1410,14 @@ class TasksRoutes {
         ? { code: err.code, missing: err.missing, rows: err.rows ?? [] }
         : err instanceof PunchDependsOnDirectError
         ? { code: err.code }
+        : err instanceof PunchStageRuleError
+        ? { code: err.code, moves: err.moves }
+        : err instanceof PunchTokenRoleError
+        ? { code: err.code, role: err.role, problems: err.problems }
+        : err instanceof PunchMergeRuleError
+        ? { code: err.code, failures: err.failures }
+        : err instanceof PunchEvidenceShapeError
+        ? { code: err.code, problems: err.problems }
         : {};
       return {
         content: [{
@@ -1298,9 +1438,9 @@ class TasksRoutes {
   /**
    * Handle task progress summary requests
    */
-  async handleProgressSummary(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleProgressSummary(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const groupBy = args.groupBy || 'phase';
 
       // RECONCILE WITH task_list: exclude archived by default so the
@@ -1368,9 +1508,9 @@ class TasksRoutes {
   /**
    * Handle task details requests
    */
-  async handleDetails(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleDetails(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       // SHORT-ID RESOLUTION: accept a full UUID or an 8+-hex short id and
       // resolve it → full UUID, SCOPED to this project so a prefix can't collide across
@@ -1393,7 +1533,7 @@ class TasksRoutes {
               text: `Task not found\n\n` +
                     `Task ID: ${args.taskId}\n` +
                     `Project: ${projectId}\n\n` +
-                    `The id may be wrong. Use task_list to see this project's tasks and copy an ID.`
+                    `The id may be wrong. Use ${opCall('task_list')} to see this project's tasks and copy an ID.`
             }],
             structuredContent: { ok: true, found: false },
           };
@@ -1413,7 +1553,7 @@ class TasksRoutes {
             text: `Task not found\n\n` +
                   `Task ID: ${args.taskId}\n` +
                   `Project: ${projectId}\n\n` +
-                  `Use task_list to see available tasks`
+                  `Use ${opCall('task_list')} to see available tasks`
           }],
           structuredContent: { ok: true, found: false },
         };
@@ -1478,6 +1618,17 @@ class TasksRoutes {
           `\nClaim ID: (withheld — the fencing token is returned only to the holder by task_claim)`
         : '';
 
+      // CLAIM AUDIT TRAIL. force_override was written by
+      // taskClaimService.recordForceOverride but never surfaced. Tokens are REDACTED
+      // (see listEvents' warning: a live token on a read surface is a bearer capability).
+      const claimEvents = await readClaimEventsView(task.id);
+      const claimEventsText = claimEvents.length > 0
+        ? `\nClaim events (newest first):` + claimEvents.map(e =>
+            `\n  ${e.occurredAt} ${e.eventType}${e.actor ? ` by ${e.actor}` : ''}` +
+            (e.eventType === 'force_override' && e.overrodeActor ? ` (overrode claim held by ${e.overrodeActor}${e.overrodeExpiresAt ? ` until ${e.overrodeExpiresAt}` : ''})` : '')
+          ).join('')
+        : '';
+
       return {
         content: [{
           type: 'text',
@@ -1489,13 +1640,14 @@ class TasksRoutes {
                 `Status: ${task.status}\n` +
                 `Priority: ${task.priority}${assignedText}${createdByText}${tagsText}${dependenciesText}${descriptionText}\n\n` +
                 `Created: ${task.createdAt.toISOString()}\n` +
-                `Updated: ${task.updatedAt.toISOString()}${startedText}${completedText}${closedText}${blockedOnText}${dueText}${membershipText}${claimText}${metadataText}`
+                `Updated: ${task.updatedAt.toISOString()}${startedText}${completedText}${closedText}${blockedOnText}${dueText}${membershipText}${claimText}${claimEventsText}${metadataText}`
         }],
         structuredContent: {
           found: true,
           // ONE SERIALIZER. Both branch carriers ride it unmerged (`branch` +
           // `branchTags`); no `claimId` (withheld at the mapTask choke point).
           task: serializeTask({ ...task, branchMembership: membership }),
+          claimEvents,
         },
       };
     } catch (error) {
@@ -1513,7 +1665,7 @@ class TasksRoutes {
    */
   async handleDelete(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       let resolvedId: string;
       try {
         resolvedId = await resolveEntityId('task', args.taskId, projectId);
@@ -1523,7 +1675,7 @@ class TasksRoutes {
         throw e;
       }
 
-      const result = await tasksHandler.archiveTask(resolvedId, projectId, args.force === true);
+      const result = await tasksHandler.archiveTask(resolvedId, projectId, args.force === true, context);
       // ATOMIC TASK CLAIM (SPEC §6.8): archiving a LIVE-CLAIMED task would
       // yank it off the board under its holder. Refuse with a distinct typed outcome —
       // reporting it as "already archived" would be a phantom success in a different costume.
@@ -1533,7 +1685,7 @@ class TasksRoutes {
             text: `Task ${result.id} is held by a live claim ('${result.claimActor ?? 'unknown'}'` +
                   (result.claimExpiresAt ? ` until ${new Date(result.claimExpiresAt).toISOString()}` : '') +
                   `) and was NOT archived.\n\n` +
-                  `Wait for the lease, have the holder release it (task release), or override with force:true (audited).` }],
+                  `Wait for the lease, have the holder release it (${opCall('task_release')}), or override with force:true (audited).` }],
           isError: true,
           structuredContent: {
             ok: false,
@@ -1548,7 +1700,7 @@ class TasksRoutes {
         return {
           content: [{ type: 'text',
             text: `Task not found: ${args.taskId}\n\n` +
-                  `Use task_list to see this project's tasks and copy an ID.` }],
+                  `Use ${opCall('task_list')} to see this project's tasks and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
@@ -1557,7 +1709,7 @@ class TasksRoutes {
       return {
         content: [{ type: 'text',
           text: `Task ${verb} (soft-delete) — ${result.id}\n` +
-                `It is hidden from task_list but NOT deleted. Restore with: task_restore(taskId="${result.id}")` }],
+                `It is hidden from ${opCall('task_list')} but NOT deleted. Restore with: ${opCall('task_restore', { taskId: String(result.id) }, `(taskId="${result.id}")`)}` }],
         structuredContent: {
           action: 'archived',
           // ONE SERIALIZER: the archived record itself (archivedAt rides it),
@@ -1578,7 +1730,7 @@ class TasksRoutes {
    */
   async handleRestore(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       let resolvedId: string;
       try {
         // includeArchived semantics live in the resolver implicitly: it matches by id
@@ -1590,12 +1742,12 @@ class TasksRoutes {
         throw e;
       }
 
-      const result = await tasksHandler.restoreTask(resolvedId, projectId);
+      const result = await tasksHandler.restoreTask(resolvedId, projectId, context);
       if (!result.found) {
         return {
           content: [{ type: 'text',
             text: `Task not found: ${args.taskId}\n\n` +
-                  `Use task_list(includeArchived:true) to see archived tasks and copy an ID.` }],
+                  `Use ${opCall('task_list', { includeArchived: true }, '(includeArchived:true)')} to see archived tasks and copy an ID.` }],
           isError: true,
           structuredContent: { ok: false, found: false },
         };
@@ -1629,7 +1781,7 @@ class TasksRoutes {
    */
   async handleCancel(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       let resolvedId: string;
       try {
         resolvedId = await resolveEntityId('task', args.taskId, projectId);
@@ -1639,27 +1791,19 @@ class TasksRoutes {
         throw e;
       }
 
-      // CLAIM FENCE: cancel_task is task_update(status='cancelled') in a
-      // convenience wrapper, so it is an OWNERSHIP write and is fenced identically. It
-      // therefore carries the same claimId/force so a holder can cancel its own work —
-      // guarding the class, not just the reported surface.
+      // CLAIM FENCE: cancel_task is task_update(status='cancelled') — an OWNERSHIP write, fenced identically (same claimId/force).
       await tasksHandler.updateTaskStatus(
-        // LANE M-10: argument 5 is `connectionId`. It was a bare positional `undefined`
-        // here — the same defect as handleUpdate's, wearing a filler's clothes. Named
-        // per-line now so the session argument cannot hide in a row of placeholders.
-        resolvedId,
-        'cancelled',
+        // LANE M-10: argument 5 is `connectionId` — named per line so the session argument cannot hide in placeholders.
+        resolvedId, 'cancelled',
         undefined, // assignedTo
         undefined, // metadata
         context?.connectionId,
-        undefined, // priority
-        undefined, // progress
-        undefined, // title
-        undefined, // description
-        undefined, // tags
+        undefined, undefined, undefined, undefined, undefined, // priority, progress, title, description, tags
         context?.actor,
         args.claimId,
-        args.force === true
+        args.force === true,
+        undefined, undefined, undefined, undefined, undefined, undefined, false, // waiting .. punch, dependsOnMirrorOnly
+        context?.call ? { call: context.call, opId: CANCEL_TASK_OP_ID } : undefined,
       );
 
       return {

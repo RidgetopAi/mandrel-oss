@@ -1,15 +1,15 @@
 {
   "name": "mandrel",
-  "version": "0.74.0",
+  "version": "0.83.62",
   "license": "MIT",
   "description": "AI Development Intelligence System - Persistent context management",
   "private": true,
   "scripts": {
-    "prepare": "git config core.hooksPath hooks || true",
+    "prepare": "git config core.hooksPath hooks || true; npm run build -w @mandrel/contracts",
     "hooks:install": "git config core.hooksPath hooks && echo 'git hooks enabled (core.hooksPath=hooks): pre-commit secret scan active'",
-    "setup": "npm run install:mcp && npm run install:command",
-    "install:mcp": "cd mcp-server && npm install",
-    "install:command": "cd mandrel-command && npm run install:all",
+    "setup": "npm install",
+    "install:mcp": "npm install",
+    "install:command": "npm install",
     "migrate": "cd mcp-server && npx tsx scripts/migrate.ts",
     "dev:mcp": "cd mcp-server && npm run dev",
     "dev:command": "cd mandrel-command && npm run dev:full",
@@ -18,22 +18,31 @@
     "test": "npm run test:mcp && npm run test:backend && npm run test:frontend",
     "test:mcp": "cd mcp-server && npx vitest run",
     "test:backend": "cd mandrel-command/backend && npx jest --runInBand --forceExit",
-    "test:frontend": "cd mandrel-command/frontend && CI=true npx react-scripts test --watchAll=false"
+    "test:frontend": "cd mandrel-command/frontend && npx vitest run",
+    "build:contracts": "npm run build -w @mandrel/contracts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "axios": "^1.11.0",
-    "bullmq": "^5.58.7",
     "cors": "^2.8.5",
     "eventsource": "^4.0.0",
     "express": "^5.1.0",
-    "ioredis": "^5.8.0",
     "node-fetch": "^3.3.2",
     "playwright": "^1.55.1",
     "typescript": "^5.9.2",
     "ws": "^8.18.3"
   },
   "devDependencies": {
-    "madge": "^8.0.0"
+    "dependency-cruiser": "17.3.10",
+    "madge": "8.0.0"
+  },
+  "workspaces": [
+    "packages/contracts",
+    "mcp-server",
+    "mandrel-command/backend",
+    "mandrel-command/frontend"
+  ],
+  "overrides": {
+    "zod": "^4.4.3"
   }
 }

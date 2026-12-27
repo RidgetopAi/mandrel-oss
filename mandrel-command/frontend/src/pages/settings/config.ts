@@ -10,6 +10,7 @@
  * honest, disabled "not yet available" affordance that NAMES the gap — never a faked
  * control, never a new backend endpoint (that's a separate task).
  */
+import { API_TOKEN_DEFAULT_ROLE, API_TOKEN_ROLES, type ApiTokenRole } from '@mandrel/contracts';
 import type { IconKey } from './icons';
 
 /** A section in the left rail. `live` drives whether the panel is wired or honest-empty. */
@@ -35,7 +36,7 @@ export const SETTINGS_CONFIG = {
  * (docs/command-settings-mock.html). `live` is grounded against the real backend
  * routes (mandrel-command/backend/src/routes/users.ts + projects.ts):
  *   • account       → PUT /users/profile, POST /users/change-password, POST /users/revoke-sessions  (LIVE)
- *   • projects      → POST /projects/:id/set-primary, POST /projects/clear-primary                  (LIVE)
+ *   • projects      → PATCH /users/preferences {defaultProjectId}                                   (LIVE)
  *   • appearance    → PATCH /users/preferences {theme}                                              (LIVE)
  *   • danger        → DELETE /projects/:id                                                          (LIVE)
  *   • identity      → runtime-managed actor mode; NO Command config endpoint                        (honest)
@@ -124,3 +125,24 @@ export const IDENTITY_REFERENCE = [
     value: 'Enforced',
   },
 ] as const;
+
+/** The create-form wording for each role, keyed by the contract's role type so a new role cannot go unworded. */
+const API_TOKEN_ROLE_WORDING: Record<ApiTokenRole, string> = {
+  full: 'Full — no role restriction',
+  worker: 'Worker — writes build evidence only',
+  critic: 'Critic — writes verdicts only',
+  read: 'Read — read-only, every write is refused',
+};
+
+/** Role scopes offered when minting an API token. Order = the contract's role order. */
+export const API_TOKEN_ROLE_OPTIONS = API_TOKEN_ROLES.map((role) => ({
+  value: role,
+  label: API_TOKEN_ROLE_WORDING[role],
+}));
+
+export { API_TOKEN_DEFAULT_ROLE };
+
+/** Per-role label shown in the token list. */
+export const API_TOKEN_ROLE_LABELS: Record<ApiTokenRole, string> = Object.fromEntries(
+  API_TOKEN_ROLES.map((role) => [role, role]),
+) as Record<ApiTokenRole, string>;

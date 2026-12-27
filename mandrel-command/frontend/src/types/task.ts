@@ -5,6 +5,7 @@
  * the generated model is stale (it lists `pending`, which the DB never uses). Grounded
  * against `backend/src/services/task.ts` (the source of truth for the enum).
  */
+import type { ActorKind, TaskStage } from '@mandrel/contracts';
 import type { TaskEntity } from '../api/generated/models/TaskEntity';
 
 /** The real task status enum stored by the backend (NOT the stale generated `pending`). */
@@ -14,16 +15,9 @@ export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'completed' | 'can
  * THE PUNCH-LIST STAGE (lane A). A second axis next to `status`:
  * where the item is in the build pipeline, draft → deployed. `null` on a LEGACY task the
  * backfill has not touched — the board derives a stage from `status` then (see
- * `pages/punch/stage.ts`), so it is never empty. Byte-identical to the backend enum.
+ * `pages/punch/stage.ts`), so it is never empty. Declared once in @mandrel/contracts.
  */
-export type TaskStage =
-  | 'draft'
-  | 'ready'
-  | 'claimed'
-  | 'verifying'
-  | 'evidence'
-  | 'merged'
-  | 'deployed';
+export type { TaskStage };
 
 /** How a punch will be proven done (the Walkthrough critic reads this later). */
 export type PunchProofKind = 'test' | 'browser' | 'look';
@@ -64,6 +58,30 @@ export interface PunchMeta {
   source?: 'form' | 'chat' | 'machine';
   /** repo-relative paths/globs the change will edit — optional. */
   touches?: string[];
+  /**
+   * PARK / ATTENTION state, stamped by the merge actor + runtime (runtime merge.config:
+   * conflictParkedKey 'mergeConflict', waitNotedKey 'waitNotedAt'). Read-only here — see
+   * `pages/punch/attention.ts`, the one place that interprets them.
+   */
+  mergeConflict?: boolean | string | { note?: string; reason?: string; message?: string } | null;
+  /** Why the punch is waiting on a human ('merge-conflict' or any free value). */
+  waitReason?: string | null;
+  /** The latest park note the actor wrote ("WAITING ON OPERATOR: …"). */
+  waitNote?: string | null;
+  /** ISO time the wait/park note was written. */
+  waitNotedAt?: string | null;
+  /** Informational: gated while main is RED. */
+  gatedUnderRedMain?: boolean | string | null;
+}
+
+/**
+ * One entry of `metadata.noteLog` — the append-only task note log (mcp-server
+ * `config/taskNotes.ts`). The merge actor and the picker write their park reasons here.
+ */
+export interface TaskNoteEntry {
+  at?: string;
+  actor?: string | null;
+  note?: string;
 }
 
 export type Task = Omit<TaskEntity, 'status'> & {
@@ -72,7 +90,7 @@ export type Task = Omit<TaskEntity, 'status'> & {
   /** Pipeline stage (lane A). Absent/`null` on a legacy row — derive, never assume. */
   stage?: TaskStage | null;
   /** The task's JSONB metadata; `punch` is the only key this client reads. */
-  metadata?: { punch?: PunchMeta; [key: string]: unknown } | null;
+  metadata?: { punch?: PunchMeta; noteLog?: TaskNoteEntry[]; [key: string]: unknown } | null;
   /**
    * SOFT-DELETE marker. `null`/absent = live; a timestamp = the task was
    * deleted — which now means ARCHIVED, matching MCP `task_delete` on the same row rather
@@ -166,7 +184,7 @@ export interface ActorOption {
   /** The canonical spelling to offer. */
   actor: string;
   /** Principal kind when the actor is first-party, else null. */
-  kind: 'human' | 'agent' | 'automation' | null;
+  kind: ActorKind | null;
   /** Live tasks in scope assigned to it (case-insensitively). */
   taskCount: number;
   /** Sessions in scope stamped with it (case-insensitively). */

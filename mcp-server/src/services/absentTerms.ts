@@ -33,8 +33,9 @@
  */
 
 import { db } from '../config/database.js';
-import { LEXICAL_TABLES, LEXICAL_SEARCH_CONFIG } from '../config/lexicalSearchConfig.js';
+import { LEXICAL_SEARCH_CONFIG } from '../config/lexicalSearchConfig.js';
 import { extractIdentifiers } from '../utils/lexicalTokens.js';
+import { buildAbsenceClauses, readNearMissWords } from '../repos/lexicalSearchRepo.js';
 import { nearMissMaxDistance } from './absentTermVeto.js';
 
 /**
@@ -53,16 +54,10 @@ export async function fetchProjectNearMissVocabulary(
   if (lexemes.length === 0) return vocab;
   const minLen = Math.min(...lexemes.map((l) => l.length - nearMissMaxDistance(l)));
   const maxLen = Math.max(...lexemes.map((l) => l.length + nearMissMaxDistance(l)));
-  // CONCURRENT, one read per table; Promise.all rejects if ANY table fails, so a partial
-  // vocabulary is never returned — the caller's veto stands and the failure is named.
-  const results = await Promise.all(LEXICAL_TABLES.map((t) => db.query(
-    `SELECT DISTINCT w AS word
-       FROM (SELECT unnest(tsvector_to_array(x.${t.tsvColumn})) AS w
-               FROM ${t.table} x
-              WHERE x.${t.projectColumn} = $1 AND x.${t.archivedColumn} IS NULL) v
-      WHERE length(w) BETWEEN $2 AND $3`,
-    [projectId, minLen, maxLen],
-  )));
+  // CONCURRENT, one read per table (repos/lexicalSearchRepo.readNearMissWords); Promise.all
+  // rejects if ANY table fails, so a partial vocabulary is never returned — the caller's veto
+  // stands and the failure is named.
+  const results = await readNearMissWords(db, projectId, minLen, maxLen);
   for (const r of results) for (const row of r.rows) vocab.add(row.word as string);
   return vocab;
 }
@@ -99,34 +94,6 @@ export interface AbsentTermsResult {
   readonly terms: readonly QueryTerm[];
   /** The subset of `terms` that occurs in ZERO non-archived records of this project. */
   readonly absent: readonly QueryTerm[];
-}
-
-/**
- * Build the "this term appears nowhere" predicate: one NOT EXISTS per table PER KIND.
- *
- * Two arms per table rather than one `CASE WHEN kind = ...` arm, deliberately: a CASE over
- * two different columns is opaque to the planner and gives up the GIN index on both, which
- * turns a term check into a sequential scan of the whole project. The kind literal inside
- * each arm lets the planner discard the irrelevant one per row.
- *
- * Enumerated from LEXICAL_TABLES so the population is the registry, not whatever tables the
- * author of this function happened to remember (C3 — name the population). Adding a fourth
- * lexical table means editing the registry and a migration; this function needs no change.
- */
-function buildAbsenceClauses(projectParam: string): string {
-  const arms: string[] = [];
-  for (const t of LEXICAL_TABLES) {
-    const scope = `x.${t.projectColumn} = ${projectParam} AND x.${t.archivedColumn} IS NULL`;
-    arms.push(
-      `NOT EXISTS (SELECT 1 FROM ${t.table} x WHERE ${scope}` +
-        ` AND term.kind = 'prose' AND x.${t.tsvColumn} @@ quote_literal(term.lexeme)::tsquery)`,
-    );
-    arms.push(
-      `NOT EXISTS (SELECT 1 FROM ${t.table} x WHERE ${scope}` +
-        ` AND term.kind = 'identifier' AND x.${t.identsColumn} @@ quote_literal(term.lexeme)::tsquery)`,
-    );
-  }
-  return arms.join('\n         AND ');
 }
 
 /**

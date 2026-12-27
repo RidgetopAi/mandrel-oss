@@ -49,15 +49,13 @@
 import type { Trust } from './trustModel.js';
 import { mapDecisionOutcome, mapTaskOutcome } from './trustModel.js';
 import { clearsMinTrust, shapeNode } from './recallThreadCore.js';
-import { readMetadataArtifactRefs, validateArtifactRef } from './artifactRef.js';
+import { readMetadataArtifactRefs, validateArtifactRef } from '../config/artifactRef.js';
 import { ARTIFACT_REF_CONFIG, type ArtifactRefConfig } from '../config/artifactRefConfig.js';
 import { THREAD_CONFIG, type ThreadConfig } from '../config/threadConfig.js';
 import type { EdgeNodeType } from '../config/edgeTypes.js';
-import {
-  CURRENT_STATE_CONFIG,
-  type CurrentStateConfig,
-  type CurrentStateGateId,
-} from '../config/currentStateConfig.js';
+import { opCallOn } from '../config/opCallForm.js';
+import { getToolSurface, type ToolSurface } from '../config/toolSurfaceConfig.js';
+import { CURRENT_STATE_CONFIG, type CurrentStateConfig, type CurrentStateGateId } from '../config/currentStateConfig.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TYPES — what goes in, what comes out
@@ -504,9 +502,9 @@ export function classifyHistoricalSubtype(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The standing boundary statement carried on every artifact head we report. */
-const ARTIFACT_HEAD_NOTE =
+const artifactHeadNote = (surface: ToolSurface): string =>
   'Mandrel stores the REFERENCE, never the artifact bytes. Any observation recorded here is ' +
-  'the writing agent CLAIM, not a verification — verify with context_artifact (fail-closed).';
+  `the writing agent CLAIM, not a verification — verify with ${opCallOn(surface, 'context_artifact')} (fail-closed).`;
 
 /**
  * Find the artifact/release HEAD across the current (non-superseded) nodes: the newest record
@@ -520,7 +518,8 @@ const ARTIFACT_HEAD_NOTE =
  */
 export function selectArtifactHead(
   nodes: CurrentStateInputNode[],
-  artifactCfg: ArtifactRefConfig = ARTIFACT_REF_CONFIG
+  artifactCfg: ArtifactRefConfig = ARTIFACT_REF_CONFIG,
+  surface: ToolSurface = getToolSurface()
 ): { head: CurrentStateArtifactHead | null; issues: string[] } {
   const issues: string[] = [];
   let head: CurrentStateArtifactHead | null = null;
@@ -558,7 +557,7 @@ export function selectArtifactHead(
         writerObservedClaim: ref.observed
           ? { sha256: ref.observed.sha256 ?? null, head: ref.observed.head ?? null }
           : null,
-        note: ARTIFACT_HEAD_NOTE,
+        note: artifactHeadNote(surface),
       };
       break;
     }
@@ -580,6 +579,7 @@ interface GateInput {
   artifactHead: CurrentStateArtifactHead | null;
   artifactIssues: string[];
   cfg: CurrentStateConfig;
+  surface?: ToolSurface;
 }
 
 /** A fired rung: why, what to do, and which record to do it to. */
@@ -678,7 +678,7 @@ const GATE_RULES: Record<CurrentStateGateId, (g: GateInput) => GateVerdict | nul
         g.artifactIssues.length > 0
           ? `Repair the unreadable artifact reference(s), then re-read the current state`
           : `Record the release artifact reference${target ? ` on ${label(target)}` : ''} ` +
-            `(context_store/task_update metadata.${ARTIFACT_REF_CONFIG.metadataKey})`,
+            `(${opCallOn(g.surface ?? getToolSurface(), 'context_store')}/${opCallOn(g.surface ?? getToolSurface(), 'task_update')} metadata.${ARTIFACT_REF_CONFIG.metadataKey})`,
       targetId: target?.id ?? null,
       targetType: target?.type ?? null,
     };
@@ -691,7 +691,7 @@ const GATE_RULES: Record<CurrentStateGateId, (g: GateInput) => GateVerdict | nul
     const first = open[0];
     return {
       gateReason: `${open.length} standing decision(s) with no recorded outcome`,
-      action: `Close the learning loop on ${label(first)} (decision_update outcomeStatus)`,
+      action: `Close the learning loop on ${label(first)} (${opCallOn(g.surface ?? getToolSurface(), 'decision_update')} outcomeStatus)`,
       targetId: first.id,
       targetType: first.type,
     };
@@ -819,7 +819,8 @@ export function projectCurrentState(
   cfg: CurrentStateConfig = CURRENT_STATE_CONFIG,
   threadCfg: ThreadConfig = THREAD_CONFIG,
   artifactCfg: ArtifactRefConfig = ARTIFACT_REF_CONFIG,
-  edges: ReadonlyArray<{ from: string; to: string; type: string }> = []
+  edges: ReadonlyArray<{ from: string; to: string; type: string }> = [],
+  surface: ToolSurface = getToolSurface()
 ): CurrentState {
   // ── CLASSIFY every node exactly once ────────────────────────────────────────
   const byDisposition = new Map<CurrentStateDisposition, CurrentStateInputNode[]>();
@@ -861,10 +862,7 @@ export function projectCurrentState(
 
   // ── ARTIFACT HEAD — scanned over the CURRENT nodes only (never a superseded head) ──
   const currentNodes = nodes.filter((n) => !n.trust.superseded);
-  const { head: artifactHead, issues: artifactIssues } = selectArtifactHead(
-    currentNodes,
-    artifactCfg
-  );
+  const { head: artifactHead, issues: artifactIssues } = selectArtifactHead(currentNodes, artifactCfg, surface);
 
   const rootInput = nodes.find((n) => n.id === anchorId) ?? null;
 
@@ -877,6 +875,7 @@ export function projectCurrentState(
     artifactHead,
     artifactIssues,
     cfg,
+    surface,
   });
 
   // ── ACCOUNTING (fail-closed): examined === listed + superseded + historical ──

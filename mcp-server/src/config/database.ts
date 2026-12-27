@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { logger } from '../utils/logger.js';
 import { guardPool } from '../utils/datastoreError.js';
-import { activeEmbedder } from './embeddingConfig.js';
+import { guardPoolScope } from '../infra/db/poolScopeGuard.js';
 
 // Get current directory for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -139,19 +139,19 @@ const dbConfig: PoolConfig = {
 // `db.connect()`. Installing it HERE — at the single construction site — is what makes the
 // leak unreachable instead of relying on ~104 catch blocks to be careful.
 // See utils/datastoreError.ts for the full rationale.
-export const db = guardPool(new Pool(dbConfig));
+//
+// POOL-INSIDE-UNIT-OF-WORK DETECTOR (W3.2 punch 5): `guardPoolScope` is applied OUTSIDE
+// `guardPool` so it sees each call first; it only counts/refuses a call made from inside an
+// open unitOfWork.run scope (infra/db/poolScopeGuard.ts). It imports only config/ and utils/,
+// so installing it here adds no import cycle.
+export const db = guardPoolScope(guardPool(new Pool(dbConfig)));
 
-// ivfflat recall fix: pgvector defaults ivfflat.probes = 1, which only
-// scans ONE index list → poor recall on the ANN vector search. Set it (config-driven, per
-// the active embedder) on EVERY pooled connection at connect time, so both store and
-// search queries — whichever connection the pool hands out — use the tuned probe count.
-db.on('connect', (client) => {
-  const probes = activeEmbedder().indexProbes;
-  // Integer from config (never user input) — safe to inline. SET can't be parameterized.
-  client.query(`SET ivfflat.probes = ${probes}`).catch((err) => {
-    logger.warn(`⚠️  Failed to set ivfflat.probes=${probes} on new connection`, { metadata: { err: (err as Error).message } });
-  });
-});
+// ivfflat.probes is deliberately NOT set here (W1.7b). The old pool
+// 'connect' hook ran a session-level, un-awaited `SET ivfflat.probes` on every pooled
+// connection: a query could race ahead of it, a failure only logged, and it is lost behind a
+// transaction-mode pooler. An ANN query now sets `SET LOCAL ivfflat.probes` inside its OWN
+// transaction through infra/db/annSearch.ts (withAnnSearchTransaction) — a fresh pooled
+// connection that never entered that helper carries the server default.
 
 // Log database connection details on startup
 logger.info(`🗄️  Database Configuration:`);
@@ -221,7 +221,3 @@ export async function closeDatabase(): Promise<void> {
     logger.error('❌ Error closing database', error as Error);
   }
 }
-
-// Handle graceful shutdown
-process.on('SIGINT', closeDatabase);
-process.on('SIGTERM', closeDatabase);

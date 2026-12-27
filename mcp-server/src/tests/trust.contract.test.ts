@@ -30,7 +30,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { trustForRecord } from '../services/trust.js';
 
@@ -245,7 +245,7 @@ describe('trust model (T2b) — surfaced default-on in recall', () => {
       rationale: 'r', impactLevel: 'high',
     });
     const newId = newResp.structuredContent.decision.id;
-    await viaTool('decision_update', { decisionId: newId, supersededBy: oldId, status: 'superseded' });
+    await viaTool('decision_update', { decisionId: oldId, supersededBy: newId, status: 'superseded' });
 
     const search = await viaTool('decision_search', { query: 'the superseded-but-successful decision' });
     const row = search.structuredContent.results.find((r: any) => r.id === oldId);

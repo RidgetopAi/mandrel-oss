@@ -34,6 +34,7 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 import {
   POSITION_AGE_NOTICE_ENV,
   POSITION_AGE_NOTICE_HOURS_DEFAULT,
@@ -46,7 +47,7 @@ const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';

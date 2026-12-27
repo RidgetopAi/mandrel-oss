@@ -1,8 +1,8 @@
 /**
  * projectHeaders — the AMBIENT fallback ladder (an earlier epic §A2).
  *
- * The axios interceptor (services/api.ts) and the generated-client header resolver
- * (api/client.ts) BOTH delegate here, so this one suite guards the rule for both.
+ * The axios interceptor (services/api.ts) delegates here, so this one suite
+ * guards the rule.
  *
  * ── THE PROPERTY UNDER TEST ──────────────────────────────────────────────────────────
  * Not "does it return the stored id". The property is:
@@ -30,7 +30,7 @@ const VALID_ID = 'c875b2af-9020-41b7-9595-d70221603464';
 const OTHER_ID = 'aaaaaaaa-1111-4111-8111-111111111111';
 const THIRD_ID = 'bbbbbbbb-2222-4222-8222-222222222222';
 
-const setPrimary = (id: string) =>
+const setSelected = (id: string) =>
   localStorage.setItem('aidis_selected_project', JSON.stringify({ id, name: 'x' }));
 const setLegacy = (id: string) =>
   localStorage.setItem('aidis_current_project', JSON.stringify({ id }));
@@ -44,12 +44,12 @@ beforeEach(() => {
 
 describe('resolveProjectHeader — rung 1 (the ambient project key)', () => {
   test('returns a VALID stored UUID', () => {
-    setPrimary(VALID_ID);
+    setSelected(VALID_ID);
     expect(resolveProjectHeader()).toBe(VALID_ID);
   });
 
   test('rung 1 WINS over every rung below it', () => {
-    setPrimary(VALID_ID);
+    setSelected(VALID_ID);
     setLegacy(OTHER_ID);
     setSettingsCache(THIRD_ID);
     rememberAmbientProject(THIRD_ID);
@@ -84,7 +84,7 @@ describe('resolveProjectHeader — the corrupt-value self-heal no longer goes un
   });
 
   test('the UNASSIGNED sentinel is never attached, and falls through', () => {
-    setPrimary('00000000-0000-0000-0000-000000000000');
+    setSelected('00000000-0000-0000-0000-000000000000');
     setSettingsCache(THIRD_ID);
     expect(resolveProjectHeader()).toBe(THIRD_ID);
   });

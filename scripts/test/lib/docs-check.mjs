@@ -46,14 +46,21 @@ function anchorsOf(file) {
   return out;
 }
 
-const docs = walk(path.join(root, 'docs'));
+// In mandrel (the private source tree, recognised by the public manual docs/manual/index.md being absent) only
+// the docs the exporter ships from here are checked; the manual chapters, README and the rest of docs/
+// are OSS-owned or private, and are checked by this same script in the public tree.
+const PRIVATE_SOURCE = !fs.existsSync(path.join(root, 'docs/manual/index.md'));
+const SHIPPED_FROM_HERE = ['docs/loop/', 'docs/reference/'];
+const docs = walk(path.join(root, 'docs')).filter((f) => !PRIVATE_SOURCE || SHIPPED_FROM_HERE.some((d) => rel(f).startsWith(d)));
 const readme = path.join(root, 'README.md');
-const linkChecked = fs.existsSync(readme) ? [readme, ...docs] : docs;
+const linkChecked = !PRIVATE_SOURCE && fs.existsSync(readme) ? [readme, ...docs] : docs;
 
 // 1. chapters + README link
+if (!PRIVATE_SOURCE) {
 for (const c of CHAPTERS) if (!fs.existsSync(path.join(root, 'docs/manual', `${c}.md`))) fail(`docs/manual/${c}.md is missing`);
 if (!fs.existsSync(readme) || !/\]\(docs\/manual\/index\.md\)/.test(fs.readFileSync(readme, 'utf8'))) fail('README.md does not link docs/manual/index.md');
 if (!fs.existsSync(readme) || !/git clone https:\/\/github\.com\/[A-Za-z0-9-]+\/mandrel-oss\.git/.test(fs.readFileSync(readme, 'utf8'))) fail('README.md clone command does not name the mandrel-oss repository');
+}
 
 // 2. links
 for (const file of linkChecked) {

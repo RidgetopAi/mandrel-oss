@@ -158,7 +158,7 @@ async function main(): Promise<void> {
   // The operator's EXPLICIT choice of an existing dashboard row to link (its username). Needed
   // when the email matches no admin, several rows, or a non-admin row (services/dashboardOwner.ts).
   const linkUsername = (process.env.MANDREL_OAUTH_SEED_DASHBOARD_LINK_USERNAME ?? '').trim() || undefined; // env-read: MANDREL_OAUTH_SEED_DASHBOARD_LINK_USERNAME
-  // The operator's EXPLICIT choice of the existing dashboard row by admin_users.id. REQUIRED
+  // The operator's EXPLICIT choice of the existing dashboard row by principals.id. REQUIRED
   // when more than one admin row exists (an email match is not trusted then).
   const linkAdminId = (process.env.MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID ?? '').trim() || undefined; // env-read: MANDREL_OAUTH_SEED_DASHBOARD_LINK_ADMIN_ID
 

@@ -11,7 +11,7 @@
  * tell "this altitude carries no bodies" from "this record has an empty one". Omit `body`
  * entirely to emit the full stored content (the write echoes).
  */
-import type { ContextEntry } from '../../handlers/context.js';
+import type { ContextEntry } from '../../types/context.js';
 import type { ProjectedBody } from '../altitudeProjection.js';
 import { recordUrl } from '../../config/commandUrlConfig.js';
 import { markSerialized, toIso } from './recordSerializer.js';

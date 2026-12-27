@@ -184,7 +184,7 @@ describeDb('Archived tasks never move a rendered count', () => {
     const username = `archcount_${userId.slice(0, 8)}`;
     const password = 'ProbePassw0rd!c987f00d';
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'admin', true, false)`,
       [userId, username, `${username}@example.com`, await AuthService.hashPassword(password)],
     );
@@ -199,7 +199,7 @@ describeDb('Archived tasks never move a rendered count', () => {
     }
     await db.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [userId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [userId]);
     await db.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [
       [boardProjectId, sessionProjectId],
     ]);

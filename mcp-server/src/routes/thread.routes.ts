@@ -22,12 +22,13 @@
 import { formatMcpError } from '../utils/mcpFormatter.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import type { RouteContext } from './index.js';
+import { opCall } from '../services/callerOpCall.js';
 import { branchRoutes } from './branch.routes.js';
 
 /** Prepend the deprecation warning to a delegated response's text channel. */
-function withDeprecationWarning(response: McpResponse, oldTool: string, newForm: string): McpResponse {
+function withDeprecationWarning(response: McpResponse, oldTool: string, newForm: string, note = ''): McpResponse {
   const warning =
-    `⚠️  DEPRECATED: ${oldTool} is retired — use ${newForm} (positional membership, ` +
+    `⚠️  DEPRECATED: ${oldTool} is retired — use ${newForm}${note} (positional membership, ` +
     `an earlier decision). Delegated for you this time.`;
   const content = [{ type: 'text' as const, text: warning }, ...(response.content ?? [])];
   return {
@@ -36,7 +37,7 @@ function withDeprecationWarning(response: McpResponse, oldTool: string, newForm:
     structuredContent: {
       ...(response.structuredContent ?? {}),
       deprecated: true,
-      replacement: newForm,
+      replacement: `${newForm}${note}`,
     },
   };
 }
@@ -63,25 +64,27 @@ class ThreadRoutes {
             type: 'text',
             text:
               '❌ thread_set (DEPRECATED) requires at least one of `task` or `decision`.\n\n' +
-              '💡 Use branch_open(id) instead — the spine may be a context, decision, or task.',
+              `💡 Use ${opCall('branch_open', { id: 'id' }, '(id)')} instead — the spine may be a context, decision, or task.`,
           }],
           isError: true,
-          structuredContent: { ok: false, action: 'rejected', deprecated: true, replacement: 'branch_open' },
+          structuredContent: { ok: false, action: 'rejected', deprecated: true, replacement: opCall('branch_open') },
         };
       }
 
       const spineId = task ?? decision!;
       const delegated = await branchRoutes.handleOpen(
         { id: spineId, projectId: args.projectId },
-        context
+        context,
+        'thread_set'
       );
       const note =
         (task && decision
           ? ` (both task and decision were given — a position is ONE spine, so the branch opened on the TASK; ` +
-            `open the decision explicitly with branch_open ${String(decision).substring(0, 8)} if that was the intent)`
+            `open the decision explicitly with ${opCall('branch_open', { id: String(decision).substring(0, 8) }, ` ${String(decision).substring(0, 8)}`)} if that was the intent)`
           : '') +
         (replaceRequested ? ' (replace is inert — a position is always a whole replacement)' : '');
-      return withDeprecationWarning(delegated, 'thread_set', `branch_open(${spineId.substring(0, 8)})${note}`);
+      const spine8 = spineId.substring(0, 8);
+      return withDeprecationWarning(delegated, 'thread_set', opCall('branch_open', { id: spine8 }, `(${spine8})`), note);
     } catch (error) {
       return formatMcpError(error as Error, 'thread_set');
     }
@@ -91,7 +94,7 @@ class ThreadRoutes {
   async handleCurrent(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
       const delegated = await branchRoutes.handleCurrent(args, context);
-      return withDeprecationWarning(delegated, 'thread_current', 'branch_current');
+      return withDeprecationWarning(delegated, 'thread_current', opCall('branch_current'));
     } catch (error) {
       return formatMcpError(error as Error, 'thread_current');
     }
@@ -100,8 +103,8 @@ class ThreadRoutes {
   /** thread_clear — DEPRECATED alias for branch_close. */
   async handleClear(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const delegated = await branchRoutes.handleClose(args, context);
-      return withDeprecationWarning(delegated, 'thread_clear', 'branch_close');
+      const delegated = await branchRoutes.handleClose(args, context, 'thread_clear');
+      return withDeprecationWarning(delegated, 'thread_clear', opCall('branch_close'));
     } catch (error) {
       return formatMcpError(error as Error, 'thread_clear');
     }

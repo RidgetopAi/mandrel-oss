@@ -19,62 +19,44 @@
  */
 
 import { db } from '../config/database.js';
+import { readProjectIdByIdentifier } from '../repos/projectsRepo.js';
+import { insertContextRow } from '../services/contextStoreUow.js';
+import { runArchiveWrite, archiveCallOf, type ArchiveRouteContext } from '../services/archiveUow.js';
+import { runContextUpdateWrite, editedFieldsOf } from '../services/contextUpdateUow.js';
+import { archiveContextRow, probeContextArchived, restoreContextRow } from '../repos/contextsRepo.js';
+import {
+  readRecentEmbeddedVectors, readHierarchicalFlag, recencySearchHead, balancedSearchHead,
+  baselineSearchHead, countContextsByFilter, readSessionIdExists, readRecentContexts,
+  readStatsTotal, readStatsByType, readStatsRecent, readStatsEmbedded, readContextByIdInProject,
+  updateContextRow, stampContentHash, writeReembedding,
+} from '../repos/contextReadsRepo.js';
+import { edgeMintsFor, type StoreEdgeRequest } from '../services/contextStoreEdges.js';
+import type { CallContext } from '../identity/callContext.js';
 import { embeddingService } from '../services/embedding.js';
 import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
 import { onEmbedFailure } from '../services/embedResilience.js';
-import {
-  buildSearchMatchPredicate,
-  extractIdTokens,
-  type SearchMatchClause,
-} from '../utils/idResolver.js';
+import { buildSearchMatchPredicate, extractIdTokens, type SearchMatchClause } from '../utils/idResolver.js';
 import { SEARCH_ID_MATCH_SCORE_BOOST } from '../config/searchConfig.js';
 import type { ContextType } from '../config/contextTypes.js';
+import type { ContextEntry } from '../types/context.js';
+import { extractContextTitle, buildContextEmbeddingText } from '../services/embedding/contextEmbeddingText.js';
 import { RANK_WEIGHTS, buildCombinedScoreSql } from '../config/rankingConfig.js';
 
-/**
- * Extract a title from context content (markdown header / bold / short first line /
- * first 50 chars). Module-level so the store path, the edit re-embed path, AND the
- * gemma backfill all build the SAME embedding text — one source, no drift.
- */
-export function extractContextTitle(content: string): string {
-  const trimmed = content.trim();
-  const markdownTitleMatch = trimmed.match(/^#{1,6}\s*(.+)|^\*\*(.+?)\*\*/);
-  if (markdownTitleMatch) {
-    return markdownTitleMatch[1] || markdownTitleMatch[2];
-  }
-  const firstLine = trimmed.split('\n')[0];
-  if (firstLine && firstLine.length <= 100 && firstLine.length >= 10) {
-    if (!/[.!?]$/.test(firstLine) || /[:-]$/.test(firstLine)) {
-      return firstLine;
-    }
-  }
-  return trimmed.substring(0, 50).replace(/\s+$/, '');
-}
-
-/**
- * Build the hybrid embedding text for a context, EXACTLY as context_store does
- * (Type + Tags + title + first 1000 chars). Shared by store, edit-re-embed, and backfill.
- */
-export function buildContextEmbeddingText(contextType: string, tags: string[], content: string): string {
-  return [
-    `Type: ${contextType}`,
-    tags.length ? `Tags: ${tags.join(', ')}` : '',
-    extractContextTitle(content),
-    content.substring(0, 1000),
-  ].filter(Boolean).join('\n');
-}
+export { extractContextTitle, buildContextEmbeddingText };
 import { dimensionalityReductionService } from '../services/dimensionality-reduction.js';
 import { projectHandler } from './project.js';
+import { noCurrentProjectMessage } from '../services/callerOpCall.js';
 import { logContextEvent, logHierarchicalMemorySearch } from '../middleware/eventLogger.js';
 import { logger } from '../utils/logger.js';
 import { recordWriteWithoutSession } from '../utils/sessionObservability.js';
 import { isValidUuid } from '../utils/uuid.js';
 import { validateAndNormalizeTags } from '../utils/threadingTags.js';
-import { ensureResumePointer, type ResumePointerReport } from '../services/handoffResumePointer.js';
+import { ensureResumePointer } from '../services/handoffResumePointer.js';
 import { metadataMergeSql } from '../utils/metadataMerge.js';
-import { applyCarriedFields, type CarriedFieldsReport } from '../services/handoffCarriedFields.js';
+import { applyCarriedFields } from '../services/handoffCarriedFields.js';
 import { triggerBeliefAdjudication } from '../services/belief/beliefHook.js';
 import { persistDeclaredLimbsForRow } from '../services/declaredLimbsStore.js';
+import { hashEmbedText } from '../services/contextEmbedHash.js';
 
 export interface StoreContextRequest {
   projectId?: string;
@@ -85,6 +67,9 @@ export interface StoreContextRequest {
    * the cross-connection attribution leak.
    */
   connectionId?: string;
+  actor?: string; // keys the session lookup when the call has no connection id
+  /** The transport's CallContext (W3.2 punch 13): names who stored it in the op_events row. */
+  call?: CallContext;
   type: ContextType;
   content: string;
   tags?: string[];
@@ -104,41 +89,10 @@ export interface StoreContextRequest {
    * truth rather than the author's snapshot.
    */
   spine?: string;
+  edgeMints?: StoreEdgeRequest; // tag and link edges minted inside the store's unit of work
 }
 
-export interface ContextEntry {
-  id: string;
-  projectId: string;
-  sessionId: string | null;
-  contextType: string;
-  content: string;
-  createdAt: Date;
-  relevanceScore: number;
-  tags: string[];
-  metadata: Record<string, any>;
-  /** SOFT-DELETE stamp; absent when the projection did not select it. */
-  archivedAt?: Date | null;
-  embedding?: number[];
-  /**
-   * Non-fatal warnings produced while storing — currently ref-grammar normalization
-   * notes (e.g. a malformed `ref:` tag that was normalized or could not be fixed).
-   * Empty/absent on a clean store. The route surfaces these to the caller.
-   */
-  warnings?: string[];
-  /**
-   * RESUME POINTER: what the handoff resume-pointer layer did for this
-   * write — `null` for every non-handoff type, `{added:false}` when the caller already
-   * supplied `ref:resume`, `{added:true}` when the SERVER appended it. Reported so a
-   * caller can always tell "I passed this" from "Mandrel added this".
-   */
-  resumePointer?: ResumePointerReport | null;
-  /**
-   * CARRIED FIELDS (P5.4): what the mode/spine layer did for this write. `null` when the
-   * caller supplied neither field (and for every non-handoff type), so a machine reader
-   * can tell "nothing was declared" from "something was declared and normalized".
-   */
-  carriedFields?: CarriedFieldsReport | null;
-}
+export type { ContextEntry };
 
 /**
  * ONE mapping from a `contexts` row to the read model. The route's by-id and
@@ -377,7 +331,7 @@ class ContextHandler {
 
       // Get or create project/session
       const projectId = await this.ensureProjectId(request.projectId);
-      const sessionId = await this.ensureSessionId(request.sessionId, projectId, request.connectionId);
+      const sessionId = await this.ensureSessionId(request.sessionId, projectId, request.connectionId, request.actor ?? request.call?.actor);
       // Observability (Phase 5, F3): this action tool is about to write with NO session
       // attributed (session_id NULL) — make the attribution loss a visible counter, not just a warn.
       if (!sessionId) recordWriteWithoutSession('context_store');
@@ -385,6 +339,7 @@ class ContextHandler {
       // Create hybrid embedding text combining title, tags, type, and content
       const extractedTitle = this.extractTitle(request.content);
       const embeddingText = buildContextEmbeddingText(request.type, normalizedTags, request.content);
+      const embedHash = hashEmbedText(embeddingText);
 
       // Generate hybrid embedding.
       // DEGRADE + PERSIST + ALERT (unified resilience, site C — the critical
@@ -411,22 +366,6 @@ class ContextHandler {
         onEmbedFailure({ table: 'contexts', op: 'create', error: embedError });
       }
 
-      // Prepare context data
-      const contextData = {
-        project_id: projectId,
-        session_id: sessionId,
-        context_type: request.type,
-        content: request.content.trim(),
-        // NULL when the embedder failed (degraded persist); JSON vector otherwise.
-        embedding: embeddingVector ? JSON.stringify(embeddingVector) : null, // PostgreSQL vector format
-        relevance_score: request.relevanceScore || 5.0,
-        tags: normalizedTags,
-        // The carried-fields layer's metadata — the caller's object with the reserved
-        // `handoff` namespace merged in (identical to `request.metadata` when no
-        // mode/spine was supplied, and on every non-handoff type).
-        metadata: JSON.stringify(carried.metadata || {})
-      };
-
       // Generate 3D coordinates for the vector. Null-safe: with no embedding (degraded
       // persist) there is nothing to project, so we keep the (0,0,0) default and skip the
       // work entirely — the self-heal re-embed does not backfill coords, but the row is
@@ -435,14 +374,7 @@ class ContextHandler {
       if (embeddingVector) {
         try {
           // Get existing vectors for context-aware mapping
-          const existingVectorsResult = await db.query(
-            `SELECT ${activeEmbeddingColumn()} AS embedding, vector_x, vector_y, vector_z
-             FROM contexts
-             WHERE project_id = $1 AND vector_x IS NOT NULL AND ${activeEmbeddingColumn()} IS NOT NULL
-             ORDER BY created_at DESC
-             LIMIT 100`,
-            [projectId]
-          );
+          const existingVectorsResult = await readRecentEmbeddedVectors(db, projectId);
 
           if (existingVectorsResult.rows.length > 0) {
             const referenceVectors = existingVectorsResult.rows.map(r =>
@@ -466,40 +398,26 @@ class ContextHandler {
         }
       }
 
-      // Insert into database
-      const sqlQuery = `
-        INSERT INTO contexts (
-          project_id, session_id, context_type, content,
-          ${activeEmbeddingColumn()}, relevance_score, tags, metadata,
-          vector_x, vector_y, vector_z, mapping_method, mapped_at
-        ) VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)
-        RETURNING id, created_at, content, tags
-      `;
-      
-      const sqlParams = [
-        contextData.project_id,
-        contextData.session_id,
-        contextData.context_type,
-        contextData.content,
+      // Insert (statement in repos/contextsRepo; the op_events row, always strict, in services/contextStoreUow).
+      const result = await insertContextRow(request.call, {
+        projectId: projectId,
+        sessionId: sessionId,
+        contextType: request.type,
+        content: request.content.trim(),
         // NULL when the embedder failed — Postgres stores NULL for `$5::vector`, so the row
         // persists un-embedded (degraded) rather than the write being lost.
-        embeddingVector ? `[${embeddingVector.join(',')}]` : null, // Convert to PostgreSQL vector format
-        contextData.relevance_score,
-        contextData.tags,
-        contextData.metadata,
-        vectorCoords.x,
-        vectorCoords.y,
-        vectorCoords.z,
-        'umap'
-      ];
-
-      if (process.env.AIDIS_DETAILED_LOGGING === 'true') {
-        logger.info(`🔍 DEBUG: Executing SQL query with parameters:`);
-        logger.info(`🔍 DEBUG: SQL: ${sqlQuery.replace(/\s+/g, ' ').trim()}`);
-        logger.info(`🔍 DEBUG: Param $3 (context_type): "${sqlParams[2]}" (${typeof sqlParams[2]})`);
-      }
-      
-      const result = await db.query(sqlQuery, sqlParams);
+        embeddingVector: embeddingVector ? `[${embeddingVector.join(',')}]` : null, // Convert to PostgreSQL vector format
+        relevanceScore: request.relevanceScore || 5.0,
+        tags: normalizedTags,
+        metadataJson: JSON.stringify(carried.metadata || {}),
+        vectorX: vectorCoords.x,
+        vectorY: vectorCoords.y,
+        vectorZ: vectorCoords.z,
+        // STALENESS FACTS: content_hash always; embedded_hash only when a vector
+        // was actually written in this same INSERT (degraded persist => NULL => stale).
+        contentHash: embedHash,
+        embeddedHash: embeddingVector ? embedHash : null
+      }, edgeMintsFor(request.edgeMints, normalizedTags, projectId));
 
       // DECLARED LIMBS: materialise the limbs this record declares, from the
       // row as WRITTEN (not from the request), so the stored set always describes the row that
@@ -529,16 +447,14 @@ class ContextHandler {
         // Honest per-write report of the resume-pointer layer (null on non-handoffs).
         resumePointer,
         // Honest per-write report of the carried-fields layer (null when none supplied).
-        carriedFields
+        carriedFields,
+        edgeMints: result.afterInsert
       };
 
       if (process.env.AIDIS_DETAILED_LOGGING === 'true') {
         logger.info(`✅ Context stored successfully! ID: ${storedContext.id}`);
-        logger.info(
-          embeddingVector
-            ? `🔍 Embedding: ${embeddingDims}D vector (${embeddingModel})`
-            : `🔍 Embedding: NONE (degraded persist — self-heal worker will re-embed)`
-        );
+        logger.info(embeddingVector ? `🔍 Embedding: ${embeddingDims}D vector (${embeddingModel})`
+          : `🔍 Embedding: NONE (degraded persist — self-heal worker will re-embed)`);
         logger.info(`🏷️  Tags: [${storedContext.tags.join(', ')}]`);
       }
       
@@ -587,10 +503,7 @@ class ContextHandler {
     if (!projectId) return false;
 
     try {
-      const result = await db.query(
-        `SELECT metadata->>'hierarchical_memory_enabled' as enabled FROM projects WHERE id = $1`,
-        [projectId]
-      );
+      const result = await readHierarchicalFlag(db, projectId);
       const flagValue = result.rows[0]?.enabled;
       
       // Default to enabled unless explicitly set to 'false'
@@ -732,19 +645,11 @@ class ContextHandler {
         // the historical 0.05/0.90/0.025/0.025 @ 7-day half-life exactly).
         const w = RANK_WEIGHTS.recency;
         const REC_EXPR = recExprFor(w.halfLifeDays);
-        sql = `
-          SELECT
-            id, project_id, session_id, context_type, content,
-            created_at, relevance_score, tags, metadata,
-            ${SIM_EXPR} as similarity,
-            ${REC_EXPR} as recency_score,
-            ${IMP_EXPR} as importance_score,
-            ${TYPE_WEIGHT_CASE} as type_weight,
-            ${withIdBoost(buildCombinedScoreSql(w, SIM_EXPR, REC_EXPR, IMP_EXPR, TYPE_WEIGHT_CASE))} as combined_score
-          FROM contexts
-          WHERE ${idTag.gateClause}
-            AND created_at > NOW() - INTERVAL '60 days'
-        `;
+        sql = recencySearchHead({
+          simExpr: SIM_EXPR, recExpr: REC_EXPR, impExpr: IMP_EXPR, typeWeightCase: TYPE_WEIGHT_CASE,
+          combinedExpr: withIdBoost(buildCombinedScoreSql(w, SIM_EXPR, REC_EXPR, IMP_EXPR, TYPE_WEIGHT_CASE)),
+          baselineSimExpr: '', gateClause: idTag.gateClause,
+        });
       } else if (hierarchicalEnabled) {
         // Balanced: vector similarity + recency + importance + context type weights.
         // Instance #43: 30-day half-life. Blend weights/half-life from RANK_WEIGHTS.balanced.
@@ -755,31 +660,20 @@ class ContextHandler {
         // ranking from it and disagreed with the handler. The weights still sum to 1.0.)
         const w = RANK_WEIGHTS.balanced;
         const REC_EXPR = recExprFor(w.halfLifeDays);
-        sql = `
-          SELECT
-            id, project_id, session_id, context_type, content,
-            created_at, relevance_score, tags, metadata,
-            ${SIM_EXPR} as similarity,
-            ${REC_EXPR} as recency_score,
-            ${IMP_EXPR} as importance_score,
-            ${TYPE_WEIGHT_CASE} as type_weight,
-            ${withIdBoost(buildCombinedScoreSql(w, SIM_EXPR, REC_EXPR, IMP_EXPR, TYPE_WEIGHT_CASE))} as combined_score
-          FROM contexts
-          WHERE ${idTag.gateClause}
-        `;
+        sql = balancedSearchHead({
+          simExpr: SIM_EXPR, recExpr: REC_EXPR, impExpr: IMP_EXPR, typeWeightCase: TYPE_WEIGHT_CASE,
+          combinedExpr: withIdBoost(buildCombinedScoreSql(w, SIM_EXPR, REC_EXPR, IMP_EXPR, TYPE_WEIGHT_CASE)),
+          baselineSimExpr: '', gateClause: idTag.gateClause,
+        });
       } else {
         // Baseline: vector similarity only. `similarity` IS the sort key on this branch
         // (there is no combined_score), so the id boost is folded into IT — unlike the
         // hierarchical branches above, where `similarity` stays the RAW vector signal for
         // display and the boost belongs on the combined_score sort key.
-        sql = `
-          SELECT
-            id, project_id, session_id, context_type, content,
-            created_at, relevance_score, tags, metadata,
-            ${withIdBoost(SIM_EXPR)} as similarity
-          FROM contexts
-          WHERE ${idTag.gateClause}
-        `;
+        sql = baselineSearchHead({
+          simExpr: '', recExpr: '', impExpr: '', typeWeightCase: '', combinedExpr: '',
+          baselineSimExpr: withIdBoost(SIM_EXPR), gateClause: idTag.gateClause,
+        });
       }
 
       const params: any[] = [`[${queryEmbedding.embedding.join(',')}]`];
@@ -1202,8 +1096,7 @@ class ContextHandler {
     // appends when includeArchived is falsy). Inlining it here would be a SECOND copy that
     // could disagree with the page — the count and the page must share one filter or `total`
     // drifts from the rows. Verified by reading the builder, not assumed.
-    const sql = `SELECT COUNT(*)::int AS count FROM contexts WHERE ${gate.gateClause}${filter.clause}`;
-    const result = await db.query(sql, [...gate.params, ...filter.params]);
+    const result = await countContextsByFilter(db, gate.gateClause, filter.clause, [...gate.params, ...filter.params]);
     return result.rows[0]?.count ?? 0;
   }
 
@@ -1217,12 +1110,7 @@ class ContextHandler {
       const isUuid = isValidUuid(projectId);
 
       // Query by UUID or name
-      const result = await db.query(
-        isUuid
-          ? 'SELECT id FROM projects WHERE id = $1'
-          : 'SELECT id FROM projects WHERE name = $1',
-        [projectId]
-      );
+      const result = await readProjectIdByIdentifier(db, isUuid, projectId);
 
       if (result.rows.length > 0) {
         return result.rows[0].id;
@@ -1231,27 +1119,26 @@ class ContextHandler {
     }
 
     // Use current active project from project handler
-    await projectHandler.initializeSession(); // Ensure session is initialized
     // PROJECT-SCOPE: effective — the LAST-RESORT project for a write that named none. A bound
     // client never reaches here (the route gate materialises the binding into `projectId`
     // first), but if it did, the write must still land in the bound project.
-    const currentProject = await projectHandler.getCurrentProject();
+    const currentProject = await projectHandler.getCurrentProjectResolved();
 
     if (currentProject) {
       logger.info(`📋 Using current project: ${currentProject.name}`);
       return currentProject.id;
     }
 
-    throw new Error('No current project set. Use project_switch to set an active project or specify a project ID.');
+    throw new Error(noCurrentProjectMessage());
   }
 
   /**
    * Ensure we have a valid session ID (get current or create new)
    */
-  private async ensureSessionId(sessionId?: string, _projectId?: string, connectionId?: string): Promise<string | null> {
+  private async ensureSessionId(sessionId?: string, _projectId?: string, connectionId?: string, actor?: string): Promise<string | null> {
     if (sessionId) {
       // Verify the session exists
-      const result = await db.query('SELECT id FROM sessions WHERE id = $1', [sessionId]);
+      const result = await readSessionIdExists(db, sessionId);
       if (result.rows.length > 0) {
         return sessionId;
       }
@@ -1264,17 +1151,12 @@ class ContextHandler {
     // before the write, so this normally resolves to that session.
     try {
       const { SessionTracker } = await import('../services/session/SessionTracker.js');
-      const activeSessionId = await SessionTracker.getActiveSession(connectionId);
+      const activeSessionId = await SessionTracker.getActiveSession(connectionId, { actor });
       if (activeSessionId) {
-        // DEFENSIVE HARDENING (belt-and-suspenders): never trust the active-session
-        // id blindly. The explicit-sessionId branch above already verifies existence
-        // before returning; mirror that here so a stale/missing session can NEVER be
-        // passed as a dangling FK to the contexts INSERT (contexts_session_id_fkey).
-        // contexts.session_id is NULLABLE, so storing without a session is valid and
-        // strictly safer than crashing the user's context_store. The root-cause guard
-        // in getActiveSession should already prevent this, but this guarantees the
-        // write path itself can never throw an FK error on a bad session id.
-        const verify = await db.query('SELECT id FROM sessions WHERE id = $1', [activeSessionId]);
+        // DEFENSIVE: mirror the explicit-sessionId existence check so a stale id can never reach
+        // the contexts INSERT as a dangling FK; contexts.session_id is NULLABLE, so storing
+        // without a session is strictly safer than crashing the store.
+        const verify = await readSessionIdExists(db, activeSessionId);
         if (verify.rows.length > 0) {
           logger.info(`📋 Using active session: ${activeSessionId.substring(0, 8)}... for context storage`);
           return activeSessionId;
@@ -1308,19 +1190,8 @@ class ContextHandler {
       // NULL); includeArchived:true returns archived rows too.
       const archivedFilter = includeArchived ? '' : ' AND archived_at IS NULL';
 
-      // Build query to get recent contexts
-      const sql = `
-        SELECT
-          id, project_id, session_id, context_type, content,
-          created_at, relevance_score, tags, metadata
-        FROM contexts
-        WHERE project_id = $1${archivedFilter}
-        ORDER BY created_at DESC
-        LIMIT $2
-      `;
-      
       logger.info('🔍 Executing recent contexts query...');
-      const result = await db.query(sql, [actualProjectId, limit]);
+      const result = await readRecentContexts(db, actualProjectId, archivedFilter, limit);
 
       // Convert results to SearchResult format (same as searchContext)
       const results: SearchResult[] = result.rows.map(row => ({
@@ -1378,31 +1249,17 @@ class ContextHandler {
 
     const [total, byType, recent, embedded] = await Promise.all([
       // Total contexts
-      db.query(`SELECT COUNT(*) as count FROM contexts WHERE project_id = $1${archivedFilter}`, [actualProjectId]),
+      readStatsTotal(db, actualProjectId, archivedFilter),
 
       // Contexts by type
-      db.query(`
-        SELECT context_type, COUNT(*) as count
-        FROM contexts
-        WHERE project_id = $1${archivedFilter}
-        GROUP BY context_type
-        ORDER BY count DESC
-      `, [actualProjectId]),
+      readStatsByType(db, actualProjectId, archivedFilter),
 
       // Recent contexts (last 24 hours)
-      db.query(`
-        SELECT COUNT(*) as count
-        FROM contexts
-        WHERE project_id = $1 AND created_at > NOW() - INTERVAL '24 hours'${archivedFilter}
-      `, [actualProjectId]),
+      readStatsRecent(db, actualProjectId, archivedFilter),
 
       // Contexts with embeddings (ACTIVE embedder's column — so stats report gemma
       // coverage under gemma, not the legacy 1536-d column)
-      db.query(`
-        SELECT COUNT(*) as count
-        FROM contexts
-        WHERE project_id = $1 AND ${activeEmbeddingColumn()} IS NOT NULL${archivedFilter}
-      `, [actualProjectId])
+      readStatsEmbedded(db, actualProjectId, archivedFilter)
     ]);
 
     const contextsByType: Record<string, number> = {};
@@ -1440,58 +1297,40 @@ class ContextHandler {
    * the id, and a delete echo that cannot read the row it just archived is a write-only field.
    */
   async getContextById(contextId: string, projectId: string): Promise<ContextEntry | null> {
-    const result = await db.query(
-      `SELECT id, project_id, session_id, context_type, content, created_at, relevance_score,
-              tags, metadata, archived_at
-         FROM contexts WHERE id = $1 AND project_id = $2`,
-      [contextId, projectId]
-    );
+    const result = await readContextByIdInProject(db, contextId, projectId);
     return result.rows.length === 0 ? null : mapContextRow(result.rows[0]);
   }
 
-  async archiveContext(contextId: string, projectId: string): Promise<ArchiveResult> {
+  async archiveContext(contextId: string, projectId: string, routeContext?: ArchiveRouteContext): Promise<ArchiveResult> {
     // Only archive a row that is currently LIVE (archived_at IS NULL) AND in this
     // project. The RETURNING tells us whether we actually flipped it. A separate
     // existence probe distinguishes "not found" from "already archived" (idempotent).
-    const updated = await db.query(
-      `UPDATE contexts SET archived_at = now()
-       WHERE id = $1 AND project_id = $2 AND archived_at IS NULL
-       RETURNING id::text AS id, archived_at`,
-      [contextId, projectId]
-    );
-    if (updated.rows.length === 1) {
-      return { found: true, alreadyArchived: false, id: updated.rows[0].id, archivedAt: updated.rows[0].archived_at };
+    // With a CallContext the UPDATE and its op_events row commit together; a call that flipped nothing writes no event.
+    const updated = await runArchiveWrite('context_delete', db, projectId, archiveCallOf(routeContext),
+      (q) => archiveContextRow(q, contextId, projectId));
+    if (updated) {
+      return { found: true, alreadyArchived: false, id: updated.id, archivedAt: updated.archived_at };
     }
     // Nothing flipped: either it doesn't exist in this project, or it's already archived.
-    const probe = await db.query(
-      `SELECT id::text AS id, archived_at FROM contexts WHERE id = $1 AND project_id = $2`,
-      [contextId, projectId]
-    );
-    if (probe.rows.length === 0) return { found: false };
-    return { found: true, alreadyArchived: true, id: probe.rows[0].id, archivedAt: probe.rows[0].archived_at };
+    const probe = await probeContextArchived(db, contextId, projectId);
+    if (!probe) return { found: false };
+    return { found: true, alreadyArchived: true, id: probe.id, archivedAt: probe.archived_at };
   }
 
   /**
    * RESTORE (un-archive) a context. Clears archived_at back to NULL,
    * project-scoped. Idempotent. Mirror of archiveContext.
    */
-  async restoreContext(contextId: string, projectId: string): Promise<ArchiveResult> {
-    const updated = await db.query(
-      `UPDATE contexts SET archived_at = NULL
-       WHERE id = $1 AND project_id = $2 AND archived_at IS NOT NULL
-       RETURNING id::text AS id`,
-      [contextId, projectId]
-    );
-    if (updated.rows.length === 1) {
-      return { found: true, alreadyArchived: false, id: updated.rows[0].id, archivedAt: null };
+  async restoreContext(contextId: string, projectId: string, routeContext?: ArchiveRouteContext): Promise<ArchiveResult> {
+    const updated = await runArchiveWrite('context_restore', db, projectId, archiveCallOf(routeContext),
+      (q) => restoreContextRow(q, contextId, projectId));
+    if (updated) {
+      return { found: true, alreadyArchived: false, id: updated.id, archivedAt: null };
     }
-    const probe = await db.query(
-      `SELECT id::text AS id FROM contexts WHERE id = $1 AND project_id = $2`,
-      [contextId, projectId]
-    );
-    if (probe.rows.length === 0) return { found: false };
+    const probe = await probeContextArchived(db, contextId, projectId);
+    if (!probe) return { found: false };
     // Found but wasn't archived → restore is a no-op (already live).
-    return { found: true, alreadyArchived: true, id: probe.rows[0].id, archivedAt: null };
+    return { found: true, alreadyArchived: true, id: probe.id, archivedAt: null };
   }
 
   /**
@@ -1514,7 +1353,7 @@ class ContextHandler {
    * Returns { found:false } when no such row in this project (route → actionable error),
    * else the updated row + any tag-normalization warnings (surfaced to the caller).
    */
-  async updateContext(request: UpdateContextRequest): Promise<UpdateContextResult> {
+  async updateContext(request: UpdateContextRequest, routeContext?: ArchiveRouteContext): Promise<UpdateContextResult> {
     // Validate/normalize the incoming tags the SAME way store does, so a re-tag can't
     // silently break a thread with a malformed join key (warn-only, never rejected).
     let normalizedTags: string[] | undefined;
@@ -1545,6 +1384,12 @@ class ContextHandler {
       params.push(normalizedTags);
       paramIndex++;
     }
+    // STALENESS FACTS: in the SAME statement that changes the embed inputs,
+    // drop content_hash. A row that had an embedding (embedded_hash non-NULL) is then stale
+    // atomically; the real hash is written right after (it needs the updated row's type/tags).
+    if (request.content !== undefined || normalizedTags !== undefined) {
+      updates.push('content_hash = NULL');
+    }
     if (request.metadata !== undefined) {
       // METADATA MERGE (T1 item 6): shallow-merge incoming over existing in SQL (atomic,
       // no read-modify-write race); explicit null values delete those keys.
@@ -1567,18 +1412,10 @@ class ContextHandler {
     const projIdx = paramIndex;
     paramIndex++;
 
-    const sql = `
-      UPDATE contexts
-      SET ${updates.join(', ')}
-      WHERE id = $${idIdx} AND project_id = $${projIdx}
-      RETURNING id::text AS id, project_id, session_id, context_type, content,
-                created_at, relevance_score, tags, metadata
-    `;
-    const result = await db.query(sql, params);
-    if (result.rows.length === 0) {
-      return { found: false };
-    }
-    const row = result.rows[0];
+    // With a CallContext the UPDATE and its op_events row commit together; the rest runs after the commit.
+    const row = await runContextUpdateWrite(db, editedFieldsOf(request, normalizedTags), archiveCallOf(routeContext),
+      async (q) => (await updateContextRow(q, updates.join(', '), idIdx, projIdx, params)).rows[0]);
+    if (!row) return { found: false };
 
     // DECLARED LIMBS: RE-DERIVE unconditionally from the UPDATED row. Not
     // gated on "did content or tags change" — that predicate is an enumeration of the
@@ -1595,11 +1432,11 @@ class ContextHandler {
       try {
         const tagsForEmbed: string[] = row.tags || [];
         const embeddingText = buildContextEmbeddingText(row.context_type, tagsForEmbed, String(row.content));
+        const embedHash = hashEmbedText(embeddingText);
+        // content_hash first: if the embedder then fails, the row is stale (hash != embedded_hash).
+        await stampContentHash(db, embedHash, row.id);
         const embeddingResult = await embeddingService.generateEmbedding({ text: embeddingText, role: 'document' });
-        await db.query(
-          `UPDATE contexts SET ${activeEmbeddingColumn()} = $1::vector WHERE id = $2`,
-          [`[${embeddingResult.embedding.join(',')}]`, row.id]
-        );
+        await writeReembedding(db, `[${embeddingResult.embedding.join(',')}]`, row.id, embedHash);
         logger.info(`🔮 Re-embedded context ${String(row.id).substring(0, 8)}... after edit`);
       } catch (embedError) {
         // DEGRADE + ALERT (unified resilience, site D). The edit already

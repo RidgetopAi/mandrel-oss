@@ -24,6 +24,13 @@ import {
   type DisclosableEntity,
 } from '../config/archiveDisclosureConfig.js';
 import { logger } from '../utils/logger.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
+import { countArchivedAllProjects, countArchivedForProject } from '../repos/archiveDisclosureRepo.js';
+
+/** Hand the injected query function to the repo as the Queryable it expects (same function, same arguments). */
+function adapt(queryFn: (sql: string, params: any[]) => Promise<{ rows: any[] }>): Queryable {
+  return { query: ((sql: string, params?: any[]) => queryFn(sql, params as any[])) as Queryable['query'] };
+}
 
 export interface ArchiveDisclosure {
   /** Which flag value produced this read. Echoed so the caller need not recall what it sent. */
@@ -90,18 +97,8 @@ export async function measureArchiveDisclosure(
     // exists to remove. The table is interpolated from DISCLOSABLE_TABLES (a frozen
     // registry of literals), never from caller input.
     const res = allProjects
-      ? await queryFn(
-          `SELECT count(*)::int AS n FROM ${t.table} r WHERE r.${t.archivedColumn} IS NOT NULL`,
-          []
-        )
-      : await queryFn(
-          `SELECT count(*)::int AS n
-             FROM ${t.table} r
-             JOIN projects p ON p.id = r.${t.projectColumn}
-            WHERE (p.id::text = $1 OR p.name = $1)
-              AND r.${t.archivedColumn} IS NOT NULL`,
-          [projectId]
-        );
+      ? await countArchivedAllProjects(adapt(queryFn), t)
+      : await countArchivedForProject(adapt(queryFn), t, projectId as string);
     excludedCount = Number(res.rows[0]?.n ?? 0);
   } catch (err) {
     logger.warn(

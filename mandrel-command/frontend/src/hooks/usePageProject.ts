@@ -11,7 +11,7 @@
  *
  *     // READS — name the project in the query AND scope the request:
  *     useQuery({
- *       queryKey: ['contexts', project.projectId],
+ *       queryKey: queryKeys.contexts.byProject(project.projectId),
  *       enabled: project.ready,
  *       queryFn: () => api.contexts.search({ project_id: project.projectId }, project.scope()),
  *     });
@@ -63,6 +63,7 @@ import React from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useProjectContext } from '../contexts/ProjectContext';
 import { useSettings } from './useSettings';
+import type { DefaultProjectState } from '../contexts/SettingsContext';
 import type { ProjectSelectItem } from '../components/ui/ProjectSelect';
 import { scopedRequestConfig, isScopable } from '../api/http/projectScope';
 import { isValidUuid } from '../utils/uuid';
@@ -106,6 +107,12 @@ export interface UsePageProject {
    * the wrong project.
    */
   scope: (base?: AxiosRequestConfig) => AxiosRequestConfig;
+  /**
+   * What the user's default-project read said: `loaded` | `none` | `unreadable`. Scope
+   * still resolves in every state (`ready` is unaffected); this only lets the shell say
+   * so when the fallback below was a guess because the default could not be read.
+   */
+  defaultProject: DefaultProjectState;
   /** The selectable projects (id + name), in the ONE central order. For labels/forms. */
   projects: ProjectSelectItem[];
 }
@@ -116,7 +123,7 @@ export function usePageProject(): UsePageProject {
   // the projects query's disabled state from being read here as an unreadable list.
   const { allProjects, loading, projectsUnavailable, selectedProjectId, setSelectedProjectId } =
     useProjectContext();
-  const { defaultProjectId } = useSettings();
+  const { defaultProjectId, defaultProjectState } = useSettings();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const projects = React.useMemo<ProjectSelectItem[]>(
@@ -245,6 +252,7 @@ export function usePageProject(): UsePageProject {
     unavailable: projectsUnavailable,
     ready,
     scope,
+    defaultProject: defaultProjectState ?? 'none',
     projects,
   };
 }

@@ -6,10 +6,22 @@
  *   npm run docs:config           # (re)write the reference
  *   npm run docs:config -- --check  # exit 1 when the committed file differs from a fresh run
  *
- * WHAT COUNTS AS A SETTING: a call `env<Something>(<name>, ...)` whose first argument is a string
- * literal (or a top-level `const X = '...'` in the same file) starting with MANDREL_, plus every
- * name passed to `envIsSet(...)`. The description comes from the JSDoc (or, failing that, the
- * `//` comments) on the field the call initialises; internal ticket jargon is stripped.
+ * WHAT COUNTS AS A SETTING, in three shapes:
+ *   1. a call `env<Something>(<name>, ...)`, or a call to any function that reads
+ *      `process.env[<its own parameter>]` (an env helper), whose first argument is a string literal
+ *      (or a top-level `const X = '...'` in the same file) starting with MANDREL_; plus every name
+ *      passed to `envIsSet(...)`;
+ *   2. a bare read `process.env.MANDREL_X`, or `process.env[NAME]` where NAME is a literal, a
+ *      file-level constant, or a property of a file-level object constant. When the name cannot be
+ *      resolved, the MANDREL_ names in the line's `// env-read:` annotation are used; an annotated
+ *      read with none (`via-callers`, `dynamic(...)`) is a reviewed non-setting. An unannotated read
+ *      that resolves to nothing, and is not a helper's own parameter, makes the generator throw.
+ *      A bare read never replaces a helper's entry for the same name;
+ *   3. nothing else: the generator reads no other source.
+ * A bare read shows no type or default in the code, so each one has an entry in DIRECT_READS; a bare
+ * read without an entry, or an entry no bare read uses, makes the generator throw.
+ * The description comes from the JSDoc (or, failing that, the `//` comments) on the field the call
+ * initialises; internal ticket jargon is stripped.
  *
  * The reference is checked by src/tests/configReferenceDrift.unit.test.ts, which oss-gate.sh runs.
  */
@@ -69,11 +81,22 @@ export const MODULE_SECTIONS: Record<string, string> = {
   'briefingConfig.ts': 'Briefing & handoff',
   'briefingAltitudeConfig.ts': 'Briefing & handoff',
   'blockedOnConfig.ts': 'Briefing & handoff',
+  'capturePolicyConfig.ts': 'Briefing & handoff',
   'handoffLaneConfig.ts': 'Briefing & handoff',
   'handoffHeadConfig.ts': 'Briefing & handoff',
   'handoffCarriedFieldsConfig.ts': 'Briefing & handoff',
   'sessionConfig.ts': 'Sessions & identity',
+  'actorRegistry.ts': 'Sessions & identity',
+  'actorIdentityConfig.ts': 'Sessions & identity',
+  'agentActorsConfig.ts': 'Sessions & identity',
+  'callerIdentityConfig.ts': 'Sessions & identity',
+  'deploymentVocabularyConfig.ts': 'Sessions & identity',
+  'projectBindingConfig.ts': 'Sessions & identity',
+  'sessionActivityConfig.ts': 'Sessions & identity',
   'sessionIdentityConfig.ts': 'Sessions & identity',
+  'actorProjectStateConfig.ts': 'Sessions & identity',
+  'scopeResolutionConfig.ts': 'Sessions & identity',
+  'authorizeConfig.ts': 'Sessions & identity',
   'attributionNoticeConfig.ts': 'Sessions & identity',
   'projectEchoConfig.ts': 'Sessions & identity',
   'betterAuthConfig.ts': 'Server & auth',
@@ -82,6 +105,15 @@ export const MODULE_SECTIONS: Record<string, string> = {
   'oauthClientConfig.ts': 'Server & auth',
   'toolSurfaceConfig.ts': 'Server & auth',
   'fieldLimits.ts': 'Server & auth',
+  'logFormatConfig.ts': 'Server & auth',
+  'logRetentionConfig.ts': 'Server & auth',
+  'apiTokenConfig.ts': 'Server & auth',
+  'bridgeAuthConfig.ts': 'Server & auth',
+  'database.ts': 'Server & auth',
+  'uowPoolGuardConfig.ts': 'Server & auth',
+  'aiModels.ts': 'Server & auth',
+  'credentialDetectionConfig.ts': 'Input checks',
+  'inputHygieneConfig.ts': 'Input checks',
   'embeddingConfig.ts': 'Embeddings',
   'resilienceConfig.ts': 'Embeddings',
   'reliableThreadingConfig.ts': 'Threads, links & graph',
@@ -91,11 +123,19 @@ export const MODULE_SECTIONS: Record<string, string> = {
   'declaredLimbsConfig.ts': 'Threads, links & graph',
   'membershipMoveConfig.ts': 'Threads, links & graph',
   'branchHistoryConfig.ts': 'Threads, links & graph',
+  'workedOnConfig.ts': 'Threads, links & graph',
   'graphBackfillConfig.ts': 'Threads, links & graph',
   'tagEdgeConfig.ts': 'Threads, links & graph',
   'artifactRefConfig.ts': 'Threads, links & graph',
+  'danglingSpineConfig.ts': 'Threads, links & graph',
+  'positionAgeNoticeConfig.ts': 'Threads, links & graph',
+  'positionContentionConfig.ts': 'Threads, links & graph',
+  'positionKeyConfig.ts': 'Threads, links & graph',
+  'branchPinConfig.ts': 'Threads, links & graph',
   'claimConfig.ts': 'Tasks',
   'taskLifecycleConfig.ts': 'Tasks',
+  'taskStageConfig.ts': 'Tasks',
+  'testRunnerConfig.ts': 'Test runners',
 };
 
 /** Section order in the document; sections not listed sort alphabetically after these. */
@@ -106,9 +146,11 @@ export const SECTION_ORDER: string[] = [
   'Briefing & handoff',
   'Sessions & identity',
   'Server & auth',
+  'Input checks',
   'Embeddings',
   'Threads, links & graph',
   'Tasks',
+  'Test runners',
 ];
 
 /**
@@ -125,12 +167,23 @@ export const ALLOWED_VALUES: Record<string, string[]> = {
   MANDREL_CURRENT_STATE_NODE_ALTITUDE: ['headline', 'summary', 'full'],
   MANDREL_SMART_SEARCH_DEFAULT_ALTITUDE: ['headline', 'summary', 'full'],
   MANDREL_RECALL_DEFAULT_FORMAT: ['concise', 'detailed'],
+  MANDREL_PUNCH_RULES: ['off', 'observe', 'enforce'],
+  MANDREL_PUNCH_LOOP: ['on', 'off'],
+  MANDREL_PROJECT_SCOPE_GUARD: ['off', 'shadow', 'enforce'],
+  MANDREL_ACTOR_DEFAULT_KIND: ['human', 'agent', 'automation'],
+  MANDREL_RECALL_DEFAULT_ALTITUDE: ['headline', 'summary', 'full'],
+  MANDREL_THREAD_TERMINALITY: ['on', 'off'],
 };
 
 /** Type column text for settings whose helper name does not say what they accept. */
 export const TYPE_LABELS: Record<string, string> = {
   MANDREL_CURRENT_STATE_TRUST_FLOOR: 'trust band name or number 0-1',
   MANDREL_INSIGHTS_TRUST_FLOOR: 'trust band name or number 0-1',
+  MANDREL_BELIEF_COST_RATES_JSON: 'JSON object',
+  MANDREL_DEPLOYMENT_VOCABULARY: 'preset name or JSON object',
+  MANDREL_LEXICAL_IDENTIFIER_PATTERN: 'regular expression',
+  MANDREL_CREDENTIAL_PLACEHOLDER_PATTERN: 'regular expression',
+  MANDREL_ENV_ASSIGNMENT_PLACEHOLDER_PATTERN: 'regular expression',
 };
 
 /** Curated 'Most people only need these' table: name -> one-line "why you would touch it". */
@@ -149,11 +202,51 @@ export const ESSENTIALS: Array<{ name: string; why: string }> = [
   { name: 'MANDREL_BELIEF_DAILY_SPEND_CAP_USD', why: 'Hard daily spend cap (USD, UTC day) on paid supersession calls; default `2`, `0` = no cap. Writes never fail; capped pairs are skipped.' },
   { name: 'MANDREL_EMBEDDER', why: 'Which embedding model builds the search index.' },
   { name: 'MANDREL_OLLAMA_ENDPOINT', why: 'Where your Ollama server listens, if you use Ollama for embeddings or supersession.' },
-  { name: 'MANDREL_SESSION_RESOLVER_MODE', why: 'How sessions are matched to callers. Move from `legacy` to `shadow` to `actor` once clients send an actor id.' },
+  { name: 'MANDREL_SESSION_RESOLVER_MODE', why: 'How sessions are matched to callers. Move from `legacy` to `shadow` to `actor` once clients send an actor id; `connection` is `actor` with one session per actor and connection.' },
   { name: 'MANDREL_SESSION_REQUIRE_ACTOR', why: 'Reject writes that do not say who is writing, instead of recording them as anonymous.' },
   { name: 'MANDREL_OAUTH_ENABLED', why: 'Turns on the built-in OAuth server so web clients can connect without the static bearer token.' },
   { name: 'MANDREL_TASK_CLAIM_ENABLED', why: 'Lets workers claim a task with a lease so two workers do not take the same one.' },
 ];
+
+/**
+ * Settings read straight from `process.env` rather than through an env helper. The code shows no
+ * type or default for these (the value is parsed where it is used), so each is declared here. A bare
+ * read with no entry, or an entry that no bare read uses, makes the generator throw.
+ */
+export const DIRECT_READS: Record<string, { type: SettingType; defaultText: string }> = {
+  MANDREL_ACTOR_COMPOSITE_ENABLED: { type: 'boolean', defaultText: 'false' },
+  MANDREL_ACTOR_DEFAULT_KIND: { type: 'enum', defaultText: 'agent' },
+  MANDREL_ACTOR_REGISTRY_EXTRA: { type: 'list', defaultText: '(empty list)' },
+  MANDREL_AGENT_ACTORS: { type: 'list', defaultText: '(empty list)' },
+  MANDREL_AI_MODELS_EXTRA: { type: 'list', defaultText: '(empty list)' },
+  MANDREL_API_TOKEN_LAST_USED_THROTTLE_SECONDS: { type: 'integer', defaultText: '60' },
+  MANDREL_BELIEF_COST_RATES_JSON: { type: 'string', defaultText: '(empty)' },
+  MANDREL_DANGLING_SPINE_REFUSED: { type: 'boolean', defaultText: 'true' },
+  MANDREL_DB_SELFTEST: { type: 'boolean', defaultText: 'false' },
+  MANDREL_DEPLOYMENT_VOCABULARY: { type: 'string', defaultText: '(empty)' },
+  MANDREL_GUIDANCE_FLOOR_MAX_TOKENS: { type: 'integer', defaultText: '80' },
+  MANDREL_JWT_SECRET: { type: 'string', defaultText: '(none)' },
+  MANDREL_LEXICAL_IDENTIFIER_PATTERN: { type: 'string', defaultText: '(built-in pattern)' },
+  MANDREL_LEXICAL_TS_CONFIG: { type: 'string', defaultText: 'english' },
+  MANDREL_LEXICAL_WORDLIST_PATH: { type: 'string', defaultText: '(bundled word list)' },
+  MANDREL_MEMBERSHIP_MOVE_UNKNOWN_ACTOR: { type: 'string', defaultText: 'unidentified-caller' },
+  MANDREL_POSITION_AGE_NOTICE_HOURS: { type: 'number', defaultText: '24' },
+  MANDREL_POSITION_CONTENTION_TRUNKS: { type: 'boolean', defaultText: 'true' },
+  MANDREL_POSITION_KEY_ACTOR_SCOPED: { type: 'boolean', defaultText: 'true' },
+  MANDREL_PROJECT_ID: { type: 'string', defaultText: '(none)' },
+  MANDREL_PROJECT_ID8_LEN: { type: 'integer', defaultText: '8' },
+  MANDREL_PROJECT_SCOPE_GUARD: { type: 'enum', defaultText: 'enforce' },
+  MANDREL_RECALL_DEFAULT_ALTITUDE: { type: 'enum', defaultText: '(derived from other settings)' },
+  MANDREL_THREAD_TERMINALITY: { type: 'enum', defaultText: 'off' },
+  MANDREL_THREAD_TERMINALITY_TRANSIT_THETA: { type: 'number', defaultText: '0.01' },
+};
+
+/** Type of the value a file-local helper (one not named env*) parses, keyed by helper name. */
+export const LOCAL_HELPER_TYPES: Record<string, SettingType> = {
+  parseCountEnv: 'integer',
+  parsePatternEnv: 'string',
+  parseSignatureEnv: 'list',
+};
 
 // ---------------------------------------------------------------------------------------------
 // Extraction
@@ -162,6 +255,7 @@ export const ESSENTIALS: Array<{ name: string; why: string }> = [
 const NAME_RE = /^MANDREL_[A-Z0-9_]+$/;
 
 function helperType(helper: string, defaultNode: ts.Expression | undefined): SettingType {
+  if (LOCAL_HELPER_TYPES[helper]) return LOCAL_HELPER_TYPES[helper];
   const h = helper.slice(3).toLowerCase();
   if (h.startsWith('bool')) return 'boolean';
   if (h === 'strlist' || h === 'list' || h === 'csv') return 'list';
@@ -226,9 +320,44 @@ function shortenDefault(text: string): string {
   return text.includes(', ') ? `(built-in list of ${text.split(', ').length})` : '(built-in text)';
 }
 
+/**
+ * Defaults a config file takes from a shared @mandrel/contracts object (`TRUST_DEFAULTS.x`):
+ * the object literal is read from the contracts source so the table still shows the number.
+ */
+const CONTRACTS_DEFAULTS_SOURCES: Record<string, string> = {
+  TRUST_DEFAULTS: path.resolve(MCP_ROOT, '..', 'packages', 'contracts', 'src', 'trust.ts'),
+  SESSION_LIVENESS_DEFAULTS: path.resolve(MCP_ROOT, '..', 'packages', 'contracts', 'src', 'sessionLiveness.ts'),
+  EMBEDDER_DEFAULTS: path.resolve(MCP_ROOT, '..', 'packages', 'contracts', 'src', 'embedderGeometry.ts'),
+  EMBEDDER_GEOMETRY: path.resolve(MCP_ROOT, '..', 'packages', 'contracts', 'src', 'embedderGeometry.ts'),
+};
+/** `OBJ.a.b` → ['OBJ', 'a', 'b'] (undefined when the chain is not plain identifiers). */
+function propertyPath(e: ts.Expression): string[] | undefined {
+  if (ts.isIdentifier(e)) return [e.text];
+  if (!ts.isPropertyAccessExpression(e) || !ts.isIdentifier(e.name)) return undefined;
+  const head = propertyPath(e.expression);
+  return head && [...head, e.name.text];
+}
+function contractsDefault(r: ts.Expression): ts.Expression | undefined {
+  const chain = propertyPath(r);
+  if (!chain || chain.length < 2) return undefined;
+  const file = CONTRACTS_DEFAULTS_SOURCES[chain[0]];
+  if (!file) return undefined;
+  const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+  const consts = topLevelConsts(sf);
+  let cur: ts.Expression | undefined = consts.get(chain[0]);
+  for (const name of chain.slice(1)) {
+    cur = cur && resolveExpr(cur, consts);
+    if (!cur || !ts.isObjectLiteralExpression(cur)) return undefined;
+    cur = cur.properties.find(
+      (prop): prop is ts.PropertyAssignment =>
+        ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === name,
+    )?.initializer;
+  }
+  return cur;
+}
 function renderDefault(name: string, e: ts.Expression | undefined, consts: Map<string, ts.Expression>, sf: ts.SourceFile): string {
   if (!e) return '(none)';
-  const r = resolveExpr(e, consts);
+  const r = contractsDefault(resolveExpr(e, consts)) ?? resolveExpr(e, consts);
   if (ts.isStringLiteralLike(r) && r.text.includes('\u0000')) {
     // A NUL-prefixed sentinel means "not set"; the real default is the file's NAME_DEFAULT list.
     const real = consts.get(`${name.replace(/^MANDREL_/, '')}_DEFAULT`);
@@ -240,6 +369,7 @@ function renderDefault(name: string, e: ts.Expression | undefined, consts: Map<s
   if (r.kind === ts.SyntaxKind.FalseKeyword) return 'false';
   if (r.kind === ts.SyntaxKind.NullKeyword) return '(unset)';
   if (ts.isNumericLiteral(r)) return r.text;
+  if (ts.isRegularExpressionLiteral(r)) return r.text;
   if (ts.isPrefixUnaryExpression(r) && ts.isNumericLiteral(r.operand)) return r.getText(sf);
   if (ts.isArrayLiteralExpression(r)) {
     const items = stringArray(r, consts);
@@ -386,16 +516,138 @@ export function cleanDescription(raw: string, known: ReadonlySet<string> = new S
   return d;
 }
 
+
+/** The parameter names of every function enclosing `node`, innermost first. */
+function enclosingParams(node: ts.Node): Set<string> {
+  const out = new Set<string>();
+  for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
+    if (ts.isFunctionLike(p)) for (const prm of p.parameters) if (ts.isIdentifier(prm.name)) out.add(prm.name.text);
+  }
+  return out;
+}
+
+/** `process.env`, as an expression. */
+function isProcessEnv(e: ts.Expression): boolean {
+  return ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === 'process' && e.name.text === 'env';
+}
+
+/** The name a function or `const x = (...) =>` declaration goes by, when it has one. */
+function declaredFunctionName(fn: ts.Node): string | undefined {
+  if (ts.isFunctionDeclaration(fn) && fn.name) return fn.name.text;
+  const p = fn.parent;
+  if ((ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && p && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name)) return p.name.text;
+  return undefined;
+}
+
+/**
+ * File-local functions that read `process.env[<one of their own parameters>]`: env helpers whatever
+ * they are called (parseCountEnv, parsePatternEnv, ...). Calls to them name a setting in their first
+ * argument just as a call to envInt does.
+ */
+function localEnvHelpers(sf: ts.SourceFile): Set<string> {
+  const out = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isElementAccessExpression(node) && isProcessEnv(node.expression) && ts.isIdentifier(node.argumentExpression)) {
+      // the nearest named function that has this identifier as a parameter
+      for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
+        if (!ts.isFunctionLike(p)) continue;
+        if (p.parameters.some((prm) => ts.isIdentifier(prm.name) && prm.name.text === (node.argumentExpression as ts.Identifier).text)) {
+          const n = declaredFunctionName(p);
+          if (n) out.add(n);
+          break;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+/**
+ * The name a bare read asks for: a string literal, a file-level constant holding one, or a property
+ * of a file-level object constant (`ENV.KEY`). Undefined when it is none of those.
+ */
+function bareReadName(arg: ts.Expression, consts: Map<string, ts.Expression>): string | undefined {
+  const direct = literalString(arg, consts);
+  if (direct !== undefined) return direct;
+  if (ts.isPropertyAccessExpression(arg) && ts.isIdentifier(arg.expression)) {
+    const obj = consts.get(arg.expression.text);
+    const r = obj ? resolveExpr(obj, consts) : undefined;
+    if (r && ts.isObjectLiteralExpression(r)) {
+      for (const prop of r.properties) {
+        if (ts.isPropertyAssignment(prop) && prop.name.getText() === arg.name.text) return literalString(prop.initializer, consts);
+      }
+    }
+  }
+  return undefined;
+}
+
+interface BareRead {
+  name: string;
+  node: ts.Node;
+}
+
+/**
+ * Every bare `process.env` read in a file that names a MANDREL_ setting. Throws on a read whose name
+ * cannot be worked out, that is not a helper's own parameter, and carries no `// env-read:` note.
+ */
+function bareReads(sf: ts.SourceFile, file: string, consts: Map<string, ts.Expression>): BareRead[] {
+  const text = sf.getFullText();
+  const out: BareRead[] = [];
+  const annotation = (node: ts.Node): string | undefined => {
+    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+    const lineText = text.split('\n')[line] ?? '';
+    const m = /\/\/\s*env-read:(.*)$/.exec(lineText);
+    return m ? m[1] : undefined;
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAccessExpression(node) && isProcessEnv(node.expression)) {
+      if (NAME_RE.test(node.name.text)) out.push({ name: node.name.text, node });
+    } else if (ts.isElementAccessExpression(node) && isProcessEnv(node.expression)) {
+      const arg = node.argumentExpression;
+      if (ts.isIdentifier(arg) && enclosingParams(node).has(arg.text)) {
+        // a helper's own parameter: the helper's callers name the setting
+      } else {
+        const name = bareReadName(arg, consts);
+        if (name !== undefined) {
+          if (NAME_RE.test(name)) out.push({ name, node });
+        } else {
+          const note = annotation(node);
+          if (note === undefined) {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+            throw new Error(
+              `${file}:${line}: process.env[${arg.getText(sf)}] reads a setting the generator cannot name. ` +
+                `Read it through a literal or a file-level constant, or add a \`// env-read: MANDREL_X\` note on that line.`,
+            );
+          }
+          for (const n of note.match(/MANDREL_[A-Z0-9_]+/g) ?? []) out.push({ name: n, node });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+
 export function collectSettings(configDir: string = CONFIG_DIR): Setting[] {
   const found = new Map<string, Setting>();
   const files = fs.readdirSync(configDir).filter((f) => f.endsWith('.ts')).sort();
-  for (const file of files) {
+  const parsed = files.map((file) => {
     const src = fs.readFileSync(path.join(configDir, file), 'utf8');
     const sf = ts.createSourceFile(file, src, ts.ScriptTarget.ES2022, true);
-    const consts = topLevelConsts(sf);
-    const docIndex = jsDocIndex(sf);
+    return { file, sf, consts: topLevelConsts(sf), docIndex: jsDocIndex(sf) };
+  });
+  // Pass 1: helper calls. They carry the type and default, so they define a setting.
+  for (const { file, sf, consts, docIndex } of parsed) {
+    const localHelpers = localEnvHelpers(sf);
     const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^env[A-Z]/.test(node.expression.text)) {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        (/^env[A-Z]/.test(node.expression.text) || localHelpers.has(node.expression.text))
+      ) {
         const helper = node.expression.text;
         const isSetOnly = helper === 'envIsSet';
         const nameArgs = isSetOnly ? [...node.arguments] : node.arguments.slice(0, 1);
@@ -434,6 +686,38 @@ export function collectSettings(configDir: string = CONFIG_DIR): Setting[] {
     };
     visit(sf);
   }
+  // Pass 2: bare process.env reads. A name a helper already defines keeps the helper's entry.
+  const usedDirect = new Set<string>();
+  for (const { file, sf, consts } of parsed) {
+    for (const read of bareReads(sf, file, consts)) {
+      const prev = found.get(read.name);
+      if (prev && prev.helper !== 'envIsSet') {
+        if (prev.rawDoc === '') prev.rawDoc = docFor(read.node, sf);
+        continue;
+      }
+      const decl = DIRECT_READS[read.name];
+      if (!decl) {
+        throw new Error(
+          `${file} reads ${read.name} straight from process.env, and DIRECT_READS in ${path.basename(fileURLToPath(import.meta.url))} ` +
+            `has no entry for it — add one with its type and default.`,
+        );
+      }
+      usedDirect.add(read.name);
+      found.set(read.name, {
+        name: read.name,
+        module: file,
+        helper: 'process.env',
+        type: decl.type,
+        allowed: ALLOWED_VALUES[read.name] ?? [],
+        defaultText: decl.defaultText,
+        description: '',
+        rawDoc: docFor(read.node, sf),
+      });
+    }
+  }
+  for (const name of Object.keys(DIRECT_READS)) {
+    if (!usedDirect.has(name)) throw new Error(`DIRECT_READS declares ${name}, which no bare process.env read in src/config uses — remove it`);
+  }
   const list = [...found.values()];
   const known = new Set(found.keys());
   for (const s of list) s.description = cleanDescription(s.rawDoc, known);
@@ -460,6 +744,20 @@ function cell(s: string): string {
 function codeCell(s: string): string {
   return s.includes('`') || s.startsWith('(') ? cell(s) : '`' + cell(s) + '`';
 }
+
+/**
+ * Settings read by the Command (web UI) BACKEND rather than the Mandrel server, so the
+ * `env*(MANDREL_*)` scan cannot find them. Listed by hand; printed after the server settings.
+ */
+export const COMMAND_BACKEND_SETTINGS: Array<{ name: string; type: string; defaultText: string; description: string }> = [
+  {
+    name: 'ACTOR_LINK_RULES',
+    type: 'JSON list',
+    defaultText: '(empty)',
+    description:
+      'Per-deployment rules that turn an actor on the Sessions page into a link: a JSON list of {"match": regex, "url": "https://…/{actor}"}. Served at run time on the Command backend\'s /ui-config, so one frontend build can show different links per instance. Empty shows plain actors; invalid JSON or an invalid regex is logged once and treated as no rules.',
+  },
+];
 
 export function renderReference(settings: Setting[]): string {
   const bySection = new Map<string, Setting[]>();
@@ -517,6 +815,16 @@ export function renderReference(settings: Setting[]): string {
     for (const s of bySection.get(sec) ?? []) {
       out.push(`| \`${s.name}\` | ${typeCell(s)} | ${codeCell(s.defaultText)} | ${cell(s.description)} |`);
     }
+  }
+  out.push('');
+  out.push('### Command (web UI) backend');
+  out.push('');
+  out.push('Read by the Command backend (`mandrel-command/backend`), not the Mandrel server, so they are not counted above.');
+  out.push('');
+  out.push('| Setting | Type | Default | Description |');
+  out.push('| --- | --- | --- | --- |');
+  for (const c of COMMAND_BACKEND_SETTINGS) {
+    out.push(`| \`${c.name}\` | ${c.type} | ${codeCell(c.defaultText)} | ${cell(c.description)} |`);
   }
   out.push('');
   return out.join('\n');

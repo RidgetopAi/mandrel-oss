@@ -70,26 +70,6 @@ describe('Settings rebuild — every live write maps to a real backend route', (
     }
   });
 
-  /**
-   * The INSTANCE-WIDE default-project writes must not come back (an earlier epic §A).
-   * `set-primary` / `clear-primary` set `projects.metadata.is_primary`, a flag on the
-   * SHARED projects table: one user setting "their" default set it for every user, and
-   * `clearPrimary`'s UPDATE carries no user scoping whatsoever. The default project is
-   * now per-user (`PATCH /api/users/preferences`).
-   *
-   * Asserted as an ABSENCE, in the settings module only — the endpoints still exist and
-   * still have legitimate non-UI consumers (mcp-server bootstrap), so this is scoped to
-   * "the Settings screen does not write them", not "nobody may".
-   */
-  it('the Settings screen never writes the INSTANCE-WIDE primary-project flag', () => {
-    for (const { f, src } of allTsSrcs.concat([
-      { f: 'hooks.ts', src: readFileSync(resolve(modDir, 'hooks.ts'), 'utf8') },
-    ])) {
-      expect({ f, hit: /api\.projects\.setPrimary/.test(src) }).toEqual({ f, hit: false });
-      expect({ f, hit: /api\.projects\.clearPrimary/.test(src) }).toEqual({ f, hit: false });
-    }
-  });
-
   it('the default-project control writes the PER-USER preference', () => {
     const src = readFileSync(resolve(modDir, 'ProjectsSection.tsx'), 'utf8');
     // Through SettingsContext, which is the ONE writer of this preference.

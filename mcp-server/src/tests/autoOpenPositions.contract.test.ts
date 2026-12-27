@@ -31,6 +31,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { THREAD_CONFIG } from '../config/threadConfig.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
@@ -38,7 +39,7 @@ const projectIds: string[] = [];
 /** THE PRODUCTION INVOCATION. Nothing in this file talks to a service directly. */
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
@@ -66,7 +67,7 @@ async function connectionOn(projectId: string, label: string): Promise<string> {
  *
  * It must be bound for the SAME reason a writer must: `recall_thread` scopes
  * its traversal to the CALLING connection's current project, and an unbound connection takes
- * `initializeSession`'s Priority-4 `projects[0]` — whichever project the database happened to
+ * the retired ambient fallback's Priority-4 `projects[0]` — whichever project the database happened to
  * touch last. Measured: with one decoy project carrying a newer `updated_at`, the two reads in
  * this file returned `ok:false` / no nodes and failed with `expected false to be true`, which
  * reads as a recall_thread defect and is not one.

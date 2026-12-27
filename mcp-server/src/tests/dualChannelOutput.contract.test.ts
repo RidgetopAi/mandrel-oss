@@ -30,6 +30,7 @@ import { outputZodSchemas } from '../config/outputSchemas.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { routeExecutor } from '../routes/index.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 
@@ -61,7 +62,7 @@ async function viaPublicTool(
   rawArgs: any
 ): Promise<{ content: any[]; structuredContent: Record<string, any>; isError?: boolean }> {
   const validated = validateToolArguments(toolName, rawArgs);
-  const resp = (await routeExecutor(toolName, validated, { connectionId: CONN })) as any;
+  const resp = (await routeExecutor(toolName, validated, principalCtx(CONN))) as any;
   // The seam guarantees this; assert so the rest of the test is non-null typed.
   expect(resp.structuredContent, `${toolName} must carry structuredContent`).toBeTruthy();
   return resp;

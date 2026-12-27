@@ -24,57 +24,14 @@ import {
   kindOf,
   type GatheredTrustSignals,
   type RawRecord,
-  type RecordKind,
-  type TrustLevel,
 } from './treewalker';
+import type { TrustLevel } from './treewalker';
+import type {
+  WhyNode, WhyCauseGroup, WhySpawned, WhySeriesEntry, WhyBeforeEntry, WhyWalk, WhyResult,
+} from '@mandrel/contracts';
 
-/** A record as the Why view shows it: the thread-v2 node fields, without branch membership. */
-export interface WhyNode {
-  id: string;
-  kind: RecordKind;
-  title: string;
-  createdAt: string;
-  trust: TrustLevel;
-  contextType?: string | null;
-  status?: string | null;
-  outcomeStatus?: string | null;
-}
-
-/** The declared causes of one edge type. */
-export interface WhyCauseGroup {
-  edgeType: string;
-  targets: WhyNode[];
-}
-
-/** The records a decision cause spawned (other records declared decided_by it). */
-export interface WhySpawned {
-  decisionId: string;
-  /** TRUE number of other records with a declared decided_by edge to the decision. */
-  total: number;
-  /** Up to `why.spawnedMax` of them, newest first. */
-  records: WhyNode[];
-}
-
-export interface WhySeriesEntry extends WhyNode {
-  /** Always true: a series link is suggested (possibly_supersedes), never declared. */
-  guessed: true;
-  isCurrent: boolean;
-}
-
-export interface WhyBeforeEntry extends WhyNode {
-  /** Always true: placed by createdAt on the branch, NOT by an edge. */
-  byTime: true;
-}
-
-export interface WhyResult {
-  record: WhyNode;
-  causes: WhyCauseGroup[];
-  spawned: WhySpawned[];
-  branch: { id: string; title: string } | null;
-  series: WhySeriesEntry[];
-  before: WhyBeforeEntry[];
-  counts: { declared: number; guessed: number };
-}
+/** The Why wire types are declared once in @mandrel/contracts (treewalkerMap.ts). */
+export type { WhyNode, WhyCauseGroup, WhySpawned, WhySeriesEntry, WhyBeforeEntry, WhyWalk, WhyResult };
 
 /** Raised when the record is not a live record in the caller's scope (→ 404, no record fields). */
 export class WhyRecordNotFoundError extends Error {
@@ -252,6 +209,19 @@ export class TreeWalkerWhyService {
         .slice(-w.beforeMax)
         .map((n) => ({ ...n, byTime: true as const }));
 
+      // WALK: the same member set and chronological order as `before`, with the record itself in it.
+      let walk: WhyWalk | null = null;
+      if (branchData) {
+        const members = [selfNode, ...before.map(node)].sort(chronological);
+        const at = members.findIndex((m) => m.id === id);
+        walk = {
+          prev: at > 0 ? members[at - 1] : null,
+          next: at < members.length - 1 ? members[at + 1] : null,
+          position: at + 1,
+          total: members.length,
+        };
+      }
+
       const spineRec = spineId ? branchData?.records.get(spineId) : undefined;
       return {
         record: selfNode,
@@ -260,6 +230,7 @@ export class TreeWalkerWhyService {
         branch: spineId && spineRec ? { id: spineId, title: branchNameOf(spineRec, config).name } : null,
         series,
         before: beforeNodes,
+        walk,
         counts: { declared: countOf(declared), guessed: countOf('guessed') },
       };
     } catch (error) {

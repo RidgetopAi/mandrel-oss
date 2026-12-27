@@ -1,23 +1,7 @@
 /**
- * actorRegistry (Command backend) — the first-party principal taxonomy, mirrored from the
- * mcp-server's single source so `GET /api/tasks/actor-options` can label the built-in half
+ * actorRegistry (Command backend) — the first-party principal taxonomy, read from
+ * `@mandrel/contracts`, so `GET /api/tasks/actor-options` can label the built-in half
  * of its suggestion list.
- *
- * ── WHY THIS IS A MIRROR AND NOT AN IMPORT ────────────────────────────────────────────
- * The taxonomy is declared ONCE, in `mcp-server/src/config/actorRegistry.ts`
- * (`BUILTIN_ACTOR_KINDS`, `ACTOR_PREFIX_RULES`). This backend cannot import or read it:
- *   - the two are separate services with no shared package (the same constraint
- *     `config/sessionActor.ts` states for `normalizeActor`);
- *   - `mandrel-command/backend/Dockerfile` copies `backend/` and `backend/dist` into the
- *     runtime image and nothing else, so `mcp-server/src/...` does not exist at this
- *     process's runtime — a `readFileSync` derivation would return the C1 third state
- *     ("could not measure") in the container and would have to guess what to do with it.
- *
- * So the copy is unavoidable, and the anti-drift job moves to a GUARD instead of to
- * discipline: `__tests__/actorRegistryDrift.test.ts` parses the mcp-server file off disk
- * and asserts SET EQUALITY with the maps below, in BOTH directions. Adding, removing,
- * renaming or re-kinding an actor over there turns this repo RED and names the actor.
- * (Same technique as `__tests__/mcpReadAllowlist.guard.test.ts` against `opRegistry.ts`.)
  *
  * ── TRUST MODEL ───────────────────────────────────────────────────────────────────────
  * This is ATTRIBUTION, never authorization. Nothing here restricts what a caller may
@@ -25,62 +9,22 @@
  * These values are SUGGESTIONS and LABELS only.
  */
 
-/** The three principal kinds an actor can classify to. Mirrors the mcp-server `ActorKind`. */
-export type ActorKind = 'human' | 'agent' | 'automation';
+import {
+  ACTOR_PREFIX_RULES,
+  BUILTIN_ACTOR_KINDS,
+  type ActorKind,
+} from '@mandrel/contracts';
 
 /**
- * MIRROR of `BUILTIN_ACTOR_KINDS` in `mcp-server/src/config/actorRegistry.ts`.
- * Keys are already normalized (lowercase slugs). Pinned by actorRegistryDrift.test.ts.
- *
- * ⚠️ WHAT THIS MIRROR DOES NOT COVER — read before assuming the list is the whole roster
- * (Reviewer N2 on an earlier task; documented rather than closed, and here is why).
- *
- * The mcp-server's EFFECTIVE registry is `BUILTIN_ACTOR_KINDS` overlaid with the env var
- * `MANDREL_ACTOR_REGISTRY_EXTRA` ("name:kind,…"), applied by its `resolveRegistry()`. This
- * mirror carries only the CODE-DECLARED half, because the env var is read in a DIFFERENT
- * PROCESS: the mcp-server container's environment, not this backend's. Reading our own
- * `process.env` for it would answer a question about someone else's process — a confidently
- * wrong instrument, and it would silently disagree with the real registry the moment the two
- * containers' env differ, which is exactly the kind of second representation the rest of
- * this file exists to prevent. So the drift guard deliberately compares code to code.
- *
- * THE ONLY OBSERVABLE CONSEQUENCE is a MISSING SUGGESTION, never a wrong or blocked value:
- * an env-extended actor does not appear in the `builtin` half of `GET /api/tasks/actor-options`
- * until it has actually held a session or a task in scope, at which point the `sessions` /
- * `tasks` halves surface it with real usage counts. Nothing rejects it in the meantime —
- * `tasks.assigned_to` is free-form and the Assignee control accepts free text by design.
- *
- * IT WOULD MATTER if the combobox were ever expected to present a customer's CONFIGURED
- * roster rather than their OBSERVED one. That is a different feature (a real actors table
- * or an endpoint the mcp-server serves from its own env) — not a wider mirror.
+ * The shared roster covers the CODE-DECLARED half only. The mcp-server's effective registry
+ * also overlays `MANDREL_ACTOR_REGISTRY_EXTRA`, which is read in that container's
+ * environment, not this one. The only observable consequence is a missing suggestion: an
+ * env-extended actor does not appear in the `builtin` half of `GET /api/tasks/actor-options`
+ * until it has held a session or a task, when the `sessions` / `tasks` halves surface it.
+ * Nothing rejects it — `tasks.assigned_to` is free-form.
  */
-export const BUILTIN_ACTOR_KINDS: Readonly<Record<string, ActorKind>> = {
-  operator: 'human',
-  carol: 'human',
-  coordinator: 'agent',
-  reviewer: 'agent',
-  researcher: 'agent',
-  'ops-bot': 'agent',
-  auditor: 'agent',
-  builder: 'agent',
-  anonymous: 'agent',
-  tick: 'automation',
-  'deploy-smoke': 'automation',
-  cron: 'automation',
-  // Mirror of the same line in the mcp-server source. Adding it in ONE
-  // of the two files turns actorRegistryDrift.test.ts RED by design — that guard is the
-  // reason this pair cannot silently diverge.
-  'coordinator-alert-sink': 'automation',
-} as const;
-
-/**
- * MIRROR of `ACTOR_PREFIX_RULES` in `mcp-server/src/config/actorRegistry.ts`. Ordered;
- * first match wins. Pinned by actorRegistryDrift.test.ts.
- */
-export const ACTOR_PREFIX_RULES: ReadonlyArray<{ prefix: string; kind: ActorKind }> = [
-  { prefix: 'builder-', kind: 'agent' },
-  { prefix: 'reviewer-', kind: 'agent' },
-];
+export { ACTOR_PREFIX_RULES, BUILTIN_ACTOR_KINDS };
+export type { ActorKind };
 
 /**
  * The dedup key for two spellings of the same assignee: trim + lowercase, and NOTHING

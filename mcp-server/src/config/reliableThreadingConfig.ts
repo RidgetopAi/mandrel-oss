@@ -172,22 +172,10 @@ export const ANCHOR_PROJECT_FALLBACK_ENABLED: boolean = envBool(
  * ANCHOR_STRICT_SESSION_KEYING — refuse a SHARED anchor key instead of
  * silently using one.
  *
- * THE DEFECT THIS CLOSES: the anchor's session key falls back to the CONNECTION id when no
- * DB session is resolved for the connection (handlers/project.ts resolveAnchorKeying), and
- * for every header-less HTTP caller that connection id is the SHARED transport literal
- * ('http-default' / 'default-session'). So two unrelated header-less callers read, merge
- * onto, and clear ONE anchor — the cross-session thread-anchor leak (sibling of the
- * current-project shared-slot leak).
- *
- * ON: a connection with NO resolved DB session (ActiveSessionStore miss) gets NO anchor:
- * thread_set / thread_current / thread_clear fail LOUD with a typed error
- * (ANCHOR_NO_SESSION_IDENTITY, handlers/project.ts AnchorSessionKeyError), and the
- * context_store auto-thread read returns no-anchor (falls through to the B1 no-orphan
- * inference) with the skip SURFACED in the response. Never silently shared.
- *
- * OFF (THE DEFAULT — a past incident, shipped dark): byte-identical legacy behavior, including
- * the shared-literal fallback, so the fleet is unaffected on the next deploy. The operator
- * tenant enables it explicitly.
+ * ON: a connection with NO resolved DB session (ActiveSessionStore miss) gets NO position key
+ * (a header-less caller has no connection id to fall back to): branch_open / branch_close fail
+ * LOUD with a typed error (ANCHOR_NO_SESSION_IDENTITY, handlers/project.ts AnchorSessionKeyError)
+ * and the position read reports the skip. OFF (THE DEFAULT, shipped dark): no refusal.
  *
  * CALL-TIME READ, deliberately unlike this module's load-time consts: it mirrors
  * actorIdentityConfig.compositeActorEnabled() (the identity-stack read discipline) so tests

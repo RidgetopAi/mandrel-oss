@@ -54,13 +54,14 @@ import {
 } from '../services/handoffSupersession.js';
 import { READ_HANDOFF_SUPERSEDES_TAG_PREFIX } from '../config/handoffLaneConfig.js';
 import { trustForRecord } from '../services/trust.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 
 async function freshCase(label: string): Promise<{ projectId: string; conn: string }> {
@@ -72,7 +73,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `p2ho-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 
@@ -279,6 +280,35 @@ describe('an earlier task — write-side pairing is EXACT-tag; an explicit prede
     expect(c.report.source).toBe(HANDOFF_PREDECESSOR_SOURCE.timeline);
     expect(await band(yHead.id)).toBe(yBand);
     expect(await band(xHead.id)).toBe('superseded');
+  });
+
+  test('an UNTAGGED handoff citing a ws:coordinator head via context: mints no edge to it, its band unchanged (incident shape, read-rule mutant)', async () => {
+    const { conn } = await freshCase('ctxuntagged');
+    const h = await storeHandoff(conn, `incident H ${STAMP}`, [ws(READ_HANDOFF_DEFAULT_LANE())]);
+    const hBand = await band(h.id);
+    expect(hBand).not.toBe('superseded');
+    const c = await storeHandoff(conn, `incident C ${STAMP} — cites ${h.id.slice(0, 8)}`, [
+      `context:${h.id.slice(0, 8)}`,
+    ]);
+    // Untagged pairs only with untagged: nothing to pair with, and the citation is no edge.
+    expect(await supersedesRows(c.id)).toEqual([]);
+    expect(c.report.predecessorId).toBeNull();
+    expect(c.report.warning).toContain(untaggedHandoffWarning());
+    expect(await band(h.id)).toBe(hBand);
+  });
+
+  test('a ws:coordinator handoff citing an UNTAGGED head via context: mints no edge to it (reverse incident shape)', async () => {
+    const { conn } = await freshCase('ctxreverse');
+    const u = await storeHandoff(conn, `reverse U ${STAMP}`);
+    const uBand = await band(u.id);
+    expect(uBand).not.toBe('superseded');
+    const c = await storeHandoff(conn, `reverse C ${STAMP} — cites ${u.id.slice(0, 8)}`, [
+      ws(READ_HANDOFF_DEFAULT_LANE()),
+      `context:${u.id.slice(0, 8)}`,
+    ]);
+    expect(await supersedesRows(c.id)).toEqual([]);
+    expect(c.report.predecessorId).toBeNull();
+    expect(await band(u.id)).toBe(uBand);
   });
 
   test('a context: tag naming a NON-handoff is ignored; the timeline runs', async () => {

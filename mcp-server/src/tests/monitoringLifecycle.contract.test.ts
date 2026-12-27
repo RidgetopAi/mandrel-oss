@@ -31,8 +31,10 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { nodeModulesBin } from './helpers/nodeModulesPath.js';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TSX = path.resolve(HERE, '../../node_modules/.bin/tsx');
+const TSX = nodeModulesBin('tsx');
 const CHILD = path.join(HERE, 'fixtures', 'monitoringLifecycleChild.ts');
 
 /**

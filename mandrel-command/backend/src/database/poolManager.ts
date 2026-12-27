@@ -1,6 +1,7 @@
 import { Pool, PoolConfig, PoolClient } from 'pg';
 import { config } from '../config/environment';
 import { dbLogger } from '../config/logger';
+import { servicePoolSettings } from '../config/dbPool';
 
 /**
  * TR008-4: Optimized Database Pool Manager for Backend Service
@@ -56,9 +57,9 @@ class BackendPoolManager {
       port: config.database.port,
 
       // Optimized pool settings for backend service
-      max: 15, // Backend needs fewer connections than MCP server
-      min: 3, // Maintain minimum connections
-      idleTimeoutMillis: 30000,
+      // max / min / idleTimeoutMillis come from config/dbPool.ts (DATABASE_POOL_MAX,
+      // DATABASE_POOL_IDLE_TIMEOUT_MS; defaults 15 / 3 / 30000, min capped at max).
+      ...servicePoolSettings(),
       connectionTimeoutMillis: 5000,
       maxUses: 7500, // Recycle connections after 7500 uses
 

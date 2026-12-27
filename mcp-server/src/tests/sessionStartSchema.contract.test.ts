@@ -1,14 +1,14 @@
 /**
  * Session-Start Schema Contract Test  (the executable fuse for Fault 2)
  *
- * Fault 2 from the signal trace: POST /api/v2/sessions/start returned HTTP 500
+ * Fault 2 from the signal trace: starting a session through the tracker failed with
  *   `column "session_goal" of relation "sessions" does not exist`
  * because SessionRepo.create()'s INSERT writes session_goal / tags / ai_model,
  * but no migration ever added those columns. The feature never worked at the
  * data layer. Migration 041_add_session_goal_tags_ai_model.sql adds them.
  *
- * This test drives the EXACT production code path the HTTP route uses
- * (SessionAnalyticsHandler.startSession, the same call the controller makes)
+ * This test drives the production session-creation path
+ * (SessionTracker.startSession, the call the automatic flow and the session_start tool make)
  * with a sessionGoal, tags, and aiModel, then asserts the row was created AND
  * persisted all three values.
  *
@@ -24,7 +24,7 @@
 
 import { describe, test, expect, afterAll } from 'vitest';
 import { db } from '../config/database.js';
-import SessionAnalyticsHandler from '../handlers/sessionAnalytics.js';
+import { SessionTracker } from '../services/session/SessionTracker.js';
 
 describe('Session-start schema contract (Fault 2 fuse)', () => {
   const createdSessionIds: string[] = [];
@@ -47,9 +47,10 @@ describe('Session-start schema contract (Fault 2 fuse)', () => {
     const tags = ['smoke', 'contract'];
     const aiModel = 'claude-contract-test';
 
-    // Same handler the POST /api/v2/sessions/start controller invokes:
     // startSession(projectId, title, description, sessionGoal, tags, aiModel, sessionType)
-    const result = await SessionAnalyticsHandler.startSession(
+    // 1) On the OLD schema the INSERT inside SessionRepo.create threw, so this call
+    //    rejects and no row would exist below.
+    const startedId = await SessionTracker.startSession(
       undefined,
       title,
       'schema drift regression guard',
@@ -57,11 +58,7 @@ describe('Session-start schema contract (Fault 2 fuse)', () => {
       tags,
       aiModel
     );
-
-    // 1) The start call reports success. On the OLD schema the INSERT inside
-    //    SessionRepo.create threw (HTTP 500), so this would be false / throw and
-    //    no row would exist below.
-    expect(result.success).toBe(true);
+    expect(startedId).toBeTruthy();
 
     // 2) The INSERT actually landed a row carrying all three previously-missing
     //    columns. We read the row directly (by the unique title) rather than via

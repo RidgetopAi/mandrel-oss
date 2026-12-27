@@ -44,7 +44,7 @@ import { db } from '../config/database.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
 import { taskClaimService } from '../services/taskClaim.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import {
   STRESS_CONFIG,
   spawnWorkers,

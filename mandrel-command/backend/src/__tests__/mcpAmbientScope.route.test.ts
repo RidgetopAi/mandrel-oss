@@ -148,7 +148,8 @@ describe('POST /api/mcp/tools/:toolName — ambient project scope (the ref-less 
       'context_get_recent',
       { arguments: { limit: 3 } },
       'usolo-name',
-      PROJECT_A // the binding IS the fix — asserted, not implied
+      PROJECT_A, // the binding IS the fix — asserted, not implied
+      'usolo'
     );
   });
 
@@ -188,7 +189,8 @@ describe('POST /api/mcp/tools/:toolName — ambient project scope (the ref-less 
       'context_get_recent',
       { arguments: {} },
       'umulti-name',
-      PROJECT_B
+      PROJECT_B,
+      'umulti'
     );
     // The grant table is not consulted on this path — the middleware already authorized.
     expect(ProjectAccessService.listAccessibleProjectIds).not.toHaveBeenCalled();
@@ -217,7 +219,8 @@ describe('POST /api/mcp/tools/:toolName — ambient project scope (the ref-less 
       'context_search',
       { arguments: { query: 'q', projectId: 'a-project-name' } },
       'uzero-name',
-      PROJECT_A
+      PROJECT_A,
+      'uzero'
     );
   });
 
@@ -245,7 +248,8 @@ describe('POST /api/mcp/tools/:toolName — ambient project scope (the ref-less 
       'mandrel_ping',
       { arguments: { message: 'hi' } },
       'uzero-name',
-      undefined // no binding — and no project data flows through this handler
+      undefined, // no binding — and no project data flows through this handler
+      'uzero'
     );
     expect(ProjectAccessService.listAccessibleProjectIds).not.toHaveBeenCalled();
   });

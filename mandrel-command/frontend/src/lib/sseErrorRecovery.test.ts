@@ -176,7 +176,7 @@ describe('SSE Error Scenarios and Recovery (Frontend)', () => {
       es.simulateError();
 
       expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ['dashboardStats'],
+        queryKey: ['dashboard'],
       });
     });
 
@@ -281,7 +281,7 @@ describe('SSE Error Scenarios and Recovery (Frontend)', () => {
       es.simulateEvent('tasks', event);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
 
     it('should invalidate correct caches for context events', async () => {
@@ -304,9 +304,8 @@ describe('SSE Error Scenarios and Recovery (Frontend)', () => {
 
       es.simulateEvent('contexts', event);
 
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts', 'list'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts', 'stats'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
 
     it('should dispatch custom window events for task updates', async () => {
@@ -531,7 +530,7 @@ describe('SSE Error Scenarios and Recovery (Frontend)', () => {
 
       // Each should have triggered cache invalidation
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts', 'list'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['decisions'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['projects'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sessions'] });

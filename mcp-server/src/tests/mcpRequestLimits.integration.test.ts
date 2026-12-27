@@ -26,7 +26,6 @@ const TEST_ENV: Record<string, string> = {
   AIDIS_SKIP_STDIO: process.env.AIDIS_SKIP_STDIO || 'true',
 };
 
-import { runScopedTmpPath } from './helpers/runScopedTmp.js';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { AddressInfo } from 'node:net';
 import { reserveEphemeralPort } from './helpers/ephemeralPort.js';
@@ -93,7 +92,6 @@ beforeAll(async () => {
   vi.stubEnv('MCP_BRIDGE_AUTH_ENABLED', 'true');
   vi.stubEnv('MCP_ALLOWED_HOSTS', `127.0.0.1:${port},localhost:${port},127.0.0.1,localhost`);
   vi.stubEnv('MANDREL_AIDIS_MCP_PORT', String(port));
-  vi.stubEnv('AIDIS_PORT_REGISTRY', runScopedTmpPath('mandrel-limits-itest-port-registry.json'));
 
   const { RemoteMcpTransport } = await import('../server/remoteMcpTransport.js');
   const { HealthServer } = await import('../server/healthServer.js');
@@ -111,15 +109,29 @@ afterAll(async () => {
   }
 });
 
+describe('removed routes answer 404 — no side door is mounted for project primary', () => {
+  it('POST /api/v2/projects/<uuid>/set-primary with the valid bearer token → 404', async () => {
+    const path = '/api/v2/projects/00000000-0000-4000-8000-000000000000/set-primary';
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, ...AUTH },
+      body: '{}',
+    });
+    expect(res.status).toBe(404);
+    // The app's catch-all 404 body — a mounted handler answering "project not found" for an
+    // unknown uuid has a different body, so this tells a deleted route from a live one.
+    expect(await res.json()).toEqual({ error: 'Not found', path });
+  });
+});
+
 describe('MCP request limits — auth runs before any body is parsed', () => {
   // Every route on this app that reads a request body. Unauthenticated, each must answer 401
   // to a body a parser would refuse — proof that no parser ran ahead of the guard.
   const BODY_ROUTES = [
     '/mcp',
     '/mcp/tools/mandrel_ping',
-    '/api/v2/projects/00000000-0000-4000-8000-000000000000/set-primary',
-    '/api/v2/sessions/00000000-0000-4000-8000-000000000000/activities',
     '/api/decisions/00000000-0000-4000-8000-000000000000/answer',
+    '/api/decisions/00000000-0000-4000-8000-000000000000/discuss',
   ];
 
   it.each(BODY_ROUTES)('unauthenticated malformed JSON on POST %s → 401, not a parse error', async (route) => {

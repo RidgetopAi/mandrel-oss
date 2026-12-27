@@ -40,6 +40,7 @@ import { db } from '../config/database.js';
 import { decisionsRoutes } from '../routes/decisions.routes.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { inCtxScope, principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const PROJ_NAME = `decision-learning-loop-${STAMP}`;
@@ -51,7 +52,7 @@ const PROJ_NAME = `decision-learning-loop-${STAMP}`;
 // most recently. Every assertion in this file is about rows in PROJ_NAME, so the
 // connection says so instead of letting row ordering answer.
 const CONN = `decision-learning-loop-conn-${STAMP}`;
-const CTX = { connectionId: CONN };
+const CTX = principalCtx(CONN);
 const TITLE = `Adopt pgvector for embeddings ${STAMP}`;
 
 let projectId: string;
@@ -74,7 +75,7 @@ async function viaPublicTool(
   handler: (a: any, ctx: typeof CTX) => Promise<any>,
 ) {
   const validated = validateToolArguments(toolName, rawArgs);
-  return handler(validated, CTX);
+  return inCtxScope(CTX, () => handler(validated, CTX));
 }
 
 describe('decision learning loop (capture → evaluate → correct via public tools, zero SQL)', () => {

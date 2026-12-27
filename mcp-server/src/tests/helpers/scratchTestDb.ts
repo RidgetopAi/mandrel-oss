@@ -1,3 +1,4 @@
+// scratch-db-exempt-file: names the provisioner only in its error text; resolves the run DB (DATABASE_NAME) and derives nothing.
 /**
  * Resolve the disposable, migrated database a DB-backed test must run against —
  * or FAIL LOUDLY. There is deliberately no default.

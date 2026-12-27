@@ -2,9 +2,9 @@
  * projectHeaders — the ONE place that decides the AMBIENT `X-Project-ID` header
  * (fix the class, centralize the check — no N drifting copies).
  *
- * Both ambient call sites delegate here: the axios request interceptor
- * (services/api.ts) and the generated-OpenAPI header resolver (api/client.ts). They must
- * agree exactly — attaching a corrupt/synthetic/UNASSIGNED id makes the backend project
+ * The ambient call site delegates here: the axios request interceptor
+ * (services/api.ts). It must
+ * agree with this rule exactly — attaching a corrupt/synthetic/UNASSIGNED id makes the backend project
  * middleware 400 EVERY /api call and wedge the app.
  *
  * ════════════════════════════════════════════════════════════════════════════════════
@@ -14,7 +14,7 @@
  * (api/http/projectScope.ts) from its OWN selection. This resolver only answers for
  * requests nobody scoped, and it is TRANSITIONAL: the end state is deleting it and the
  * localStorage keys entirely. Its remaining consumers are the checklist for that job —
- * the SSE subscription, `api/embeddingsClient.ts`, every `requireWriteProjectId` write
+ * the SSE subscription, every `requireWriteProjectId` write
  * that nobody scoped, and both client interceptors.
  *
  * ── THE FALLBACK LADDER (an earlier epic §A2) ──────────────────────────────────────────
@@ -33,7 +33,7 @@
  *   1. `aidis_selected_project`   — the ambient project ProjectContext derives.
  *   2. `aidis_current_project`    — the legacy mirror. An independent rung in practice:
  *                                   it survives a purge of (1) and is what
- *                                   embeddingsClient historically read.
+ *                                   the retired embeddings client historically read.
  *   3. `aidis_user_settings.defaultProjectId` — the SETTINGS CACHE. Genuinely
  *                                   independent: it is written by SettingsContext from
  *                                   the server's per-user preference, it is not touched
@@ -248,7 +248,7 @@ export const resolveProjectHeader = (): string | undefined => {
     // Rung 4 — the in-memory mirror. The only rung that survives a storage wipe.
     if (rememberedAmbientProjectId) {
       // HEAL, don't limp: re-seat the keys so rungs 1/2 answer next time and every other
-      // storage reader (SSE, embeddingsClient) sees a scope again too.
+      // storage reader (SSE) sees a scope again too.
       const payload = JSON.stringify({ id: rememberedAmbientProjectId });
       localStorage.setItem(STORED_PROJECT_KEY, payload);
       localStorage.setItem(LEGACY_PROJECT_KEY, payload);

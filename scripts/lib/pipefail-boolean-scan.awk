@@ -30,6 +30,9 @@
 #   pipefail boolean safe. Scanning heredoc bodies costs a small amount of
 #   over-match (fixtures that deliberately contain the banned shape) and that is
 #   what the exception marker is for.
+#   Quote state carries ACROSS LINES in both passes (a quoted string may span lines),
+#   and comment stripping tracks `$( )` nesting so an inner quote inside a
+#   substitution is not mistaken for the end of the enclosing string.
 #   Comments are stripped with WORD-BOUNDARY correctness: bash starts a comment at
 #   the start of any WORD, and metacharacters delimit words, so `:;#`, `x &#` and
 #   `y |#` are all comments. That exact hole produced a false GREEN in this repo
@@ -55,7 +58,7 @@
 BEGIN {
   SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
   SEP = sprintf("%c", 2)          # stage separator, cannot occur in shell source
-  d = 0
+  d = 0; psq = 0; pdq = 0; pd = 0; sq = 0; dq = 0
   ctype[0] = "TOP"; boolin[0] = 0
   reset_seg(0, 0)
 }
@@ -139,14 +142,25 @@ function pop(   dd) {
 }
 
 {
-  # ---- pass 1: strip comments, quote-aware + word-boundary-correct ----
-  line = $0; stripped = ""; sq = 0; dq = 0; n = length(line)
+  # ---- pass 1: strip comments, quote-aware + nesting-aware + word-boundary-correct ----
+  # Quote state (psq/pdq) and the stack of enclosing double-quote states (pstk)
+  # PERSIST across lines: a quoted string routinely spans lines (`python3 -c '`
+  # + body, a multi-line SQL/JSON/curl body) and its `#` and parens are data. Inside
+  # `"...$( ... )..."` the substitution body is code again, so `$(` pushes the
+  # double-quote state and `)` pops it — otherwise an inner `"` would be read as
+  # closing the OUTER string and a later `(#` would be stripped as a comment.
+  line = $0; stripped = ""; n = length(line)
   for (i = 1; i <= n; i++) {
     c = substr(line, i, 1)
-    if (!sq && c == BS) { stripped = stripped c; i++; if (i <= n) stripped = stripped substr(line, i, 1); continue }
-    if (!dq && c == SQ) { sq = !sq; stripped = stripped c; continue }
-    if (!sq && c == DQ) { dq = !dq; stripped = stripped c; continue }
-    if (!sq && !dq && c == "#") {
+    if (!psq && c == BS) { stripped = stripped c; i++; if (i <= n) stripped = stripped substr(line, i, 1); continue }
+    if (!pdq && c == SQ) { psq = !psq; stripped = stripped c; continue }
+    if (!psq && c == DQ) { pdq = !pdq; stripped = stripped c; continue }
+    if (!psq && c == "$" && substr(line, i+1, 1) == "(") {
+      pstk[pd++] = pdq; pdq = 0; stripped = stripped "$("; i++; continue
+    }
+    if (!psq && !pdq && c == "(") { pstk[pd++] = 0; stripped = stripped c; continue }
+    if (!psq && !pdq && c == ")") { if (pd > 0) pdq = pstk[--pd]; stripped = stripped c; continue }
+    if (!psq && !pdq && c == "#") {
       p = (i == 1) ? "" : substr(line, i-1, 1)
       if (i == 1 || p ~ /[ \t;&|()<>]/) break
     }
@@ -157,7 +171,7 @@ function pop(   dd) {
   # State (d, ctype, indtest, ...) deliberately PERSISTS across lines: a shell
   # `if` or `$( ` routinely spans lines, and resetting per line would lose the
   # boolean context of a multi-line condition.
-  L = stripped; n = length(L); sq = 0; dq = 0
+  L = stripped; n = length(L)
   for (i = 1; i <= n; i++) {
     c = substr(L, i, 1)
     nx = (i < n) ? substr(L, i+1, 1) : ""
@@ -242,15 +256,17 @@ function pop(   dd) {
 # This parser carries state across lines, and three separate bugs have proved it
 # can LOSE that state and go silently dark over the rest of a file (a herestring
 # read as a heredoc, `$(( a << b ))` read as a heredoc, a heredoc body with an
-# unbalanced `$(`). Measured by Reviewer at an earlier change: 25 of 252 files ended the
-# scan with an unclosed nesting level, up to d=34, and the ban reported GREEN.
+# unbalanced `$(`). Measured earlier: 25 of 252 files ended the scan with an
+# unclosed nesting level, up to d=34, and the ban reported GREEN. Quote state now
+# carries across lines too, so a quote still open at END of file is the same kind
+# of lost state and is reported the same way.
 #
 # An unbalanced end-of-scan means the parse is not trustworthy for that file. Say
 # so, loudly, as a finding. This is DEFENCE IN DEPTH and not the primary defence:
 # the then/do bug above corrupted the answer without moving `d` at all, which is
 # why the suite ALSO cross-checks every line against a stateless second opinion.
 END {
-  if (d > 0 || indtest > 0 || ahd > 0) {
-    printf "%s\t%d\tSTATE-LOST\tdepth=%d dtest=%d arith=%d\tparser ended the file with an unclosed nesting level; its answers for this file are not trustworthy\n", FNAME, NR, d, indtest, ahd
+  if (d > 0 || indtest > 0 || ahd > 0 || sq || dq || psq || pdq) {
+    printf "%s\t%d\tSTATE-LOST\tdepth=%d dtest=%d arith=%d quote=%d\tparser ended the file with an unclosed nesting level; its answers for this file are not trustworthy\n", FNAME, NR, d, indtest, ahd, (sq || dq || psq || pdq)
   }
 }

@@ -41,7 +41,8 @@ async function main(): Promise<void> {
 
   // DB-heavy modules imported here so --help and arg errors need no DB env.
   const { db, initializeDatabase, closeDatabase } = await import('../src/config/database.js');
-  const { runGraphBackfill, ORPHAN_COUNT_SQL } = await import('../src/services/graphBackfill.js');
+  const { runGraphBackfill } = await import('../src/services/graphBackfill.js');
+  const { ORPHAN_COUNT_SQL } = await import('../src/repos/graphBackfillRepo.js');
   const { GRAPH_BACKFILL_ENABLED } = await import('../src/config/graphBackfillConfig.js');
 
   if (!GRAPH_BACKFILL_ENABLED) {

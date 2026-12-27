@@ -1,5 +1,6 @@
+import { opCall } from '../services/callerOpCall.js';
 import { formatRecordRef } from '../config/commandUrlConfig.js';
-import { projectHandler } from '../handlers/project.js';
+import { projectHandler } from '../handlers/project.js'; import { projectsForListing } from '../services/projectListVisibility.js';
 import { boundProjectInForce } from '../services/effectiveProjectScope.js';
 import { switchProjectWithValidation } from '../services/projectSwitchValidator.js';
 // The ONE renderer for "what does deleting this project destroy". Both sentences below
@@ -25,19 +26,15 @@ import type { McpResponse } from '../utils/mcpFormatter.js';
 import type { RouteContext } from './index.js';
 import { logger } from '../utils/logger.js';
 import { DEFAULT_PERSONAL_PROJECT_NAME } from '../config/defaultProjectConfig.js';
-
 /**
  * Project Management Routes
  * Handles: project_list, project_create, project_switch, project_current, project_info, project_insights
  */
 class ProjectRoutes {
-  /**
-   * Get session ID from context for connection-scoped isolation
-   * Uses connectionId if available, otherwise falls back to default
-   */
-  private getSessionId(context?: RouteContext): string {
-    // Use connectionId for session isolation, or fall back to default
-    return context?.connectionId || 'default-session';
+  /** The key a project_switch is tracked under: connection id, else resolved principal id, else actor. */
+  private switchKeyOf(context?: RouteContext): string | undefined {
+    const principal = context?.call?.principal;
+    return context?.connectionId ?? (principal?.status === 'resolved' ? principal.id : undefined) ?? context?.actor;
   }
 
   /**
@@ -68,16 +65,12 @@ class ProjectRoutes {
   /**
    * Handle project listing requests
    */
-  async handleList(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleList(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       logger.info('📋 Project list request received');
-      const sessionId = this.getSessionId(context);
 
-      await projectHandler.initializeSession(sessionId); // Ensure session is initialized
-      // The sessionId argument is the project_list half of `isActive`
-      // ("🟢 (CURRENT)") previously read the GLOBAL 'default-session' slot, so it named a
-      // project unrelated to the caller for every non-default connection, bound or not.
-      const allProjects = await projectHandler.listProjects(args.includeStats !== false, sessionId, args.includeArchived === true);
+      // `isActive` ("🟢 (CURRENT)") is the caller's effective scope.
+      const allProjects = await projectsForListing(await projectHandler.listProjects(args.includeStats !== false, args.includeArchived === true), _context?.call);
 
       // PAGINATION: the validator supplies a bounded limit (default 20)
       // and optional offset. listProjects() returns the full set (ordered updated_at
@@ -96,7 +89,7 @@ class ProjectRoutes {
           content: [{
             type: 'text',
             text: `No projects found\n\n` +
-                  `Create your first project with: project_create`
+                  `Create your first project with: ${opCall('project_create')}`
           }],
           structuredContent: { ok: true, results: [], total: 0, returned: 0, offset, limit },
         };
@@ -120,18 +113,18 @@ class ProjectRoutes {
                `   ID: ${project.id}`;
       }).join('\n\n');
 
-      // Honest truncation note — never silently drop rows.
+      // Honest truncation note — never silently drop rows; suggest a next page only while rows remain.
       const truncationNote = truncated
         ? `\n\nShowing ${projects.length} of ${total}` +
           (offset > 0 ? ` (offset ${offset})` : '') +
-          ` — page with limit/offset (e.g. project_list limit:${limit} offset:${offset + limit}).`
+          (offset + projects.length < total ? ` — page with limit/offset (e.g. ${opCall('project_list', { limit, offset: offset + projects.length }, ` limit:${limit} offset:${offset + projects.length}`)}).` : ' — end of list.')
         : '';
 
       return {
         content: [{
           type: 'text',
           text: `Projects (${projects.length} of ${total})\n\n${projectList}${truncationNote}\n\n` +
-                `Switch projects with: project_switch <name-or-id>`
+                `Switch projects with: ${opCall('project_switch', { project: '<name-or-id>' }, ' <name-or-id>')}`
         }],
         structuredContent: {
           ok: true,
@@ -151,7 +144,7 @@ class ProjectRoutes {
   /**
    * Handle project create requests
    */
-  async handleCreate(args: any): Promise<McpResponse> {
+  async handleCreate(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
       logger.info(`🆕 Project create request: "${args.name}"`);
 
@@ -162,7 +155,7 @@ class ProjectRoutes {
         gitRepoUrl: args.gitRepoUrl,
         rootDirectory: args.rootDirectory,
         metadata: args.metadata
-      });
+      }, context?.call);
 
       return {
         content: [{
@@ -184,7 +177,10 @@ class ProjectRoutes {
    */
   async handleSwitch(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const sessionId = this.getSessionId(context);
+      const sessionId = this.switchKeyOf(context);
+      if (sessionId === undefined) {
+        throw new Error('project_switch: the call carries no connection, principal or actor to key the switch under');
+      }
       logger.info(`🔄 [TS012] Project switch request: "${args.project}" (session: ${sessionId})`);
 
       // Use enhanced validation switching (now from projectSwitchValidator to avoid circular dependency)
@@ -213,7 +209,7 @@ class ProjectRoutes {
 
       // Log failed switch for metrics and monitoring
       const errorMetrics = {
-        sessionId: this.getSessionId(context),
+        sessionId: this.switchKeyOf(context),
         targetProject: args.project,
         switchSuccessful: false,
         timestamp: new Date(),
@@ -229,8 +225,8 @@ class ProjectRoutes {
       if (errorMessage.includes('not found')) {
         userFriendlyMessage += `\n\nTroubleshooting:\n` +
           `- Check if the project name is spelled correctly\n` +
-          `- Use \`project_list\` to see available projects\n` +
-          `- Create the project first with \`project_create\``;
+          `- Use \`${opCall('project_list')}\` to see available projects\n` +
+          `- Create the project first with \`${opCall('project_create')}\``;
       } else if (errorMessage.includes('Pre-switch validation failed')) {
         userFriendlyMessage += `\n\nValidation Issues:\n` +
           `- Session state may be inconsistent\n` +
@@ -268,7 +264,7 @@ class ProjectRoutes {
    * Returns '' for the overwhelmingly common UNBOUND caller, so their output is
    * byte-identical to before.
    */
-  private async bindingProvenance(sessionId: string, effectiveId: string): Promise<{
+  private async bindingProvenance(effectiveId: string): Promise<{
     text: string;
     structured: Record<string, any>;
   }> {
@@ -279,13 +275,12 @@ class ProjectRoutes {
 
     // PROJECT-SCOPE: rung3 — deliberately the INTERACTIVE slot: this line's whole purpose is
     // to show the human path SEPARATELY from the effective scope, so the two are legible.
-    // A pure read (no initializeSession) — never pin rung 3 as a side effect of reporting.
-    const interactive = await projectHandler.getInteractiveProject(sessionId);
+    const interactive = await projectHandler.getInteractiveProject();
 
     const lines = [
       `   🔗 scope source: ${bound.originLabel} — this client is BOUND to ` +
         `${rawValue(bound.name)}, and every read and write is scoped there.`,
-      `   👤 interactive slot (project_switch): ` +
+      `   👤 interactive slot (${opCall('project_switch')}): ` +
         (interactive ? rawValue(interactive.name) : 'unset') +
         (interactive && interactive.id !== effectiveId
           ? ' — NOT in effect while the binding is set'
@@ -319,47 +314,26 @@ class ProjectRoutes {
   // (mandrel-command/frontend/src/contexts/projectResolution.ts) regex-extracts the project
   // name from `Current project: ...`. Do not restyle this surface without migrating that
   // parser to the structured channel first.
-  async handleCurrent(_args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleCurrent(_args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const sessionId = this.getSessionId(context);
-      logger.info(`🔍 Current project request received (session: ${sessionId})`);
+      logger.info('🔍 Current project request received');
 
       // PROJECT-SCOPE: effective — project_current answers "where do my writes land", which
       // an earlier decision binds to the effective scope, not the interactive slot.
-      const project = await projectHandler.getCurrentProject(sessionId);
+      const project = await projectHandler.getCurrentProject();
 
       if (!project) {
-        await projectHandler.initializeSession(sessionId);
-        // PROJECT-SCOPE: effective — re-read after auto-selection; same question, same rung.
-        const initializedProject = await projectHandler.getCurrentProject(sessionId);
-
-        if (!initializedProject) {
-          return {
-            content: [{
-              type: 'text',
-              text: `No project exists yet, so there is nothing to create first.\n\n` +
-                    `The next write (context_store, task_create, decision_record) will land in the default project "${DEFAULT_PERSONAL_PROJECT_NAME}", created automatically.`
-            }],
-            structuredContent: { ok: true, found: false, defaultProject: DEFAULT_PERSONAL_PROJECT_NAME },
-          };
-        }
-
-        const prov = await this.bindingProvenance(sessionId, initializedProject.id);
         return {
           content: [{
             type: 'text',
-            text: `🟢 Current Project: ${rawValue(initializedProject.name)} (auto-selected, ${initializedProject.status})` + prov.text,
+            text: `No project exists yet, so there is nothing to create first.\n\n` +
+                  `The next write (context_store, task_create, decision_record) will land in the default project "${DEFAULT_PERSONAL_PROJECT_NAME}", created automatically.`
           }],
-          structuredContent: {
-            found: true,
-            autoSelected: true,
-            project: this.toRawProject(initializedProject),
-            ...prov.structured,
-          },
+          structuredContent: { ok: true, found: false, defaultProject: DEFAULT_PERSONAL_PROJECT_NAME },
         };
       }
 
-      const prov = await this.bindingProvenance(sessionId, project.id);
+      const prov = await this.bindingProvenance(project.id);
       return {
         content: [{
           type: 'text',
@@ -379,19 +353,18 @@ class ProjectRoutes {
   /**
    * Handle project info requests
    */
-  async handleInfo(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleInfo(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       logger.info(`🔍 Project info request: "${args.project}"`);
 
-      // Caller-scoped `isActive`, same global-slot fix as handleList.
-      const project = await projectHandler.getProject(args.project, this.getSessionId(context), args.includeArchived === true);
+      const project = await projectHandler.getProject(args.project, args.includeArchived === true);
 
       if (!project) {
         return {
           content: [{
             type: 'text',
             text: `Project "${args.project}" not found\n\n` +
-                  `List all projects with: project_list`
+                  `List all projects with: ${opCall('project_list')}`
           }],
           structuredContent: { ok: true, found: false },
         };
@@ -418,7 +391,7 @@ class ProjectRoutes {
                 `Created: ${project.createdAt.toISOString().split('T')[0]}\n` +
                 `Updated: ${project.updatedAt.toISOString().split('T')[0]}\n` +
                 `ID: ${project.id}${metadataInfo}\n\n` +
-                `${project.isActive ? 'This is your current active project' : 'Switch to this project with: project_switch ' + rawValue(project.name)}`
+                `${project.isActive ? 'This is your current active project' : 'Switch to this project with: ' + opCall('project_switch', { project: rawValue(project.name) }, ' ' + rawValue(project.name))}`
         }],
         structuredContent: { found: true, project: this.toRawProject(project) },
       };
@@ -431,31 +404,31 @@ class ProjectRoutes {
    * Handle project update requests (name, description, status, etc.)
    * Identifies the project by id or name (like project_switch).
    */
-  async handleUpdate(args: any): Promise<McpResponse> {
+  async handleUpdate(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
       logger.info(`📝 Project update request: "${args.project}"`);
 
       // Resolve project by id or name first.
-      const existing = await projectHandler.getProject(args.project);
+      const existing = await projectHandler.resolveProject(args.project);
       if (!existing) {
         return {
           content: [{
             type: 'text',
             text: `Project "${args.project}" not found\n\n` +
-                  `List all projects with: project_list`
+                  `List all projects with: ${opCall('project_list')}`
           }],
         };
       }
 
       // Guard against renaming onto an existing project's name.
       if (args.name !== undefined && args.name !== existing.name) {
-        const collision = await projectHandler.getProject(args.name);
+        const collision = await projectHandler.resolveProject(args.name);
         if (collision && collision.id !== existing.id) {
           return {
             content: [{
               type: 'text',
               text: `Cannot rename to "${args.name}": a project with that name already exists\n\n` +
-                    `Choose a different name or list projects with: project_list`
+                    `Choose a different name or list projects with: ${opCall('project_list')}`
             }],
           };
         }
@@ -480,7 +453,7 @@ class ProjectRoutes {
         };
       }
 
-      const project = await projectHandler.updateProject(existing.id, updates);
+      const project = await projectHandler.updateProject(existing.id, updates, context?.call && { call: context.call, connectionId: context.connectionId });
 
       return {
         content: [{
@@ -507,29 +480,28 @@ class ProjectRoutes {
    * policy (refuse non-empty without confirm; refuse active/last project) to
    * projectHandler.deleteProject and formats the outcome.
    */
-  async handleDelete(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleDelete(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       logger.info(`🗑️  Project delete request: "${args.project}" (confirm=${args.confirm === true})`);
 
       // Resolve first so we can compare against the active project for THIS session.
-      const existing = await projectHandler.getProject(args.project);
+      const existing = await projectHandler.resolveProject(args.project);
       if (!existing) {
         return {
           content: [{
             type: 'text',
             text: `Project "${args.project}" not found\n\n` +
-                  `List all projects with: project_list`
+                  `List all projects with: ${opCall('project_list')}`
           }],
         };
       }
 
       // Connection-scoped active-project guard (the handler also checks the
-      // default-session current project; this catches per-connection switches).
-      const sessionId = this.getSessionId(context);
+      // caller's own current project; this catches per-connection switches).
       // PROJECT-SCOPE: effective — refuse to delete the project THIS caller is actually
       // scoped to. For a bound client that is the binding, which is exactly the project its
       // live writes are landing in.
-      const sessionCurrentId = await projectHandler.getCurrentProjectId(sessionId);
+      const sessionCurrentId = await projectHandler.getCurrentProjectId();
       if (sessionCurrentId === existing.id) {
         const counts = await projectHandler.getProjectChildCounts(existing.id);
         // ONE string, both channels — same reason as the delete_refused branch below.
@@ -542,7 +514,7 @@ class ProjectRoutes {
         const message =
           `Refusing to delete "${rawValue(existing.name)}": it is the active project for this session.\n\n` +
           `Owned data: ${describeProjectChildCounts(counts)}.\n` +
-          `Switch to another project first: project_switch <other-project>`;
+          `Switch to another project first: ${opCall('project_switch', { project: '<other-project>' }, ' <other-project>')}`;
         return {
           content: [{ type: 'text', text: message }],
           structuredContent: {
@@ -557,7 +529,7 @@ class ProjectRoutes {
         };
       }
 
-      const result = await projectHandler.deleteProject(args.project, args.confirm === true);
+      const result = await projectHandler.deleteProject(args.project, args.confirm === true, _context?.call && { call: _context.call, connectionId: _context.connectionId });
 
       if (!result.deleted) {
         // No footer of its own: EVERY refusal message the handler returns already carries
@@ -617,25 +589,24 @@ class ProjectRoutes {
    */
   async handleBriefing(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const sessionId = this.getSessionId(context);
+      const sessionId = this.switchKeyOf(context);
       let project;
       if (args.project) {
-        project = await projectHandler.getProject(args.project, sessionId);
+        project = await projectHandler.getProject(args.project);
       } else {
-        await projectHandler.initializeSession(sessionId);
         // PROJECT-SCOPE: effective — the briefing's default project is the caller's
         // EFFECTIVE scope: under a binding the briefing must describe the bound project,
         // never the interactive slot (an injection built from the wrong project is the
         // exact wrong-project hazard the binding exists to prevent).
-        project = await projectHandler.getCurrentProject(sessionId);
+        project = await projectHandler.getCurrentProject();
       }
       if (!project) {
         return {
           content: [{
             type: 'text',
             text: args.project
-              ? `Project "${args.project}" not found\n\nList all projects with: project_list`
-              : 'No current project set — pass `project`, or switch first with project_switch',
+              ? `Project "${args.project}" not found\n\nList all projects with: ${opCall('project_list')}`
+              : 'No current project set — pass `project`, or switch first with ' + opCall('project_switch'),
           }],
           structuredContent: { ok: true, found: false },
         };
@@ -832,13 +803,11 @@ class ProjectRoutes {
    * record back — it is not in the class `project_delete` is in, and a confirmation on a
    * reversible action trains callers to click through the ones that matter.
    */
-  async handleMoveRecord(args: any): Promise<McpResponse> {
+  async handleMoveRecord(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const result = await moveRecord({
-        recordType: args.recordType,
-        recordId: args.recordId,
-        toProject: args.toProject,
-      });
+      const { recordType, recordId, toProject } = args;
+      const call = context?.call && { call: context.call, connectionId: context.connectionId };
+      const result = await moveRecord({ recordType, recordId, toProject }, undefined, call);
 
       // ONE sentence, both channels. It states what MOVED and what deliberately did not,
       // because the things a move leaves behind (a cross-project edge, a stranded position)

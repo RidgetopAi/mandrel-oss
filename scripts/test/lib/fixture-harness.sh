@@ -376,7 +376,7 @@ fh_shim_is_live() {
 # assignments (`source = "code default"`). Same reasoning as
 # fixture_install_gate_libs, which copies wholesale for the same reason.
 fh_mirror_siblings() {
-  local subject="$1" destdir="$2" origdir base
+  local subject="$1" destdir="$2" origdir base repo group
   [[ -r "$subject" ]] || fh_die "subject not readable: $subject"
   origdir="$(cd "$(dirname "$subject")" && pwd)"
   mkdir -p "$destdir" || fh_die "cannot create $destdir"
@@ -388,9 +388,38 @@ fh_mirror_siblings() {
     "$origdir"/*) fh_die "destdir is inside the subject's own directory: $destdir" ;;
   esac
   [[ -e "$destdir/.fh-mirrored" ]] && return 0
+  # AN ops/ SUBJECT FINDS ITS HELPER AND ITS LIBS BY WHERE IT SITS IN THE CHECKOUT
+  # (ops/<group>/x.sh -> ../lib -> the checkout root -> scripts/lib), so a copy dropped
+  # flat into destdir dies on its first line. Lay such a subject out at its repo-relative
+  # path inside a scratch tree that also holds ops/lib and scripts/. fh_copy_subject
+  # prints where the copy landed; callers use that, never destdir/<base>.
+  if [[ "$(basename "$(dirname "$origdir")")" == ops && -d "$origdir/../lib" ]]; then
+    repo="$(cd "$origdir/../.." && pwd)"
+    group="$(basename "$origdir")"
+    case "$destdir/" in
+      "$repo/ops"/*|"$repo/scripts"/*) fh_die "destdir is inside the checkout's own ops/ or scripts/: $destdir" ;;
+    esac
+    mkdir -p "$destdir/ops/$group" || fh_die "cannot create $destdir/ops/$group"
+    cp -a "$origdir/." "$destdir/ops/$group/" || fh_die "cannot mirror $origdir into $destdir"
+    cp -a "$repo/ops/lib" "$destdir/ops/" || fh_die "cannot mirror ops/lib into $destdir"
+    cp -a "$repo/scripts" "$destdir/" || fh_die "cannot mirror scripts/ into $destdir"
+    rm -f "$destdir/ops/$group/$base"
+    : > "$destdir/.fh-mirrored"
+    return 0
+  fi
   cp -a "$origdir/." "$destdir/" || fh_die "cannot mirror $origdir into $destdir"
   rm -f "$destdir/$base"
   : > "$destdir/.fh-mirrored"
+}
+
+# fh_subject_dir <subject> <destdir> — print the directory inside <destdir> where the
+# copy of <subject> lives: <destdir> itself, or <destdir>/ops/<group> for an ops/ subject.
+fh_subject_dir() {
+  local subject="$1" destdir="$2" origdir
+  origdir="$(cd "$(dirname "$subject")" && pwd)"
+  destdir="$(cd "$destdir" && pwd)"
+  if [[ "$(basename "$(dirname "$origdir")")" == ops && -d "$origdir/../lib" ]]; then printf '%s\n' "$destdir/ops/$(basename "$origdir")"
+  else printf '%s\n' "$destdir"; fi
 }
 
 # fh_copy_subject <subject> <destdir> — mirror the siblings, then place a fresh
@@ -403,7 +432,7 @@ fh_mirror_siblings() {
 fh_copy_subject() {
   local subject="$1" destdir="$2" copy
   fh_mirror_siblings "$subject" "$destdir"
-  copy="$destdir/$(basename "$subject")"
+  copy="$(fh_subject_dir "$subject" "$destdir")/$(basename "$subject")"
   cp "$subject" "$copy" || fh_die "cannot copy $subject"
   chmod +x "$copy" 2>/dev/null || true
   printf '%s\n' "$copy"

@@ -20,11 +20,21 @@
  */
 
 import { db } from '../config/database.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
 import { embeddingService } from '../services/embedding.js';
-import { activeEmbeddingColumn, boundEmbeddingText } from '../config/embeddingConfig.js';
+import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
+import type { TechnicalDecision, DecisionOption, DecisionType, ImpactLevel, Alternative } from '../types/decision.js';
+import { buildDecisionEmbeddingText } from '../services/embedding/decisionEmbeddingText.js';
 import { projectHandler } from './project.js';
-import { logDecisionEvent, logEvent } from '../middleware/eventLogger.js';
-import { logger } from '../utils/logger.js';
+import { noCurrentProjectMessage } from '../services/callerOpCall.js';
+import { logDecisionEvent, logEvent } from '../middleware/eventLogger.js'; import { logger } from '../utils/logger.js';
+import {
+  readDecisionOpenShape, setDecisionEmbedding, readDecisionForAnswer,
+  answerDecisionRow, readDecisionForDiscuss, discussDecisionRow, getDecisionRowById,
+  updateDecisionReturning, countDecisionsInProject, countDecisionsByType, countDecisionsByStatus,
+  countDecisionsByImpact, countDecisionsByImplementationStatus, countDecisionOutcomes,
+  countRecentDecisions, countDecisionsByProject, countProjectsWithDecisions, findSimilarDecision,
+} from '../repos/decisionsRepo.js';
 // SCOPE §3.3, folded into P5.5. `decision_record` / `decision_update` stored tags COMPLETELY
 // RAW — the ONLY callers of validateAndNormalizeTags were handlers/context.ts:302 and :1414.
 // ⚠️ IT WARNS AND STORES. The function's contract is "NEVER throws, NEVER rejects, NEVER
@@ -37,138 +47,29 @@ import { validateAndNormalizeTags } from '../utils/threadingTags.js';
 import { tagSpellingWriteWarnings } from '../services/tagSpellingWriteCheck.js';
 import { recordWriteWithoutSession } from '../utils/sessionObservability.js';
 import { metadataMergeSql } from '../utils/metadataMerge.js';
-import { buildSearchMatchPredicate, capSearchLimit } from '../utils/idResolver.js';
+import { capSearchLimit } from '../utils/idResolver.js';
+import { searchDecisionRows, countDecisionRows } from '../repos/decisionSearchRepo.js';
+import type { SearchDecisionsRequest } from '../repos/decisionSearchRepo.js';
+
+export type { SearchDecisionsRequest } from '../repos/decisionSearchRepo.js';
 import { triggerBeliefAdjudication } from '../services/belief/beliefHook.js';
 import { onEmbedFailure } from '../services/embedResilience.js';
 import { IMPLEMENTATION_STATUSES } from '../config/decisionVocab.js';
-import type { OutcomeStatus, ImplementationStatus, AnswerStatus } from '../config/decisionVocab.js';
+import type { DecisionStatus, OutcomeStatus, ImplementationStatus, AnswerStatus } from '../config/decisionVocab.js';
+import { SupersessionRefusedError, refuseSupersededWithoutReplacement } from '../services/decisionSupersession.js';
+import { writeDecisionUpdate } from '../services/decisionUpdateUow.js';
+import { archiveCallOf, type ArchiveRouteContext } from '../services/archiveUow.js';
+import { archiveDecisionOp, restoreDecisionOp, type DecisionArchiveResult } from '../services/decisionArchive.js';
 import { persistDeclaredLimbsForRow } from '../services/declaredLimbsStore.js';
+import { insertDecisionRow } from '../services/decisionRecordUow.js';
+import type { CallContext } from '../identity/callContext.js';
+import { runDecisionInboxWrite } from '../services/decisionAnswerUow.js';
 
-/**
- * Build the hybrid embedding text for a decision, mirroring how context_store
- * combines title + tags + type + content. A decision's "content" is the union of
- * its human-authored prose fields — title, description, rationale, and (when set)
- * the problem statement and success criteria — so a semantically-equivalent query
- * ('critical security decision', 'authentication') lands near the right row.
- *
- * Pure + side-effect-free so it can be reused by record, update, and the backfill.
- */
-export function buildDecisionEmbeddingText(parts: {
-  decisionType?: string | null;
-  title?: string | null;
-  description?: string | null;
-  rationale?: string | null;
-  problemStatement?: string | null;
-  successCriteria?: string | null;
-  tags?: string[] | null;
-}): string {
-  const text = [
-    parts.decisionType ? `Type: ${parts.decisionType}` : '',
-    parts.tags && parts.tags.length ? `Tags: ${parts.tags.join(', ')}` : '',
-    parts.title || '',
-    parts.description || '',
-    parts.rationale || '',
-    parts.problemStatement || '',
-    parts.successCriteria || '',
-  ].map(s => (s || '').trim()).filter(Boolean).join('\n');
-
-  // EMBED-BOUNDED — the decision-side counterpart of the invariant
-  // handlers/context.ts has always had (it embeds only content.substring(0, 1000)).
-  //
-  // THE BUG THIS CLOSES: this text concatenates description + rationale + problemStatement
-  // + successCriteria UNBOUNDED and hands the whole thing to the embedder, which THROWS
-  // above EMBEDDING_MAX_TEXT_LENGTH (8000). Both call sites catch that throw and store the
-  // decision WITHOUT an embedding — so a long decision silently drops out of semantic
-  // search. This was already reachable BEFORE the field-cap fix (the old caps summed to
-  // ~11,255 chars > 8000); raising the prose fields to their TEXT columns' ceiling would
-  // have made it routine. Bounding HERE (in the one shared builder, not at the two call
-  // sites) means record AND re-embed are both covered and a third call site inherits it.
-  //
-  // Truncating the EMBED INPUT never truncates the STORED decision — the full prose is
-  // persisted either way. Leading text still retrieves; no embedding retrieves nothing.
-  return boundEmbeddingText(text);
-}
+export { buildDecisionEmbeddingText };
 
 /** Format a JS number[] as a pgvector literal: `[a,b,c]`. */
 function toVectorLiteral(embedding: number[]): string {
   return `[${embedding.join(',')}]`;
-}
-
-export interface TechnicalDecision {
-  id: string;
-  projectId: string;
-  sessionId: string | null;
-  decisionType: DecisionType;
-  title: string;
-  description: string;
-  rationale: string;
-  problemStatement: string | null;
-  successCriteria: string | null;
-  alternativesConsidered: Alternative[];
-  decisionDate: Date;
-  decidedBy: string | null;
-  stakeholders: string[];
-  status: DecisionStatus;
-  supersededBy: string | null;
-  supersededDate: Date | null;
-  supersededReason: string | null;
-  impactLevel: ImpactLevel;
-  affectedComponents: string[];
-  tags: string[];
-  category: string | null;
-  outcomeStatus: OutcomeStatus;
-  outcomeNotes: string | null;
-  lessonsLearned: string | null;
-  implementationStatus: ImplementationStatus;
-  /** SOFT-DELETE stamp; absent when the projection did not select it. */
-  archivedAt?: Date | null;
-  /**
-   * Arbitrary structured annotations (jsonb, default {}). Persisted from
-   * decision_record(metadata:{...}) (migration 047); mirrors contexts/tasks metadata.
-   */
-  metadata: Record<string, any>;
-  /**
-   * Tag-grammar warnings from THIS write (SCOPE §3.3). Present only when the write produced
-   * one. NOTHING WAS REJECTED AND NOTHING WAS DROPPED — the tag is stored as given (after
-   * canonical casing); this says it probably will not thread the way its prefix implies.
-   */
-  tagWarnings?: string[];
-  /**
-   * Vector-similarity score (0–100) to the search query, populated ONLY by
-   * searchDecisions when a semantic `query` was supplied. Mirrors the `similarity`
-   * surfaced by context_search so callers/UI can rank + display a relevance number.
-   * Undefined for record/update results and for filter-only searches.
-   */
-  similarity?: number;
-
-  // ── THE DECISION INBOX ──────────────────────
-  /** open | discussing | decided. DEFAULT 'decided' — see config/decisionVocab.ts. */
-  answerStatus: AnswerStatus;
-  /** The one-sentence thing being decided. Required (non-empty) whenever answerStatus='open'. */
-  question: string | null;
-  /** Required >=2 entries, each with >=1 pro and >=1 con, whenever answerStatus='open'. */
-  options: DecisionOption[];
-  /** The `options[].key` decision_answer selected. Null until answered. */
-  chosen: string | null;
-  answeredAt: Date | null;
-  answeredBy: string | null;
-  answerNote: string | null;
-  deadline: Date | null;
-}
-
-/**
- * One choice in an open decision's `options` array (migration 104). `pros`/`cons` are
- * REQUIRED non-empty whenever the owning decision's answerStatus is 'open' — enforced by
- * `validateOpenDecisionShape` below, not by this type (a record/update call with
- * answerStatus omitted or 'discussing'/'decided' may carry options with empty pros/cons,
- * or no options at all; the shape is shared, the RULE is conditional on the lane).
- */
-export interface DecisionOption {
-  key: string;
-  label: string;
-  pros: string[];
-  cons: string[];
-  recommended?: boolean;
 }
 
 /**
@@ -267,14 +168,8 @@ export class DecisionInboxActionError extends Error {
   }
 }
 
-export type DecisionType = 
-  | 'architecture' | 'library' | 'framework' | 'pattern' | 'api_design' 
-  | 'database' | 'deployment' | 'security' | 'performance' | 'ui_ux' 
-  | 'testing' | 'tooling' | 'process' | 'naming_convention' | 'code_style';
-
-export type DecisionStatus = 'active' | 'deprecated' | 'superseded' | 'under_review';
-
-export type ImpactLevel = 'low' | 'medium' | 'high' | 'critical';
+export type { DecisionStatus } from '../config/decisionVocab.js';
+export type { TechnicalDecision, DecisionOption, DecisionType, ImpactLevel, Alternative };
 
 // LEARNING-LOOP VOCABULARY — re-exported from the single-source domain
 // (config/decisionVocab.ts) rather than re-declared here. These two unions
@@ -297,20 +192,14 @@ export function normalizeOffset(offset: unknown): number {
   return typeof offset === 'number' && Number.isInteger(offset) && offset > 0 ? offset : 0;
 }
 
-export interface Alternative {
-  name: string;
-  pros: string[];
-  cons: string[];
-  reasonRejected: string;
-  cost?: string;
-  timeframe?: string;
-}
-
 export interface RecordDecisionRequest {
   projectId?: string;
   sessionId?: string;
   /** Connection scope for per-connection session attribution (no global fallback). */
   connectionId?: string;
+  actor?: string; // keys the session lookup when the call has no connection id
+  /** The call's identity. With it the INSERT and its op_events row commit together; without it the legacy pool INSERT runs, counted. */
+  call?: CallContext;
   decisionType: DecisionType;
   title: string;
   description: string;
@@ -344,6 +233,8 @@ export interface RecordDecisionRequest {
 
 export interface UpdateDecisionRequest {
   decisionId: string;
+  /** The call's identity. With it the UPDATE, the supersession writes and the op_events row commit together; without it the event names nobody, counted. */
+  call?: CallContext;
   status?: DecisionStatus;
   outcomeStatus?: OutcomeStatus;
   outcomeNotes?: string;
@@ -368,56 +259,6 @@ export interface UpdateDecisionRequest {
   deadline?: string | null;
 }
 
-export interface SearchDecisionsRequest {
-  projectId?: string;
-  decisionType?: DecisionType;
-  status?: DecisionStatus;
-  // outcomeStatus filters the learning-loop RESULT column (outcome_status), which is a
-  // DIFFERENT column from `status` (the active/deprecated/… lifecycle). This is the
-  // moat-critical read filter: "which decisions FAILED / SUCCEEDED?" — what the GAP1
-  // Evaluator needs and what `status` cannot express.
-  outcomeStatus?: OutcomeStatus;
-  // implementationStatus filters the BUILD column (implementation_status) — a THIRD column,
-  // distinct from both `status` (lifecycle) and `outcomeStatus` (result). This is the
-  // half-executed-decision read: "which decisions are still only PLANNED?" The field was
-  // already returned in every result row but was not queryable, so nothing ever read it in
-  // aggregate and nothing corrected it.
-  implementationStatus?: ImplementationStatus;
-  // THE DECISION INBOX filter: open | discussing | decided —
-  // a FOURTH status column, distinct from status/outcomeStatus/implementationStatus.
-  // answerStatus:'open' is the inbox read: "every decision waiting on a human."
-  answerStatus?: AnswerStatus;
-  impactLevel?: ImpactLevel;
-  component?: string;
-  tags?: string[];
-  query?: string;
-  dateFrom?: Date;
-  dateTo?: Date;
-  limit?: number;
-  /**
-   * REAL PAGINATION: the window START. With `limit` capped at 100 and no
-   * offset, a filter class larger than 100 was not enumerable through the public tool at all.
-   * Zero/absent = the first page (identical to the pre-change behaviour).
-   */
-  offset?: number;
-  /**
-   * Sort direction over decision_date. 'newest' (default, and the only behaviour that existed
-   * before) = DESC; 'oldest' = ASC, which is what the staleness question ("planned the
-   * longest") actually asks for. On a semantic query this is the tiebreaker AFTER
-   * search_score, so relevance ranking is unchanged.
-   */
-  sortDirection?: 'newest' | 'oldest';
-  // A6: surfaced through the route so the filter the model can set actually arrives.
-  // The handler ALWAYS selects the outcome columns (SELECT *) and the route maps
-  // outcomeStatus/outcomeNotes/lessonsLearned into every result, so this is the
-  // display/intent hint the search advertises; accepting it here keeps the
-  // declared==forwarded==accepted contract intact (no silently-dropped param).
-  includeOutcome?: boolean;
-  // SOFT-DELETE: when falsy (default), exclude archived rows
-  // (archived_at IS NULL); when true, include archived rows too.
-  includeArchived?: boolean;
-}
-
 class DecisionsHandler {
 
   /**
@@ -434,8 +275,7 @@ class DecisionsHandler {
       if (!sessionId) {
         try {
           const { SessionTracker } = await import('../services/session/SessionTracker.js');
-          // Connection-scoped: attach to THIS connection's session only (no leak).
-          sessionId = await SessionTracker.getActiveSession(request.connectionId);
+          sessionId = await SessionTracker.getActiveSession(request.connectionId, { actor: request.actor ?? request.call?.actor });
           if (sessionId) {
             logger.info(`📋 Linking decision to active session: ${sessionId.substring(0, 8)}...`);
           }
@@ -515,55 +355,38 @@ class DecisionsHandler {
         onEmbedFailure({ table: 'technical_decisions', op: 'create', error: embedError });
       }
 
-      // Insert decision.
-      // A1: outcome_status/outcome_notes/lessons_learned are now persisted on CREATE
-      // (mirroring implementation_status, which already round-tripped on create).
-      // outcome_status COALESCEs to 'unknown' (the DB default) when the caller omits it,
-      // so existing callers are unaffected; when supplied (e.g. 'too_early') it sticks.
-      const result = await db.query(`
-        INSERT INTO technical_decisions (
-          project_id, session_id, decision_type, title, description, rationale,
-          problem_statement, success_criteria, alternatives_considered,
-          decided_by, stakeholders, impact_level, affected_components,
-          tags, category, implementation_status,
-          outcome_status, outcome_notes, lessons_learned, ${activeEmbeddingColumn()}, metadata,
-          answer_status, question, options, deadline
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-          COALESCE($16, 'planned'), COALESCE($17, 'unknown'), $18, $19, $20::vector,
-          COALESCE($21, '{}'::jsonb),
-          COALESCE($22, 'decided'), $23, COALESCE($24, '[]'::jsonb), $25)
-        RETURNING *
-      `, [
+      // Insert decision. outcome_status COALESCEs to 'unknown' when omitted; outcome fields persist on CREATE.
+      const result = await insertDecisionRow(request.call, activeEmbeddingColumn(), {
         projectId,
         sessionId,
-        request.decisionType,
-        request.title.trim(),
-        request.description.trim(),
-        request.rationale.trim(),
-        request.problemStatement?.trim() || null,
-        request.successCriteria?.trim() || null,
-        JSON.stringify(request.alternativesConsidered || []),
-        request.decidedBy?.trim() || null,
-        request.stakeholders || [],
-        request.impactLevel,
-        request.affectedComponents || [],
-        request.tags || [],
-        request.category?.trim() || null,
-        request.implementationStatus || null,
-        request.outcomeStatus || null,
-        request.outcomeNotes?.trim() || null,
-        request.lessonsLearned?.trim() || null,
+        decisionType: request.decisionType,
+        title: request.title.trim(),
+        description: request.description.trim(),
+        rationale: request.rationale.trim(),
+        problemStatement: request.problemStatement?.trim() || null,
+        successCriteria: request.successCriteria?.trim() || null,
+        alternativesConsideredJson: JSON.stringify(request.alternativesConsidered || []),
+        decidedBy: request.decidedBy?.trim() || null,
+        stakeholders: request.stakeholders || [],
+        impactLevel: request.impactLevel,
+        affectedComponents: request.affectedComponents || [],
+        tags: request.tags || [],
+        category: request.category?.trim() || null,
+        implementationStatus: request.implementationStatus || null,
+        outcomeStatus: request.outcomeStatus || null,
+        outcomeNotes: request.outcomeNotes?.trim() || null,
+        lessonsLearned: request.lessonsLearned?.trim() || null,
         embeddingLiteral,
         // metadata: jsonb. COALESCE to '{}' when omitted so an absent metadata is an
         // empty object (matching the column default), never NULL.
-        request.metadata ? JSON.stringify(request.metadata) : null,
+        metadataJson: request.metadata ? JSON.stringify(request.metadata) : null,
         // THE DECISION INBOX. answerStatus omitted -> COALESCEs
         // to the column default 'decided' — byte-identical to pre-inbox behaviour.
-        request.answerStatus || null,
-        request.question?.trim() || null,
-        request.options ? JSON.stringify(request.options) : null,
-        request.deadline || null,
-      ]);
+        answerStatus: request.answerStatus || null,
+        question: request.question?.trim() || null,
+        optionsJson: request.options ? JSON.stringify(request.options) : null,
+        deadline: request.deadline || null,
+      });
 
       const decision = this.mapDatabaseRowToDecision(result.rows[0]);
 
@@ -652,10 +475,7 @@ class DecisionsHandler {
         let effectiveQuestion = request.question;
         let effectiveOptions = request.options;
         if (effectiveQuestion === undefined || effectiveOptions === undefined) {
-          const current = await db.query(
-            `SELECT question, options FROM technical_decisions WHERE id = $1`,
-            [request.decisionId]
-          );
+          const current = await readDecisionOpenShape(db, request.decisionId);
           if (current.rows.length === 0) {
             throw new Error(`Decision ${request.decisionId} not found`);
           }
@@ -673,17 +493,11 @@ class DecisionsHandler {
       const values: any[] = [];
       let paramIndex = 1;
 
-      // STATUS — SINGLE SOURCE OF TRUTH.
-      // `status` can be set two ways: explicitly by the caller, or IMPLIED by
-      // `supersededBy` (supersession means the decision is, by definition,
-      // 'superseded'). The bug was that BOTH paths used to emit their own
-      // `status = …` fragment into the same UPDATE, so passing them together
-      // produced two assignments to one column → Postgres "multiple assignments
-      // to column status". The class-fix is to resolve ONE effective status here
-      // and emit AT MOST ONE `status =` fragment below — no path can ever add a
-      // second. Conflicts are rejected loudly rather than silently writing an
-      // incoherent row (e.g. status='active' WITH a superseded_by pointer).
+      // STATUS — ONE effective status, at most ONE `status =` fragment (a second would be
+      // Postgres "multiple assignments"). supersededBy implies 'superseded' (the supersession
+      // repo writes it); a conflicting explicit status is rejected loudly.
       const supersedes = request.supersededBy !== undefined;
+      await refuseSupersededWithoutReplacement(db, request);
       let effectiveStatus: DecisionStatus | undefined = request.status;
       if (supersedes) {
         if (request.status !== undefined && request.status !== 'superseded') {
@@ -695,8 +509,8 @@ class DecisionsHandler {
         }
         effectiveStatus = 'superseded';
       }
-
-      if (effectiveStatus !== undefined) {
+      // With supersededBy the status is written by the supersession repo, not here.
+      if (effectiveStatus !== undefined && !supersedes) {
         updateFields.push(`status = $${paramIndex}`);
         values.push(effectiveStatus);
         paramIndex++;
@@ -735,16 +549,6 @@ class DecisionsHandler {
       if (request.problemStatement !== undefined) {
         updateFields.push(`problem_statement = $${paramIndex}`);
         values.push(request.problemStatement);
-        paramIndex++;
-      }
-
-      if (supersedes) {
-        updateFields.push(`superseded_by = $${paramIndex}`);
-        updateFields.push(`superseded_date = CURRENT_TIMESTAMP`);
-        // NOTE: status='superseded' is NOT emitted here. The implied status is
-        // resolved once into `effectiveStatus` above and emitted as the single
-        // `status =` fragment — so this branch can never add a duplicate.
-        values.push(request.supersededBy);
         paramIndex++;
       }
 
@@ -812,27 +616,33 @@ class DecisionsHandler {
         paramIndex++;
       }
 
-      if (updateFields.length === 0) {
+      if (updateFields.length === 0 && !supersedes) {
         throw new Error('No update fields provided');
       }
 
       updateFields.push(`updated_at = CURRENT_TIMESTAMP`);
       values.push(request.decisionId);
 
-      const sql = `
-        UPDATE technical_decisions 
-        SET ${updateFields.join(', ')}
-        WHERE id = $${paramIndex}
-        RETURNING *
-      `;
+      const applyGenericUpdate = async (q: Queryable) => {
+        const res = await updateDecisionReturning(q, { setClauses: updateFields, values, idParamIndex: paramIndex });
+        if (res.rows.length === 0) throw new Error(`Decision ${request.decisionId} not found`);
+        return res;
+      };
 
-      const result = await db.query(sql, values);
-
-      if (result.rows.length === 0) {
-        throw new Error(`Decision ${request.decisionId} not found`);
-      }
+      // ONE unit of work: this call's UPDATE and, when it names supersededBy or moves status out
+      // of 'superseded', the pointer and edge writes, then one op_events row. A refused edge
+      // throws SupersessionRefusedError and nothing is written.
+      const outcome = await writeDecisionUpdate(request.call, {
+        decisionId: request.decisionId,
+        supersededBy: supersedes ? request.supersededBy : undefined,
+        movesOutOfSuperseded: !supersedes && request.status !== undefined && request.status !== 'superseded',
+        applyGenericUpdate,
+      });
+      const supersessionEdgeCreated = outcome.supersessionEdgeCreated;
+      const result = { rows: [outcome.row] };
 
       const decision = this.mapDatabaseRowToDecision(result.rows[0]);
+      decision.supersessionEdgeCreated = supersessionEdgeCreated;
 
       // DECLARED LIMBS: RE-DERIVE unconditionally from the UPDATED row —
       // never gated on which fields the caller happened to touch. `updateDecision` can edit
@@ -863,10 +673,7 @@ class DecisionsHandler {
             tags: row.tags,
           });
           const embeddingResult = await embeddingService.generateEmbedding({ text: embeddingText, role: 'document' });
-          await db.query(
-            `UPDATE technical_decisions SET ${activeEmbeddingColumn()} = $1::vector WHERE id = $2`,
-            [toVectorLiteral(embeddingResult.embedding), decision.id]
-          );
+          await setDecisionEmbedding(db, activeEmbeddingColumn(), toVectorLiteral(embeddingResult.embedding), decision.id);
           logger.info(`🔮 Re-embedded decision ${decision.id.substring(0, 8)}... after text change`);
         } catch (embedError) {
           // DEGRADE + ALERT (unified resilience, site B). The update already
@@ -897,7 +704,7 @@ class DecisionsHandler {
 
     } catch (error) {
       // TYPED REFUSAL PASS-THROUGH — see the matching comment in recordDecision.
-      if (error instanceof DecisionOpenValidationError) throw error;
+      if (error instanceof DecisionOpenValidationError || error instanceof SupersessionRefusedError) throw error;
       logger.error('❌ Failed to update decision', error as Error);
       throw new Error(`Decision update failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
@@ -913,24 +720,20 @@ class DecisionsHandler {
    * the row (e.g. supplied at record time alongside `options`) are PRESERVED — the fold
    * APPENDS to them, it never overwrites (round-2 critic T1).
    *
-   * Refused (row UNCHANGED, nothing written) when: the decision is already `decided`, or
-   * `option` does not match any of this row's own `options[].key`. The `WHERE answer_status
-   * <> 'decided'` guard on the UPDATE closes the race between the read above and the write
-   * (a concurrent second answer): if it matches zero rows, the decision became decided in
-   * between and this call is refused exactly as if it had lost the read-check race outright.
+   * Refused (row UNCHANGED, nothing written, no event) when: the decision is already `decided`, or
+   * `option` matches none of this row's `options[].key`. The `WHERE answer_status <> 'decided'`
+   * guard closes the race with a concurrent answer: zero rows matched = refused as already decided.
+   * With a CallContext the UPDATE and its op_events row commit together (services/decisionAnswerUow).
    */
   async answerDecision(
     decisionId: string,
     option: string,
     note: string | undefined,
-    answeredBy: string | null | undefined,
+    answeredBy: string | null | undefined, route?: ArchiveRouteContext,
   ): Promise<TechnicalDecision> {
     logger.info(`📥 Answering decision: ${decisionId.substring(0, 8)}... (option: ${option})`);
 
-    const current = await db.query(
-      `SELECT answer_status, options, alternatives_considered FROM technical_decisions WHERE id = $1`,
-      [decisionId]
-    );
+    const current = await readDecisionForAnswer(db, decisionId);
     if (current.rows.length === 0) {
       throw new Error(`Decision ${decisionId} not found`);
     }
@@ -965,28 +768,22 @@ class DecisionsHandler {
         .map((o) => ({ name: o.label, pros: o.pros, cons: o.cons, reasonRejected })),
     ];
 
-    const result = await db.query(
-      `UPDATE technical_decisions
-          SET chosen = $1,
-              answered_at = CURRENT_TIMESTAMP,
-              answered_by = $2,
-              answer_status = 'decided',
-              answer_note = $3,
-              alternatives_considered = $4::jsonb,
-              updated_at = CURRENT_TIMESTAMP
-        WHERE id = $5 AND answer_status <> 'decided'
-        RETURNING *`,
-      [option, answeredBy || null, trimmedNote, JSON.stringify(alternativesConsidered), decisionId]
-    );
-    if (result.rows.length === 0) {
+    const row = await runDecisionInboxWrite(db, 'decision_answer', archiveCallOf(route), (q) => answerDecisionRow(q, {
+      decisionId,
+      option,
+      answeredBy: answeredBy || null,
+      note: trimmedNote,
+      alternativesConsideredJson: JSON.stringify(alternativesConsidered),
+    }));
+    if (!row) {
       throw new DecisionInboxActionError(
         'DECISION_ALREADY_DECIDED',
         `Decision ${decisionId} is already decided — refusing to answer again.`
       );
     }
 
-    const decision = this.mapDatabaseRowToDecision(result.rows[0]);
-    await persistDeclaredLimbsForRow('decision', result.rows[0]);
+    const decision = this.mapDatabaseRowToDecision(row);
+    await persistDeclaredLimbsForRow('decision', row);
     await logDecisionEvent(decision.id, 'answered', {
       option, chosen: decision.chosen, answered_by: decision.answeredBy,
       alternatives_count: decision.alternativesConsidered.length,
@@ -1002,13 +799,10 @@ class DecisionsHandler {
    * discuss is a log, not a replace). Refused (row unchanged) once the decision is already
    * `decided` — you cannot discuss your way out of a choice that's already been made.
    */
-  async discussDecision(decisionId: string, note: string | undefined): Promise<TechnicalDecision> {
+  async discussDecision(decisionId: string, note: string | undefined, route?: ArchiveRouteContext): Promise<TechnicalDecision> {
     logger.info(`💬 Discussing decision: ${decisionId.substring(0, 8)}...`);
 
-    const current = await db.query(
-      `SELECT answer_status, answer_note FROM technical_decisions WHERE id = $1`,
-      [decisionId]
-    );
+    const current = await readDecisionForDiscuss(db, decisionId);
     if (current.rows.length === 0) {
       throw new Error(`Decision ${decisionId} not found`);
     }
@@ -1025,23 +819,15 @@ class DecisionsHandler {
       ? (existingNote ? `${existingNote}\n${trimmedNote}` : trimmedNote)
       : existingNote;
 
-    const result = await db.query(
-      `UPDATE technical_decisions
-          SET answer_status = 'discussing',
-              answer_note = $1,
-              updated_at = CURRENT_TIMESTAMP
-        WHERE id = $2 AND answer_status <> 'decided'
-        RETURNING *`,
-      [mergedNote, decisionId]
-    );
-    if (result.rows.length === 0) {
+    const row = await runDecisionInboxWrite(db, 'decision_discuss', archiveCallOf(route), (q) => discussDecisionRow(q, decisionId, mergedNote));
+    if (!row) {
       throw new DecisionInboxActionError(
         'DECISION_ALREADY_DECIDED',
         `Decision ${decisionId} is already decided — refusing to reopen for discussion.`
       );
     }
 
-    const decision = this.mapDatabaseRowToDecision(result.rows[0]);
+    const decision = this.mapDatabaseRowToDecision(row);
     await logDecisionEvent(decision.id, 'discussed', { note: trimmedNote });
     logger.info(`✅ Decision moved to discussing: ${decision.id.substring(0, 8)}...`);
     return decision;
@@ -1081,33 +867,20 @@ class DecisionsHandler {
         }
       }
 
-      // SINGLE SOURCE OF TRUTH for the filter set: build the filtered
-      // inner query (WHERE + optional score column, no ORDER/LIMIT) via the shared
-      // buildDecisionFilterQuery — the SAME builder countDecisions() uses — so `total`
-      // can never drift from the page's filter set (one filter clause, not
-      // two). Here we append the ranking + the (capped) page LIMIT on top of it.
-      const { baseSql, params, orderBy, nextParamIndex } =
-        this.buildDecisionFilterQuery(request, projectId, queryEmbeddingLiteral);
-
-      let sql = `${baseSql}${orderBy} LIMIT $${nextParamIndex}`;
-      // AMBIGUITY CAP: an ambiguous (non-full-UUID) id-prefix query can
-      // admit many rows via the id-prefix OR-clause; cap its page at SEARCH_ID_MAX_CANDIDATES
-      // (mirrors the resolver's LIMIT 25 guard) so an absurdly short prefix can't pull
-      // unbounded rows. A full-UUID or non-id query keeps the caller's requested limit.
-      params.push(capSearchLimit(request.query, request.limit || 20));
-
-      // REAL PAGINATION: the window START. Appended only when a positive
-      // offset was asked for, so the emitted SQL for every existing caller is unchanged.
-      // Paired with the id tiebreaker in `orderBy` below — an OFFSET over a non-total order
-      // is what silently duplicates and skips rows across page boundaries.
+      // SINGLE SOURCE OF TRUTH for the filter set: the page read and countDecisions() both
+      // run the shared builder in repos/decisionSearchRepo, so `total` can never drift from
+      // the page's filter set.
+      //
+      // AMBIGUITY CAP: an ambiguous (non-full-UUID) id-prefix query can admit many rows via
+      // the id-prefix OR-clause; its page is capped (mirrors the resolver's LIMIT 25 guard) so
+      // an absurdly short prefix can't pull unbounded rows. A full-UUID or non-id query keeps
+      // the caller's requested limit.
       const offset = normalizeOffset(request.offset);
-      if (offset > 0) {
-        sql += ` OFFSET $${nextParamIndex + 1}`;
-        params.push(offset);
-      }
-
-      const result = await db.query(sql, params);
-      const decisions = result.rows.map(row => {
+      const rows = await searchDecisionRows(
+        db, request, projectId, queryEmbeddingLiteral,
+        capSearchLimit(request.query, request.limit || 20), offset
+      );
+      const decisions = rows.map(row => {
         const decision = this.mapDatabaseRowToDecision(row);
         // Surface the similarity/relevance the row ranked on (0–100), consistent
         // with context_search. Only present on semantic searches.
@@ -1160,229 +933,6 @@ class DecisionsHandler {
     }
   }
 
-  /**
-   * SINGLE SOURCE OF TRUTH for the decision-search filter set.
-   *
-   * Builds the filtered inner SELECT — the WHERE clause + its bound params + the
-   * optional semantic score column — WITHOUT the ORDER BY / LIMIT paging. Both
-   * searchDecisions() (which appends ranking + the page LIMIT) and countDecisions()
-   * (which wraps this in COUNT(*)) call THIS one method, so the WHERE/filter logic
-   * exists exactly once (a past incident — no second, drifting copy). This is why `total`
-   * can never diverge from the set the page is drawn from.
-   *
-   * Returns the base SQL (no ORDER/LIMIT), the params bound to it, the ORDER BY clause
-   * to use for the page query, and the next free $n index for the caller's LIMIT param.
-   */
-  private buildDecisionFilterQuery(
-    request: SearchDecisionsRequest,
-    projectId: string,
-    queryEmbeddingLiteral: string | null
-  ): { baseSql: string; params: any[]; orderBy: string; nextParamIndex: number } {
-    const isSemantic = !!(request.query && request.query.trim() && request.query !== '*');
-
-    const params: any[] = [projectId];
-    let paramIndex = 2;
-
-    // Build the optional semantic-score SELECT expression.
-    //
-    // TRIGRAM IS AN ADMISSION PREDICATE, NOT A RANKING SIGNAL.
-    // This used to be GREATEST(cosine, word_similarity) — "a row ranks on whichever
-    // signal is stronger". MEASURED on the jump probe (Q9): that GREATEST inflated
-    // decision scores by up to +0.12 over their true cosine, purely from literal token
-    // overlap, which is precisely how 19 of 20 top-2 smart_search slots became decisions.
-    // A lexical signal is a RESCUE — it decides whether a row is a CANDIDATE at all —
-    // and it is admitted as exactly that by the `word_similarity(...) > 0.1` clause in
-    // the WHERE gate below, which is deliberately unchanged. It must never decide how
-    // high a row ranks, because it is not on the same scale as a cosine and no other
-    // source has it.
-    //
-    // The score is therefore cosine similarity in [0,1] (0 when the row has no
-    // embedding). When the EMBEDDER ITSELF is unavailable there is no cosine to rank on
-    // at all, so the whole request degrades to the lexical score — a stated,
-    // whole-request fallback rather than a per-row blend.
-    let scoreSelect = '';
-    let queryParamIdx = -1;
-    if (isSemantic) {
-      queryParamIdx = paramIndex;
-      params.push(request.query!.trim()); // text param for trgm fallback ($2)
-      paramIndex++;
-
-      if (queryEmbeddingLiteral !== null) {
-        const embParamIdx = paramIndex;
-        params.push(queryEmbeddingLiteral); // vector param ($3)
-        paramIndex++;
-        scoreSelect = `,
-        CASE WHEN ${activeEmbeddingColumn()} IS NULL THEN 0
-             ELSE 1 - (${activeEmbeddingColumn()} <=> $${embParamIdx}::vector) END AS search_score`;
-      } else {
-        // Embedder unavailable → text-only score.
-        scoreSelect = `,
-        word_similarity($${queryParamIdx},
-          coalesce(title,'') || ' ' || coalesce(description,'') || ' ' ||
-          coalesce(rationale,'') || ' ' || coalesce(problem_statement,'')) AS search_score`;
-      }
-    }
-
-    // ID-PREFIX + PARTIAL-TAG MATCH (an earlier task — the part-2 class-fix).
-    // The Command UI Decisions box (and the MCP tool) sends typed text as `query`. A
-    // bare id (full UUID or hex prefix) or a partial tag (`ref:`) used to match NOTHING
-    // here — search only looked at prose, and tag matching was the EXACT `tags && [..]`
-    // (request.tags) path, never the free-text query. buildSearchMatchPredicate
-    // (centralized in utils/idResolver — REUSES the resolver's normalizeShortId + the
-    // SAME parameterized `id::text LIKE prefix||'%'` contract; NO second id-resolver)
-    // returns the ADDITIVE OR-predicate, or null for an empty / `*` query so the
-    // non-query path is byte-for-byte unchanged (no regression). Built at the LIVE
-    // paramIndex so its $n placeholders + appended params line up exactly. The same
-    // fragment is woven into the score (exact id/tag -> rank #1) AND the signal gate
-    // (admit a bare-id query that has zero prose overlap). SECURITY: every value is a
-    // BOUND parameter — nothing is concatenated into SQL.
-    const idTagMatch = isSemantic
-      ? buildSearchMatchPredicate(request.query, paramIndex, { idColumn: 'id', tagsColumn: 'tags' })
-      : null;
-    if (idTagMatch) {
-      params.push(...idTagMatch.params);
-      paramIndex = idTagMatch.nextParamIndex;
-      // Boost an exact id/tag hit ABOVE any semantic/text score (both live in [0,1]) so a
-      // bare-id query surfaces the EXACT decision as result #1, without disturbing the
-      // ranking of ordinary text queries. Folded INTO the existing search_score column so
-      // the OUTPUT SHAPE (search_score -> similarity) stays unchanged.
-      if (scoreSelect) {
-        scoreSelect = scoreSelect.replace(
-          / AS search_score$/,
-          ` + (CASE WHEN ${idTagMatch.sql} THEN 1 ELSE 0 END) AS search_score`,
-        );
-      } else {
-        scoreSelect = `, (CASE WHEN ${idTagMatch.sql} THEN 1 ELSE 0 END) AS search_score`;
-      }
-    }
-
-    let sql = `
-        SELECT *${scoreSelect} FROM technical_decisions
-        WHERE project_id = $1
-      `;
-
-    // SOFT-DELETE: exclude archived decisions by DEFAULT (archived_at
-    // IS NULL); includeArchived:true returns them too. Constant predicate, no param.
-    if (!request.includeArchived) {
-      sql += ` AND archived_at IS NULL`;
-    }
-
-    // Add filters
-    if (request.decisionType) {
-      sql += ` AND decision_type = $${paramIndex}`;
-      params.push(request.decisionType);
-      paramIndex++;
-    }
-
-    if (request.status) {
-      sql += ` AND status = $${paramIndex}`;
-      params.push(request.status);
-      paramIndex++;
-    }
-
-    // outcome_status is a SEPARATE column from `status` (lifecycle). This filters the
-    // learning-loop result so the GAP1 Evaluator can read back "all the failed/
-    // successful decisions" via the tool alone.
-    if (request.outcomeStatus) {
-      sql += ` AND outcome_status = $${paramIndex}`;
-      params.push(request.outcomeStatus);
-      paramIndex++;
-    }
-
-    // implementation_status is a THIRD column, separate from BOTH `status` (lifecycle) and
-    // `outcome_status` (result). This is the filter that makes the half-executed-decision
-    // class enumerable — "every decision still only planned". It lives in the
-    // SHARED builder, so countDecisions() filters on it identically and `total` can never
-    // disagree with the page (the same guarantee an earlier task established).
-    if (request.implementationStatus) {
-      sql += ` AND implementation_status = $${paramIndex}`;
-      params.push(request.implementationStatus);
-      paramIndex++;
-    }
-
-    // THE DECISION INBOX filter — a FOURTH status column,
-    // distinct from status/outcomeStatus/implementationStatus. answerStatus:'open' is the
-    // inbox read the operator needs: "every decision waiting on a human." Same shared builder, so
-    // countDecisions() and the REST /api/decisions?answerStatus=open page can never disagree.
-    if (request.answerStatus) {
-      sql += ` AND answer_status = $${paramIndex}`;
-      params.push(request.answerStatus);
-      paramIndex++;
-    }
-
-    if (request.impactLevel) {
-      sql += ` AND impact_level = $${paramIndex}`;
-      params.push(request.impactLevel);
-      paramIndex++;
-    }
-
-    if (request.component) {
-      sql += ` AND $${paramIndex} = ANY(affected_components)`;
-      params.push(request.component);
-      paramIndex++;
-    }
-
-    if (request.tags && request.tags.length > 0) {
-      sql += ` AND tags && $${paramIndex}`;
-      params.push(request.tags);
-      paramIndex++;
-    }
-
-    if (isSemantic) {
-      // Keep ONLY rows with a real signal: an embedding (semantic candidate) OR a
-      // text/trigram overlap. Mirrors the old ILIKE gate but additionally admits
-      // semantic-only matches that share no literal substring.
-      //
-      // ID/TAG ADMIT: OR in the id-prefix + partial-tag match so a
-      // bare-id or partial-tag query — which need NOT share any prose overlap, and may
-      // hit an un-embedded legacy row — is admitted by the gate. The match fragment was
-      // already bound above (idTagMatch.params pushed), so we only reference its $n here;
-      // no new params for it on this line.
-      const idTagAdmit = idTagMatch ? `\n          OR ${idTagMatch.sql}` : '';
-      sql += ` AND (
-          ${activeEmbeddingColumn()} IS NOT NULL OR
-          title ILIKE $${paramIndex} OR
-          description ILIKE $${paramIndex} OR
-          rationale ILIKE $${paramIndex} OR
-          problem_statement ILIKE $${paramIndex} OR
-          word_similarity($${queryParamIdx},
-            coalesce(title,'') || ' ' || coalesce(description,'') || ' ' ||
-            coalesce(rationale,'') || ' ' || coalesce(problem_statement,'')) > 0.1${idTagAdmit}
-        )`;
-      params.push(`%${request.query!.trim()}%`);
-      paramIndex++;
-    }
-
-    if (request.dateFrom) {
-      sql += ` AND decision_date >= $${paramIndex}`;
-      params.push(request.dateFrom);
-      paramIndex++;
-    }
-
-    if (request.dateTo) {
-      sql += ` AND decision_date <= $${paramIndex}`;
-      params.push(request.dateTo);
-      paramIndex++;
-    }
-
-    // Rank by semantic relevance when querying; else by decision_date. `sortDirection`
-    // flips ONLY the date axis: on a semantic query it is the TIEBREAKER after
-    // search_score, so relevance ranking is untouched. Default 'newest' = DESC,
-    // byte-identical to the pre-change clause for every existing caller.
-    //
-    // STABLE ORDER UNDER PAGINATION: `id` is appended as the final tiebreaker. Without it,
-    // rows sharing a decision_date (bulk-recorded decisions routinely do) have an UNDEFINED
-    // relative order in Postgres, so two different OFFSET windows over the same filter set
-    // could return the same row twice and skip another — the page-boundary bug that makes
-    // "fully enumerable" quietly false. The COUNT wrapper ignores ORDER BY, so this costs
-    // nothing there.
-    const dateDir = request.sortDirection === 'oldest' ? 'ASC' : 'DESC';
-    const orderBy = isSemantic
-      ? ` ORDER BY search_score DESC, decision_date ${dateDir}, id ${dateDir}`
-      : ` ORDER BY decision_date ${dateDir}, id ${dateDir}`;
-
-    return { baseSql: sql, params, orderBy, nextParamIndex: paramIndex };
-  }
 
   /**
    * COUNT of ALL decisions matching the SAME filter set as searchDecisions(), with NO
@@ -1397,13 +947,7 @@ class DecisionsHandler {
    */
   async countDecisions(request: SearchDecisionsRequest): Promise<number> {
     const projectId = await this.ensureProjectId(request.projectId);
-    // SOFT-DELETE-VIA: baseSql — buildDecisionFilterQuery appends `AND archived_at IS NULL`
-    // unless includeArchived was asked for, and this count deliberately reuses that exact
-    // builder so it can never drift from the page's filter set. FILTERED, not exempt.
-    const { baseSql, params } = this.buildDecisionFilterQuery(request, projectId, null);
-    const sql = `SELECT COUNT(*)::int AS count FROM (${baseSql}) AS filtered`;
-    const result = await db.query(sql, params);
-    return result.rows[0]?.count ?? 0;
+    return countDecisionRows(db, request, projectId);
   }
 
   /**
@@ -1420,14 +964,7 @@ class DecisionsHandler {
   async getDecisionById(decisionId: string, projectId?: string): Promise<TechnicalDecision | null> {
     logger.info(`🔎 Fetching decision by id: ${decisionId.substring(0, 8)}...`);
 
-    const params: any[] = [decisionId];
-    let sql = `SELECT * FROM technical_decisions WHERE id = $1`;
-    if (projectId) {
-      sql += ` AND project_id = $2`;
-      params.push(projectId);
-    }
-
-    const result = await db.query(sql, params);
+    const result = await getDecisionRowById(db, decisionId, projectId);
     if (result.rows.length === 0) {
       return null;
     }
@@ -1459,24 +996,6 @@ class DecisionsHandler {
       projectId,
       dateFrom: thirtyDaysAgo,
       limit
-    });
-  }
-
-  /**
-   * Deprecate a decision (mark as no longer active)
-   */
-  async deprecateDecision(
-    decisionId: string, 
-    reason: string, 
-    replacementId?: string
-  ): Promise<TechnicalDecision> {
-    logger.info(`📋 Deprecating decision: ${decisionId.substring(0, 8)}...`);
-
-    return await this.updateDecision({
-      decisionId,
-      status: 'deprecated',
-      supersededBy: replacementId,
-      supersededReason: reason
     });
   }
 
@@ -1530,93 +1049,17 @@ class DecisionsHandler {
     // same single-source shape tasks.ts uses for task_progress_summary. It is a CONSTANT
     // (no caller input reaches it); the `td.` variant exists only because the by-project
     // aggregate joins and needs the qualified column.
-    const archivedFilter = includeArchived ? '' : ' AND archived_at IS NULL';
-    const archivedFilterTd = includeArchived ? '' : ' AND td.archived_at IS NULL';
-
     const [total, byType, byStatus, byImpact, byImplStatus, outcomes, recent, byProject, projectCount] = await Promise.all([
-      // Total decisions
-      db.query(`SELECT COUNT(*) as count FROM technical_decisions WHERE project_id = $1${archivedFilter}`, [actualProjectId]),
-
-      // Decisions by type
-      db.query(`
-        SELECT decision_type, COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1${archivedFilter}
-        GROUP BY decision_type
-        ORDER BY count DESC
-      `, [actualProjectId]),
-
-      // Decisions by status
-      db.query(`
-        SELECT status, COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1${archivedFilter}
-        GROUP BY status
-      `, [actualProjectId]),
-
-      // Decisions by impact level
-      db.query(`
-        SELECT impact_level, COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1${archivedFilter}
-        GROUP BY impact_level
-        ORDER BY
-          CASE impact_level
-            WHEN 'critical' THEN 1
-            WHEN 'high' THEN 2
-            WHEN 'medium' THEN 3
-            WHEN 'low' THEN 4
-          END
-      `, [actualProjectId]),
-
-      // Decisions by implementation_status — the BUILD lifecycle.
-      // NO value filter, so this sums to totalDecisions (see the type comment). Ordered by the
-      // vocabulary's OWN lifecycle order via array_position over the single-source list, not by
-      // count and not alphabetically, so the rendered breakdown reads
-      // planned → in_progress → implemented → validated → deprecated. A value outside the
-      // vocabulary (impossible under the DB CHECK, but the ordering must not silently reorder
-      // if the CHECK is ever relaxed) sorts last via NULLS LAST.
-      db.query(`
-        SELECT implementation_status, COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1${archivedFilter}
-        GROUP BY implementation_status
-        ORDER BY array_position($2::text[], implementation_status) NULLS LAST
-      `, [actualProjectId, [...IMPLEMENTATION_STATUSES]]),
-
-      // Outcome success rate
-      db.query(`
-        SELECT outcome_status, COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1 AND outcome_status != 'unknown'${archivedFilter}
-        GROUP BY outcome_status
-      `, [actualProjectId]),
-
-      // Recent activity (last 30 days)
-      db.query(`
-        SELECT COUNT(*) as count
-        FROM technical_decisions
-        WHERE project_id = $1 AND decision_date > NOW() - INTERVAL '30 days'${archivedFilter}
-      `, [actualProjectId]),
-
-      // Decisions by project (with project names). GLOBAL, not project-scoped — but it
-      // still takes the archived filter: a project whose decisions were
-      // all archived must stop appearing here, exactly as it stops appearing in search.
-      db.query(`
-        SELECT p.name as project_name, COUNT(td.id) as count
-        FROM technical_decisions td
-        JOIN projects p ON td.project_id = p.id
-        WHERE true${archivedFilterTd}
-        GROUP BY p.id, p.name
-        ORDER BY count DESC
-      `),
-
-      // Total distinct projects with decisions (global; same archived filter)
-      db.query(`
-        SELECT COUNT(DISTINCT project_id) as count
-        FROM technical_decisions
-        WHERE true${archivedFilter}
-      `)
+      countDecisionsInProject(db, actualProjectId, includeArchived),
+      countDecisionsByType(db, actualProjectId, includeArchived),
+      countDecisionsByStatus(db, actualProjectId, includeArchived),
+      countDecisionsByImpact(db, actualProjectId, includeArchived),
+      // NO value filter, so this sums to totalDecisions; lifecycle order comes from the vocabulary.
+      countDecisionsByImplementationStatus(db, actualProjectId, includeArchived, IMPLEMENTATION_STATUSES),
+      countDecisionOutcomes(db, actualProjectId, includeArchived),
+      countRecentDecisions(db, actualProjectId, includeArchived),
+      countDecisionsByProject(db, includeArchived),
+      countProjectsWithDecisions(db, includeArchived),
     ]);
 
     const decisionsByType: Record<string, number> = {};
@@ -1751,15 +1194,14 @@ class DecisionsHandler {
       return projectId;
     }
 
-    await projectHandler.initializeSession();
     // PROJECT-SCOPE: effective — same last-resort write scope as handlers/context.ts.
-    const currentProject = await projectHandler.getCurrentProject();
+    const currentProject = await projectHandler.getCurrentProjectResolved();
     
     if (currentProject) {
       return currentProject.id;
     }
 
-    throw new Error('No current project set. Use project_switch to set an active project or specify a project ID.');
+    throw new Error(noCurrentProjectMessage());
   }
 
   private async checkForDuplicate(
@@ -1767,16 +1209,7 @@ class DecisionsHandler {
     title: string, 
     decisionType: DecisionType
   ): Promise<TechnicalDecision | null> {
-    const result = await db.query(`
-      SELECT * FROM technical_decisions 
-      WHERE project_id = $1 AND decision_type = $2 
-        AND similarity(title, $3) > 0.7
-      -- 'id DESC' makes the pick reproducible. With several equally-similar
-      -- titles above the floor, "which duplicate did it find" was decided by physical row
-      -- order, so the same create could report a different existing decision run to run.
-      ORDER BY similarity(title, $3) DESC, id DESC
-      LIMIT 1
-    `, [projectId, decisionType, title]);
+    const result = await findSimilarDecision(db, projectId, decisionType, title);
 
     if (result.rows.length > 0) {
       return this.mapDatabaseRowToDecision(result.rows[0]);
@@ -1838,54 +1271,20 @@ class DecisionsHandler {
    * decision_search (which filters archived_at IS NULL). Idempotent. `decisionId` is a
    * full UUID (short-id resolution happens in the route before this is called).
    */
-  async archiveDecision(decisionId: string, projectId: string): Promise<DecisionArchiveResult> {
-    const updated = await db.query(
-      `UPDATE technical_decisions SET archived_at = now()
-       WHERE id = $1 AND project_id = $2 AND archived_at IS NULL
-       RETURNING id::text AS id, archived_at`,
-      [decisionId, projectId]
-    );
-    if (updated.rows.length === 1) {
-      return { found: true, alreadyArchived: false, id: updated.rows[0].id, archivedAt: updated.rows[0].archived_at };
-    }
-    const probe = await db.query(
-      `SELECT id::text AS id, archived_at FROM technical_decisions WHERE id = $1 AND project_id = $2`,
-      [decisionId, projectId]
-    );
-    if (probe.rows.length === 0) return { found: false };
-    return { found: true, alreadyArchived: true, id: probe.rows[0].id, archivedAt: probe.rows[0].archived_at };
+  async archiveDecision(decisionId: string, projectId: string, routeContext?: ArchiveRouteContext): Promise<DecisionArchiveResult> {
+    return archiveDecisionOp(db, decisionId, projectId, routeContext);
   }
 
   /**
    * RESTORE (un-archive) a decision. Clears archived_at back to NULL,
    * project-scoped. Idempotent. Mirror of archiveDecision.
    */
-  async restoreDecision(decisionId: string, projectId: string): Promise<DecisionArchiveResult> {
-    const updated = await db.query(
-      `UPDATE technical_decisions SET archived_at = NULL
-       WHERE id = $1 AND project_id = $2 AND archived_at IS NOT NULL
-       RETURNING id::text AS id`,
-      [decisionId, projectId]
-    );
-    if (updated.rows.length === 1) {
-      return { found: true, alreadyArchived: false, id: updated.rows[0].id, archivedAt: null };
-    }
-    const probe = await db.query(
-      `SELECT id::text AS id FROM technical_decisions WHERE id = $1 AND project_id = $2`,
-      [decisionId, projectId]
-    );
-    if (probe.rows.length === 0) return { found: false };
-    return { found: true, alreadyArchived: true, id: probe.rows[0].id, archivedAt: null };
+  async restoreDecision(decisionId: string, projectId: string, routeContext?: ArchiveRouteContext): Promise<DecisionArchiveResult> {
+    return restoreDecisionOp(db, decisionId, projectId, routeContext);
   }
 }
 
-/** Result of a decision soft-delete archive/restore. */
-export interface DecisionArchiveResult {
-  found: boolean;
-  alreadyArchived?: boolean;
-  id?: string;
-  archivedAt?: string | Date | null;
-}
+export type { DecisionArchiveResult };
 
 // Export singleton instance
 export const decisionsHandler = new DecisionsHandler();

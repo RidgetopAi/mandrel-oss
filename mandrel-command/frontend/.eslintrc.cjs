@@ -236,8 +236,8 @@ module.exports = {
       // SCOPED to the layers that RENDER (`src/pages`, `src/components`). The three
       // legitimate uses live outside it and are legitimate BECAUSE of where they are:
       // `hooks/useQueryErrorHandler.ts` wraps a rejection INTO an Error for Sentry,
-      // `hooks/useErrorHandler.ts` reads `.name`, `api/mandrelApiClient.ts` NORMALISES
-      // an error into `{message}`. Those are producers and adapters; this ban is about
+      // `hooks/useErrorHandler.ts` reads `.name`, `api/request.ts` PRODUCES
+      // the rejection shape. Those are producers and adapters; this ban is about
       // consumers deciding what a human reads. Widening it to `src/**` would force
       // three exemptions that carry no information, and a rule mostly made of
       // exemptions is one nobody reads.

@@ -37,6 +37,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reserveEphemeralPort } from './helpers/ephemeralPort.js';
 import { waitForReady } from './helpers/waitForReady.js';
+import { nodeModulesBin } from './helpers/nodeModulesPath.js';
 
 vi.mock('crypto', async (importActual) => await importActual<typeof import('crypto')>());
 vi.mock('node:crypto', async (importActual) => await importActual<typeof import('node:crypto')>());
@@ -144,7 +145,7 @@ async function insertApiToken(adminUserId: string): Promise<string> {
 function runSeedCli(email: string, password: string, extraEnv: Record<string, string> = {}): { status: number | null; out: string } {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const pkg = path.resolve(here, '..', '..');
-  const r = spawnSync(path.join(pkg, 'node_modules', '.bin', 'tsx'), ['src/scripts/seed-first-oauth-user.ts'], {
+  const r = spawnSync(nodeModulesBin('tsx'), ['src/scripts/seed-first-oauth-user.ts'], {
     cwd: pkg,
     encoding: 'utf8',
     timeout: 60_000,
@@ -196,7 +197,7 @@ afterAll(async () => {
   try {
     if (pool) {
       for (const e of emails) {
-        await pool.query('DELETE FROM admin_users WHERE lower(email) = lower($1)', [e]).catch(() => {});
+        await pool.query('DELETE FROM principals WHERE lower(email) = lower($1)', [e]).catch(() => {});
         await pool.query('DELETE FROM "user" WHERE lower(email) = lower($1)', [e]).catch(() => {});
       }
       await pool.end();
@@ -218,10 +219,10 @@ afterAll(async () => {
 function parkOtherAdmins(): void {
   let parked: string[] = [];
   beforeEach(async () => {
-    parked = (await pool.query(`UPDATE admin_users SET role = 'user' WHERE role = 'admin' RETURNING id`)).rows.map((r) => r.id as string);
+    parked = (await pool.query(`UPDATE principals SET role = 'user' WHERE role = 'admin' RETURNING id`)).rows.map((r) => r.id as string);
   });
   afterEach(async () => {
-    if (parked.length) await pool.query(`UPDATE admin_users SET role = 'admin' WHERE id = ANY($1::uuid[])`, [parked]);
+    if (parked.length) await pool.query(`UPDATE principals SET role = 'admin' WHERE id = ANY($1::uuid[])`, [parked]);
   });
 }
 
@@ -236,7 +237,7 @@ describe('a freshly provisioned customer: welcome link → dashboard sign-in →
     expect(cli.status).toBe(0);
 
     const ba = (await pool.query('SELECT id FROM "user" WHERE lower(email) = lower($1)', [email])).rows[0];
-    const row = (await pool.query('SELECT * FROM admin_users WHERE auth_user_id = $1', [ba.id])).rows[0];
+    const row = (await pool.query('SELECT * FROM principals WHERE auth_user_id = $1', [ba.id])).rows[0];
     expect(row).toMatchObject({ email, role: 'admin', is_active: true, password_hash: null, must_change_password: false });
     expect(row.username).toMatch(/^[A-Za-z0-9._-]{3,32}$/);
 
@@ -268,11 +269,11 @@ describe('a freshly provisioned customer: welcome link → dashboard sign-in →
   it('a re-run of provisioning changes nothing (an operator demotion stands)', async () => {
     const email = uniqEmail('rerun');
     expect(runSeedCli(email, SEEDED_PW).out).toContain('DASHBOARD_OWNER=created');
-    await pool.query("UPDATE admin_users SET role = 'user' WHERE lower(email) = lower($1)", [email]);
+    await pool.query("UPDATE principals SET role = 'user' WHERE lower(email) = lower($1)", [email]);
     const again = runSeedCli(email, SEEDED_PW);
     expect(again.out).toContain('SEED_RESULT=exists');
     expect(again.out).toContain('DASHBOARD_OWNER=exists');
-    const rows = (await pool.query('SELECT role FROM admin_users WHERE lower(email) = lower($1)', [email])).rows;
+    const rows = (await pool.query('SELECT role FROM principals WHERE lower(email) = lower($1)', [email])).rows;
     expect(rows).toEqual([{ role: 'user' }]);
   });
 });
@@ -307,7 +308,7 @@ describe('an instance that already has a dashboard admin (prod, a self-hoster)',
   it('keeps its password login and its token; linking moves only the attribution', async () => {
     const email = uniqEmail('legacy');
     const legacy = (await pool.query(
-      `INSERT INTO admin_users (username, email, password_hash, role, is_active)
+      `INSERT INTO principals (username, email, password_hash, role, is_active)
        VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', 'admin', true) RETURNING id, username`,
       [`legacy-${Date.now() % 1e9}`, email],
     )).rows[0];
@@ -322,10 +323,10 @@ describe('an instance that already has a dashboard admin (prod, a self-hoster)',
     const owner = await linkOwner(pool, { authUserId: seeded.userId, email });
     expect(owner).toEqual({ action: 'linked-existing', adminUserId: legacy.id, username: legacy.username });
 
-    const row = (await pool.query('SELECT password_hash, auth_user_id FROM admin_users WHERE id = $1', [legacy.id])).rows[0];
+    const row = (await pool.query('SELECT password_hash, auth_user_id FROM principals WHERE id = $1', [legacy.id])).rows[0];
     expect(row.password_hash).toBe('$2b$04$notarealhashnotarealhashno'); // the old login survives
     expect(row.auth_user_id).toBe(seeded.userId);
-    expect((await pool.query('SELECT count(*)::int AS n FROM admin_users WHERE lower(email) = lower($1)', [email])).rows[0].n).toBe(1);
+    expect((await pool.query('SELECT count(*)::int AS n FROM principals WHERE lower(email) = lower($1)', [email])).rows[0].n).toBe(1);
 
     executorCalls.length = 0;
     expect(await callTool(apiToken)).toBe(200);
@@ -403,14 +404,14 @@ describe('the database never leaves a dashboard row without a credential (migrat
   it('a linked row that kept its dashboard password just loses the link', async () => {
     const email = uniqEmail('unlink');
     const legacy = (await pool.query(
-      `INSERT INTO admin_users (username, email, password_hash, role, is_active)
+      `INSERT INTO principals (username, email, password_hash, role, is_active)
        VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', 'admin', true) RETURNING id`,
       [`unlink-${Date.now() % 1e9}`, email],
     )).rows[0];
     const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
     await linkOwner(pool, { authUserId: seeded.userId, email });
     await pool.query('DELETE FROM "user" WHERE id = $1', [seeded.userId]);
-    const row = (await pool.query('SELECT auth_user_id, password_hash FROM admin_users WHERE id = $1', [legacy.id])).rows[0];
+    const row = (await pool.query('SELECT auth_user_id, password_hash FROM principals WHERE id = $1', [legacy.id])).rows[0];
     expect(row).toEqual({ auth_user_id: null, password_hash: '$2b$04$notarealhashnotarealhashno' });
   });
 });
@@ -432,7 +433,7 @@ describe('F1 (Reviewer): an open-sign-up account is never made the instance owne
     expect(cli.out).toContain('SEED_RESULT=exists');
     expect(cli.out).toContain('DASHBOARD_OWNER=refused reason=email-not-verified');
     expect(cli.status).toBe(1);
-    const rows = await pool.query('SELECT 1 FROM admin_users WHERE auth_user_id = $1 OR lower(email) = lower($2)', [su.user.id, victim]);
+    const rows = await pool.query('SELECT 1 FROM principals WHERE auth_user_id = $1 OR lower(email) = lower($2)', [su.user.id, victim]);
     expect(rows.rowCount).toBe(0);
     // and the attacker's password reaches no dashboard: no linked row means the Command backend 403s
   });
@@ -442,7 +443,7 @@ describe('F2 (Reviewer): an email match alone links only an unambiguous admin ro
   parkOtherAdmins();
   const insertRow = async (username: string, email: string, role: string) =>
     (await pool.query(
-      `INSERT INTO admin_users (username, email, password_hash, role, is_active)
+      `INSERT INTO principals (username, email, password_hash, role, is_active)
        VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', $3, true) RETURNING id`,
       [username, email, role],
     )).rows[0].id as string;
@@ -456,9 +457,9 @@ describe('F2 (Reviewer): an email match alone links only an unambiguous admin ro
     const err = await linkOwner(pool, { authUserId: seeded.userId, email }).catch((e) => e);
     expect(err).toBeInstanceOf(DashboardLinkRefused);
     expect(err.reason).toBe('not-admin');
-    expect((await pool.query('SELECT auth_user_id FROM admin_users WHERE id = $1', [rowId])).rows[0].auth_user_id).toBeNull();
+    expect((await pool.query('SELECT auth_user_id FROM principals WHERE id = $1', [rowId])).rows[0].auth_user_id).toBeNull();
     // the operator can still name that row explicitly
-    const named = await linkOwner(pool, { authUserId: seeded.userId, email, linkUsername: (await pool.query('SELECT username FROM admin_users WHERE id = $1', [rowId])).rows[0].username });
+    const named = await linkOwner(pool, { authUserId: seeded.userId, email, linkUsername: (await pool.query('SELECT username FROM principals WHERE id = $1', [rowId])).rows[0].username });
     expect(named).toMatchObject({ action: 'linked-existing', adminUserId: rowId });
   });
 
@@ -470,7 +471,7 @@ describe('F2 (Reviewer): an email match alone links only an unambiguous admin ro
     const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
     const err = await linkOwner(pool, { authUserId: seeded.userId, email }).catch((e) => e);
     expect(err.reason).toBe('ambiguous-email');
-    const linked = await pool.query('SELECT count(*)::int AS n FROM admin_users WHERE id = ANY($1::uuid[]) AND auth_user_id IS NOT NULL', [[a, b]]);
+    const linked = await pool.query('SELECT count(*)::int AS n FROM principals WHERE id = ANY($1::uuid[]) AND auth_user_id IS NOT NULL', [[a, b]]);
     expect(linked.rows[0].n).toBe(0);
   });
 
@@ -487,52 +488,50 @@ describe('F2 (Reviewer): an email match alone links only an unambiguous admin ro
   });
 });
 
-describe('F3 (Reviewer): rollback 109 works after a created owner has signed in', () => {
-  it('the shipped rollback SQL runs, removes the owner and their sessions, keeps the legacy admin', async () => {
-    const fs = await import('node:fs');
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const file = path.resolve(here, '..', '..', 'database', 'migrations', 'rollback', '109_dashboard_better_auth_login_ROLLBACK.sql');
-    // The file carries its own BEGIN/COMMIT; run its statements inside OUR transaction instead,
-    // so the schema change is rolled back afterwards (Postgres DDL is transactional).
-    const sql = fs.readFileSync(file, 'utf8').replace(/^\s*(BEGIN|COMMIT);\s*$/gim, '');
-    expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT);/im);
-
-    const email = uniqEmail('rollback');
-    const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
-    const owner = await linkOwner(pool, { authUserId: seeded.userId, email });
-    expect(owner.action).toBe('created');
-    const legacyEmail = uniqEmail('rollback-legacy');
-    const legacy = (await pool.query(
-      `INSERT INTO admin_users (username, email, password_hash, role, is_active)
-       VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', 'admin', true) RETURNING id`,
-      [`rbl-${Date.now() % 1e9}`, legacyEmail],
+describe('W3.2-3: an operator-NAMED link never reaches a role service row', () => {
+  parkOtherAdmins();
+  const insertRow = async (username: string, email: string, role: string) =>
+    (await pool.query(
+      `INSERT INTO principals (username, email, password_hash, role, is_active)
+       VALUES ($1, $2, '$2b$04$notarealhashnotarealhashno', $3, true) RETURNING id`,
+      [username, email, role],
     )).rows[0].id as string;
-    const signedIn = await internalSignIn(email, SEEDED_PW);
-    // what the Command backend stores when that owner signs into the dashboard
-    await pool.query(
-      `INSERT INTO auth_tokens (user_id, token_id, expires_at, auth_session_id)
-       VALUES ($1, gen_random_uuid(), now() + interval '1 day', $2)`,
-      [owner.adminUserId, signedIn.body.session.id],
-    );
+  const tag = () => `${Date.now() % 1e9}${Math.random().toString(36).slice(2, 5)}`;
+  const authUserOf = async (id: string): Promise<string | null> =>
+    (await pool.query('SELECT auth_user_id FROM principals WHERE id = $1', [id])).rows[0].auth_user_id;
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(sql); // threw auth_tokens_user_id_fkey before the fix
-      const gone = await client.query('SELECT count(*)::int AS n FROM admin_users WHERE id = $1', [owner.adminUserId]);
-      expect(gone.rows[0].n).toBe(0);
-      const col = await client.query(
-        "SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'admin_users' AND column_name = 'auth_user_id'",
-      );
-      expect(col.rows[0].n).toBe(0);
-      const legacyLeft = await client.query('SELECT count(*)::int AS n FROM admin_users WHERE id = $1', [legacy]);
-      expect(legacyLeft.rows[0].n).toBe(1);
-    } finally {
-      await client.query('ROLLBACK');
-      client.release();
-    }
-    // the schema is back
-    const back = await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'admin_users' AND column_name = 'auth_user_id'");
-    expect(back.rows[0].n).toBe(1);
+  it('linkUsername naming the service row → refused (reason names it), auth_user_id stays NULL', async () => {
+    const email = uniqEmail('svc-name');
+    const username = `svc-${tag()}`;
+    const rowId = await insertRow(username, uniqEmail('svc-name-row'), 'service');
+    const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
+    const { DashboardLinkRefused } = await import('../services/dashboardOwner.js');
+    const err = await linkOwner(pool, { authUserId: seeded.userId, email, linkUsername: username }).catch((e) => e);
+    expect(err).toBeInstanceOf(DashboardLinkRefused);
+    expect(err.reason).toBe('service-row');
+    expect(err.message).toContain('service');
+    expect(await authUserOf(rowId)).toBeNull();
+  });
+
+  it('linkAdminId naming the service row → refused the same way', async () => {
+    const email = uniqEmail('svc-id');
+    const rowId = await insertRow(`svc-${tag()}`, uniqEmail('svc-id-row'), 'service');
+    const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
+    const { DashboardLinkRefused } = await import('../services/dashboardOwner.js');
+    const err = await linkOwner(pool, { authUserId: seeded.userId, email, linkAdminId: rowId }).catch((e) => e);
+    expect(err).toBeInstanceOf(DashboardLinkRefused);
+    expect(err.reason).toBe('service-row');
+    expect(err.message).toContain('service');
+    expect(await authUserOf(rowId)).toBeNull();
+  });
+
+  it('linking a named role admin row still succeeds', async () => {
+    const email = uniqEmail('svc-ctl');
+    const username = `adm-${tag()}`;
+    const rowId = await insertRow(username, uniqEmail('svc-ctl-row'), 'admin');
+    const seeded = await seed(auth, { email, name: email, password: SEEDED_PW });
+    const out = await linkOwner(pool, { authUserId: seeded.userId, email, linkUsername: username });
+    expect(out).toMatchObject({ action: 'linked-existing', adminUserId: rowId });
+    expect(await authUserOf(rowId)).toBe(seeded.userId);
   });
 });

@@ -9,8 +9,10 @@
  * nothing) and the instructions degrade to the STATIC (project-agnostic) form.
  */
 
-import { projectHandler } from '../handlers/project.js';
+import { callerSurface } from '../services/callerOpCall.js';
+import { resolveProject, effectiveProjectRecord } from '../services/projectLookup.js';
 import { boundProjectInForce } from '../services/effectiveProjectScope.js';
+import { principalLadderForCall } from '../services/principalScopeLadder.js';
 import { logger } from '../utils/logger.js';
 import {
   PROJECT_ECHO_ENABLED,
@@ -23,29 +25,27 @@ import {
  * Build the FIX #1 write-echo line for a resolved write.
  *
  * @param projectId  the RESOLVED target project id the write landed in (full UUID).
- * @param sessionId  the connection-scoped session key (context.connectionId or a default).
  * @param explicit   TRUE when the caller passed an explicit `projectId` arg to the tool —
  *                    an explicitly-named target is NEVER "defaulted" (they said where).
  *                    FALSE/omitted → the target came from session resolution, so it is a
- *                    DEFAULT unless the session was manually switched (manualOverride).
+ *                    DEFAULT unless the caller switched to it.
  * @returns a single line to append to the success payload, or '' (append nothing) when the
  *          feature is disabled, the projectId is missing, or resolution failed.
  */
 export async function buildWriteEcho(
   projectId: string | undefined,
-  sessionId: string,
   explicit: boolean = false
 ): Promise<string> {
   if (!PROJECT_ECHO_ENABLED || !projectId) return '';
   try {
-    const project = await projectHandler.getProject(projectId);
+    const project = await resolveProject(projectId);
     // Name resolution failed (project vanished mid-op) — degrade gracefully to the id8.
     const name = project?.name ?? projectId;
 
     // WHY THE BINDING IS CONSULTED FIRST.
     //
-    // `defaulted` is computed from `getSessionInfo().manualOverride`, which a BINDING never
-    // sets — a binding deliberately does not touch rung 3. So on any path where `explicit` is
+    // `defaulted` is computed from whether the caller switched to the project, which a BINDING
+    // never does — a binding deliberately does not touch rung 3. So on any path where `explicit` is
     // false, a bound client's write would be labelled "⚠️ default project … project_switch if
     // this is wrong": a surface telling a bound client its explicit binding was a default, and
     // pointing it at a call that is REJECTED while bound.
@@ -68,9 +68,10 @@ export async function buildWriteEcho(
       // An explicitly-named projectId arg is a deliberate target (never defaulted).
       defaulted = false;
     } else {
-      // The session's resolved project — a default UNLESS manually switched.
-      const info = projectHandler.getSessionInfo(sessionId);
-      defaulted = info.manualOverride !== true;
+      // The caller's resolved project — a default UNLESS the caller switched to it (the ladder
+      // answered from its own connection or handle state row).
+      const source = (await principalLadderForCall())?.source;
+      defaulted = source !== 'connection' && source !== 'handle';
     }
 
     // A binding in force whose project is NOT where the write landed is a contradiction the
@@ -84,7 +85,7 @@ export async function buildWriteEcho(
       );
     }
 
-    return formatWriteEcho(name, toId8(projectId), defaulted, boundOriginLabel);
+    return formatWriteEcho(name, toId8(projectId), defaulted, boundOriginLabel, callerSurface());
   } catch (error) {
     logger.warn(
       `project-echo: failed to build write echo for ${projectId?.substring(0, 8)}… — appending nothing`,
@@ -105,18 +106,9 @@ export async function buildWriteEcho(
  */
 export async function resolveInstructions(connectionId: string | undefined): Promise<string> {
   try {
-    // A BOUND client is answered from the binding, WITHOUT initializeSession. Two reasons,
-    // both from an earlier task / an earlier decision:
-    //
-    //  1. THIS STRING IS THE EARLIEST LIE. It is emitted at `initialize`, before any tool
-    //     call can run, and it told a bound client "Active Mandrel project: daily log.
-    //     Mandrel scopes all writes to this ACTIVE project" while its writes went to the
-    //     bound project. The comment this replaces claimed the string exists "so the connect
-    //     hint matches where the first write will land" — false for every bound client.
-    //  2. NO SIDE EFFECT. `initializeSession` AUTO-SELECTS `metadata.is_primary` and WRITES
-    //     it into the connection's rung-3 state, so merely rendering the connect hint used to
-    //     PIN the wrong project onto a fresh bound connection. A binding must never mutate
-    //     rung 3.
+    // A BOUND client is answered from the binding. THIS STRING IS THE EARLIEST LIE: it is
+    // emitted at `initialize`, before any tool call can run, and it must name the project the
+    // bound client's writes will land in.
     //
     // Note this path resolves the binding WITHOUT a connectionId too (an env binding is
     // process-wide), which is why the bound branch is above the connectionId guard: a bound
@@ -129,14 +121,11 @@ export async function resolveInstructions(connectionId: string | undefined): Pro
 
     if (!connectionId) return formatInstructions(undefined);
     // UNBOUND (every human, every client without a binding) — byte-identical to before.
-    // Resolve the project this connection's writes WOULD target (the default/primary, or a
-    // previously-switched project if this connection already switched). Mirrors the route's
+    // Resolve the project this connection's writes WOULD target. Mirrors the route's
     // resolveProjectId so the connect hint matches where the first write will land.
-    await projectHandler.initializeSession(connectionId);
     // PROJECT-SCOPE: effective — the hint's whole claim is "this is where your writes land",
-    // which is the effective scope by definition. (The bound case short-circuits above; this
-    // reaches rung 3, and the two agree because both consult the same binding.)
-    const project = await projectHandler.getCurrentProject(connectionId);
+    // which is the effective scope by definition (the ladder for the initialize call's CallContext).
+    const project = await effectiveProjectRecord();
     return formatInstructions(project?.name ?? undefined);
   } catch (error) {
     logger.warn('project-echo: failed to resolve dynamic instructions — using static', error as Error);

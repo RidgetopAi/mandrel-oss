@@ -73,10 +73,9 @@ export async function logEvent(event: AnalyticsEvent): Promise<string> {
     let projectId = event.project_id;
     if (!projectId) {
       try {
-        await projectHandler.initializeSession();
         // PROJECT-SCOPE: effective — an analytics event is attributed to the project the call
         // was scoped to; under a binding that is the bound project.
-        const currentProject = await projectHandler.getCurrentProject();
+        const currentProject = await projectHandler.getCurrentProjectResolved();
         projectId = currentProject?.id;
       } catch (error) {
         logger.warn('⚠️  Could not get current project for event logging', { metadata: { error } });

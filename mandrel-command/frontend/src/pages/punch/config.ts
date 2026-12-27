@@ -26,6 +26,14 @@ export const PUNCH_CONFIG = {
    * `colCardCap`, clamped server-side at `TASK_LIST_CONFIG.maxLimit`.
    */
   colCardCap: 60,
+  /**
+   * The row projection the board's column reads ask for (`GET /api/tasks?view=card`): a
+   * card never shows the walkthrough or the description history, which are most of a row.
+   * The detail panel reads the full task by id.
+   */
+  columnView: 'card',
+  /** Page size of a header count read — only its `total` is used, never its rows. */
+  countReadLimit: 1,
   /** react-query staleTime for the attachment reads. */
   attachmentsStaleTimeMs: 1000 * 60 * 2,
   /** How long the just-filed card stays highlighted on the board after a submit. */
@@ -230,3 +238,66 @@ export const PUNCH_COPY = {
   noEvidence: 'no evidence yet',
   noBefore: 'no photo',
 } as const;
+
+/**
+ * Attention (parked / stuck) vocabulary — the single home for the tags, metadata
+ * values and copy `attention.ts` maps from. Picker park tags are the `picker:*` task
+ * tags the picker stamps; each maps to a label, a one-line reason and what to do.
+ */
+export const ATTENTION_CONFIG = {
+  /** `metadata.punch.waitReason` value the merge actor writes for a conflict park. */
+  mergeConflictWaitReason: 'merge-conflict',
+  /** The picker tag for normal dependency waiting — NOT an alarm. */
+  dependencyBlockedTag: 'picker:dependency-blocked',
+  /**
+   * Prefixes of the `metadata.noteLog` entries that carry a park reason (the merge actor
+   * and the picker write them as task NOTES, not as `waitNote`). Matched case-insensitively
+   * at the start of the note; the newest matching entry is the banner / card text.
+   */
+  parkNotePrefixes: [
+    'MERGE CONFLICT',
+    'WAITING ON OPERATOR',
+    'NOT STARTED repeated',
+    'INTAKE EVIDENCE-UNREACHABLE',
+    'WALKTHROUGH CONTRACT-DEFECT',
+  ],
+  /** Board filter chip label + empty-state copy. */
+  filterLabel: 'Needs attention',
+  filterEmpty: 'No parked or stuck punches.',
+  badgeNeedsAttention: 'Needs attention',
+  badgeBlockedOnDependency: 'Blocked on dependency',
+  badgeGated: 'Gated: main is RED',
+  bannerTitle: 'Parked — needs attention',
+} as const;
+
+/** `picker:*` park tag → what the card/banner says. */
+export const PICKER_PARK_COPY: Record<
+  string,
+  { label: string; reason: string; action: string }
+> = {
+  'picker:contract-defect': {
+    label: 'Contract defect',
+    reason: "The picker found a defect in this punch's contract (done-when / proof).",
+    action: 'Fix the contract (done-when, proof, touches), then clear the tag.',
+  },
+  'picker:evidence-unreachable': {
+    label: 'Evidence unreachable',
+    reason: "The picker could not reach the evidence this punch's proof depends on.",
+    action: 'Make the proof reachable (or change the proof kind), then clear the tag.',
+  },
+  'picker:not-started-repeated': {
+    label: 'Not started, repeatedly',
+    reason: 'The picker claimed this punch several times and no work ever started.',
+    action: 'Check the lane/worktree for the cause, then re-ready it.',
+  },
+  'picker:exhausted': {
+    label: 'Retries exhausted',
+    reason: 'The picker gave up after its retry budget.',
+    action: 'Read the last failure, adjust the punch, then re-ready it.',
+  },
+  'picker:retry-rebase-conflict': {
+    label: 'Rebase conflict on retry',
+    reason: 'A retry could not rebase onto main cleanly.',
+    action: 'Rebase the branch onto main by hand, then re-ready it.',
+  },
+};

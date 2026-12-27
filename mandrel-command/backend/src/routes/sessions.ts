@@ -3,10 +3,8 @@ import { SessionController } from '../controllers/session';
 import { authenticateToken } from '../middleware/auth';
 import {
   contractEnforcementMiddleware,
-  validateBody,
   validateUUIDParam,
 } from '../middleware/validation';
-import { declareAnyAuthenticatedMayWrite } from '../middleware/authz';
 import { authorizeEntityPathParam } from '../services/entityProjectScope';
 
 const router = Router();
@@ -151,72 +149,6 @@ router.get('/productive', SessionController.getProductiveSessions);
 router.get('/token-patterns', SessionController.getTokenUsagePatterns);
 router.get('/summaries', SessionController.getSessionSummaries);
 router.get('/stats-by-period', SessionController.getSessionStatsByPeriod);
-
-// Session assignment route
-
-/**
- * @swagger
- * /sessions/assign:
- *   post:
- *     summary: (REMOVED) Assign session to project - use project_switch MCP tool instead
- *     tags: [Sessions]
- *     deprecated: true
- *     responses:
- *       410:
- *         description: Endpoint removed - sessions auto-inherit project from project_switch
- */
-router.post(
-  '/assign',
-  declareAnyAuthenticatedMayWrite('assigning the caller session to a project is reversible'),
-  SessionController.assignCurrentSession
-);
-
-/**
- * @swagger
- * /sessions/{id}:
- *   put:
- *     summary: Update session metadata
- *     tags: [Sessions]
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: string
- *           format: uuid
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             $ref: '#/components/schemas/UpdateSession'
- *     responses:
- *       200:
- *         description: Session updated successfully
- *         content:
- *           application/json:
- *             schema:
- *               allOf:
- *                 - $ref: '#/components/schemas/ApiSuccessResponse'
- *                 - type: object
- *                   properties:
- *                     data:
- *                       type: object
- *                       properties:
- *                         session:
- *                           $ref: '#/components/schemas/SessionEntity'
- *       400:
- *         description: Invalid session data
- *       404:
- *         description: Session not found
- */
-router.put(
-  '/:id',
-  declareAnyAuthenticatedMayWrite('editing session metadata is reversible'),
-  validateUUIDParam(),
-  validateBody('UpdateSession'),
-  SessionController.updateSession
-);
 
 /**
  * @swagger

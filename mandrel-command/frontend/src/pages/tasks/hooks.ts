@@ -5,7 +5,8 @@
  * the selected task; the typed-edge links feed the build-story box (the moat) from REAL
  * graph edges. NO axios/generated clients here.
  */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { queryKeys } from '../../lib/queryKeys';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { UsePageProject } from '../../hooks/usePageProject';
 import type { CreateTaskRequest } from '../../api/generated/models/CreateTaskRequest';
@@ -54,53 +55,6 @@ export type TaskUpdateInput = Partial<{
   punch: PunchMeta;
 }>;
 
-/**
- * GET /api/tasks — the board/list source. Pass a projectId to scope to one project
- * (server-side `project_id`); 'all' loads every project's tasks. Ordered by the backend
- * (priority, then newest). Cast to the real `Task` type (real status enum).
- *
- * `opts.status` runs a SERVER-SIDE status-filtered read (the backend `/api/tasks` accepts a
- * single `status` value) — used for the List-view status filter, where a
- * status set like Done can exceed the 2000-row list cap, so client-side filtering the shared
- * (capped, mixed) list would show an incomplete set. When `status` is set it joins BOTH the
- * react-query key (so switching status refetches, cached per status) AND the request params.
- * `opts.enabled` (default true) lets the caller gate the query so it only fires when a
- * specific status is actually selected on the List view. Called with NO opts, this behaves
- * EXACTLY as before (the shared unfiltered list that feeds the Board / OpsBar / Analytics).
- */
-export function useTaskList(
-  projectId: string | undefined,
-  scope: RequestScope,
-  opts?: { status?: Task['status']; archived?: boolean; enabled?: boolean },
-) {
-  const scoped = Boolean(projectId) && projectId !== 'all';
-  const status = opts?.status;
-  // ARCHIVED VIEW. Since Delete became a SOFT delete, the backend hides
-  // `archived_at IS NOT NULL` rows from every default read — so this flag is the ONLY way
-  // to see deleted tasks, and it must ride in the query KEY as well as the params or the
-  // Archived view would render the cached live list. Omitted entirely when false, so an
-  // ordinary list request is byte-identical to what it always sent.
-  const archived = opts?.archived ?? false;
-  const enabled = opts?.enabled ?? true;
-  return useQuery<Task[]>({
-    queryKey: ['tasks', 'list', projectId, status ?? null, archived ? 'archived' : null],
-    queryFn: async () => {
-      const { tasks } = await api.tasks.list(
-        {
-          limit: TASKS_CONFIG.listLimit,
-          ...(scoped ? { project_id: projectId } : {}),
-          ...(status ? { status } : {}),
-          ...(archived ? { archived: 'only' } : {}),
-        },
-        scope(),
-      );
-      return tasks as unknown as Task[];
-    },
-    enabled,
-    staleTime: TASKS_CONFIG.staleTimeMs,
-  });
-}
-
 /** One board column's page: the rows loaded so far, plus the column's REAL total. */
 export interface TaskColumnPage {
   tasks: Task[];
@@ -110,7 +64,7 @@ export interface TaskColumnPage {
 /**
  * GET /api/tasks, scoped to ONE board column — PER-COLUMN PAGING.
  *
- * ── WHY THIS EXISTS, SEPARATELY FROM `useTaskList` ──────────────────────────────────
+ * ── WHY THIS EXISTS ──────────────────────────────────
  * The Board/PunchBoard used to split ONE shared, LIMIT-bound list into columns
  * client-side. Once a project passed the list cap, the terminal-order fix
  * sorts every `completed`-implying row after every open one, so the LIMIT cuts the tail
@@ -123,7 +77,7 @@ export interface TaskColumnPage {
  * services/task.ts) so a column header can show a REAL count and a "load more" that
  * knows when it has genuinely reached the end, never a number it cannot back up.
  *
- * The query key is prefixed `['tasks','list', …]`, same as `useTaskList` — so the ONE
+ * The query key is prefixed `['tasks','list', …]`, so the ONE
  * existing invalidation set (`invalidateTaskCaches`) already covers it; a write refreshes
  * every column exactly the way it already refreshes the shared list. `excludeStatus`
  * exists for the Punch board's stage columns, which must exclude the BLOCKED lane's
@@ -137,24 +91,35 @@ export function useTaskColumnPage(
     status?: Task['status'];
     stage?: TaskStage;
     excludeStatus?: Task['status'];
+    /** Only parked / stuck punches (server-side, across the whole column). */
+    needsAttention?: boolean;
     limit: number;
     enabled?: boolean;
+    /**
+     * `'card'` asks the server for the slim card projection (no walkthrough /
+     * descriptionHistory). Omitted = the full rows. The view rides in the query KEY, so a
+     * full-view entry (the Tasks board) is never served slim and a slim entry never
+     * reaches a full-view reader.
+     */
+    view?: 'card';
+    /** Server-side free-text filter (the backend's own `search` param). */
+    search?: string;
+    /** The Archived slice (`archived=only`) — soft-deleted rows only. */
+    archived?: boolean;
+    /** Keep the previous page on screen while a changed key loads (count reads). */
+    keepPrevious?: boolean;
   },
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   const { status, stage, excludeStatus, limit } = opts;
+  const needsAttention = opts.needsAttention ?? false;
   const enabled = opts.enabled ?? true;
+  const view = opts.view;
+  const search = opts.search?.trim() || undefined;
+  const archived = opts.archived ?? false;
   return useQuery<TaskColumnPage>({
-    queryKey: [
-      'tasks',
-      'list',
-      'col',
-      projectId,
-      status ?? null,
-      stage ?? null,
-      excludeStatus ?? null,
-      limit,
-    ],
+    queryKey: queryKeys.tasks.column(projectId, status ?? null, stage ?? null, excludeStatus ?? null, needsAttention, limit, view ?? 'full', search ?? null, archived ? 'archived' : null),
+    ...(opts.keepPrevious ? { placeholderData: keepPreviousData } : {}),
     queryFn: async () => {
       const { tasks, total } = await api.tasks.list(
         {
@@ -163,6 +128,10 @@ export function useTaskColumnPage(
           ...(status ? { status } : {}),
           ...(stage ? { stage } : {}),
           ...(excludeStatus ? { exclude_status: excludeStatus } : {}),
+          ...(needsAttention ? { needs_attention: 1 } : {}),
+          ...(view ? { view } : {}),
+          ...(search ? { search } : {}),
+          ...(archived ? { archived: 'only' } : {}),
         },
         scope(),
       );
@@ -173,6 +142,31 @@ export function useTaskColumnPage(
   });
 }
 
+/**
+ * The Analytics view's OPEN rows — one card-view, server-side read per open status
+ * (todo / in_progress / blocked), fired only while `enabled` (the Analytics view active).
+ * Priority + Aging derive from these; `loaded` vs `total` lets the panel say so when an
+ * open status holds more than one read returned, rather than deriving silently from a
+ * partial set.
+ */
+export function useOpenTaskRows(
+  projectId: string | undefined,
+  scope: RequestScope,
+  enabled: boolean,
+) {
+  const common = { limit: TASKS_CONFIG.analyticsOpenLimit, view: 'card' as const, enabled };
+  const todo = useTaskColumnPage(projectId, scope, { ...common, status: 'todo' });
+  const inProgress = useTaskColumnPage(projectId, scope, { ...common, status: 'in_progress' });
+  const blocked = useTaskColumnPage(projectId, scope, { ...common, status: 'blocked' });
+  const reads = [todo, inProgress, blocked];
+  return {
+    rows: reads.flatMap((q) => q.data?.tasks ?? []),
+    loaded: reads.reduce((n, q) => n + (q.data?.tasks.length ?? 0), 0),
+    total: reads.reduce((n, q) => n + (q.data?.total ?? 0), 0),
+    isLoading: reads.some((q) => q.isLoading),
+  };
+}
+
 /** GET /api/tasks/stats — the by-status/priority/type counts for the ops bar (real). */
 export function useTaskStats(
   projectId: string | undefined,
@@ -181,7 +175,7 @@ export function useTaskStats(
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   return useQuery<TaskStats>({
-    queryKey: ['tasks', 'stats', projectId],
+    queryKey: queryKeys.tasks.stats(projectId),
     queryFn: () => api.tasks.stats(scoped ? { project_id: projectId } : undefined, scope()),
     enabled,
     staleTime: TASKS_CONFIG.staleTimeMs,
@@ -203,7 +197,7 @@ export function useTaskLeadTime(
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   return useQuery<TaskLeadTime>({
-    queryKey: ['tasks', 'leadTime', projectId, range],
+    queryKey: queryKeys.tasks.leadTime(projectId, range),
     queryFn: () =>
       api.tasks.leadTime({ range, ...(scoped ? { project_id: projectId } : {}) }, scope()),
     enabled,
@@ -225,7 +219,7 @@ export function useTaskThroughput(
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   return useQuery<ThroughputPoint[]>({
-    queryKey: ['tasks', 'throughput', projectId, range],
+    queryKey: queryKeys.tasks.throughput(projectId, range),
     queryFn: () =>
       api.tasks.throughput({ range, ...(scoped ? { project_id: projectId } : {}) }, scope()),
     enabled,
@@ -246,7 +240,7 @@ export function useTaskCompletedByActor(
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   return useQuery<CompletedByActor[]>({
-    queryKey: ['tasks', 'completedByActor', projectId, range],
+    queryKey: queryKeys.tasks.completedByActor(projectId, range),
     queryFn: () =>
       api.tasks.completedByActor({ range, ...(scoped ? { project_id: projectId } : {}) }, scope()),
     enabled,
@@ -273,7 +267,7 @@ export function useResolveTaskSearch(query: string) {
   const enabled = isServerResolvableId(query);
   const id = enabled ? normalizeSearchId(query) : '';
   return useQuery<ResolveResult>({
-    queryKey: ['tasks', 'idResolve', id],
+    queryKey: queryKeys.tasks.idResolve(id),
     queryFn: () => api.resolve.record(id),
     enabled,
     retry: false,
@@ -284,7 +278,7 @@ export function useResolveTaskSearch(query: string) {
 /** GET /api/tasks/:id — the full record for the thread detail (lazy; only when selected). */
 export function useTask(id: string | null) {
   return useQuery<Task>({
-    queryKey: ['tasks', 'detail', id],
+    queryKey: queryKeys.tasks.detail(id),
     queryFn: () => api.tasks.get(id as string) as unknown as Promise<Task>,
     enabled: Boolean(id),
     staleTime: TASKS_CONFIG.staleTimeMs,
@@ -307,7 +301,7 @@ export function useTaskActorOptions(
 ) {
   const scoped = Boolean(projectId) && projectId !== 'all';
   return useQuery<ActorOption[]>({
-    queryKey: ['tasks', 'actorOptions', projectId],
+    queryKey: queryKeys.tasks.actorOptions(projectId),
     queryFn: () =>
       api.tasks.actorOptions({ ...(scoped ? { project_id: projectId } : {}) }, scope()),
     enabled,
@@ -322,7 +316,7 @@ export function useTaskActorOptions(
  */
 export function useTaskLinks(id: string | null) {
   return useQuery<TaskLink[]>({
-    queryKey: ['tasks', 'links', id],
+    queryKey: queryKeys.tasks.links(id),
     queryFn: () => api.tasks.links(id as string),
     enabled: Boolean(id),
     staleTime: TASKS_CONFIG.staleTimeMs,
@@ -337,14 +331,14 @@ export function useTaskLinks(id: string | null) {
  * caches they refresh. (Broad key prefixes → all project scopes of each read invalidate.)
  */
 function invalidateTaskCaches(qc: ReturnType<typeof useQueryClient>, id?: string): void {
-  qc.invalidateQueries({ queryKey: ['tasks', 'list'] });
-  qc.invalidateQueries({ queryKey: ['tasks', 'stats'] });
-  qc.invalidateQueries({ queryKey: ['tasks', 'leadTime'] });
-  qc.invalidateQueries({ queryKey: ['tasks', 'throughput'] });
-  qc.invalidateQueries({ queryKey: ['tasks', 'completedByActor'] });
+  qc.invalidateQueries({ queryKey: queryKeys.tasks.lists() });
+  qc.invalidateQueries({ queryKey: queryKeys.tasks.statsAll() });
+  qc.invalidateQueries({ queryKey: queryKeys.tasks.leadTimeAll() });
+  qc.invalidateQueries({ queryKey: queryKeys.tasks.throughputAll() });
+  qc.invalidateQueries({ queryKey: queryKeys.tasks.completedByActorAll() });
   if (id) {
-    qc.invalidateQueries({ queryKey: ['tasks', 'detail', id] });
-    qc.invalidateQueries({ queryKey: ['tasks', 'links', id] });
+    qc.invalidateQueries({ queryKey: queryKeys.tasks.detail(id) });
+    qc.invalidateQueries({ queryKey: queryKeys.tasks.links(id) });
   }
 }
 

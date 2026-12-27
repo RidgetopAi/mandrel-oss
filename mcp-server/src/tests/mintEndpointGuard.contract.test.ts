@@ -43,6 +43,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { autoMintFromTags, mintEdge } from '../services/links.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `mint-guard-conn-${STAMP}`;
@@ -62,7 +63,7 @@ let otherProjectTaskId: string;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 function responseText(resp: any): string {
@@ -97,7 +98,7 @@ describe('mint-endpoint guard — full-UUID bypass', () => {
         [otherProjectId]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
 
   afterAll(async () => {

@@ -22,12 +22,11 @@
 #     MANDREL_DASHBOARD_HOST_PORT     (TENANT_FRONTEND_PORT)  dashboard, default 3000
 #     MANDREL_DASHBOARD_API_HOST_PORT (TENANT_BACKEND_PORT)   dashboard REST API, default 5000
 #     MANDREL_POSTGRES_HOST_PORT      (TENANT_PG_PORT)        PostgreSQL
-#     MANDREL_REDIS_HOST_PORT         (TENANT_REDIS_PORT)     Redis
-#   PostgreSQL and Redis have NO fixed host port by default: unset, Docker gives each a
-#   random free 127.0.0.1 port, so a host database on 5432 or a host Redis on 6379 never
-#   blocks the stack. The install path never reaches them from the host. Services run from
-#   source on the host DO (CONTRIBUTING.md): pin both and point DATABASE_PORT / REDIS_URL at
-#   them. `docker compose port postgres 5432` shows the random one.
+#   PostgreSQL has NO fixed host port by default: unset, Docker gives it a random free
+#   127.0.0.1 port, so a host database on 5432 never blocks the stack. The install path
+#   never reaches it from the host. Services run from source on the host DO
+#   (CONTRIBUTING.md): pin it and point DATABASE_PORT at it.
+#   `docker compose port postgres 5432` shows the random one.
 #   TENANT_OAUTH_ROUTER_HOST set to the instance's domain ONLY for an OAuth-enabled
 #                            instance (see the OAuth router labels below). Unset → the
 #                            router matches an unmatchable host and is INERT.
@@ -69,16 +68,25 @@ x-logging-svc: &logging-svc
 services:
   # PostgreSQL with pgvector extension (required for Mandrel)
   postgres:
-    # Pinned for a fresh install. An existing instance whose data volume was initialised with
-    # another pgvector image sets PGVECTOR_IMAGE in its env file: changing the image here
-    # would recreate its postgres container.
-    image: ${PGVECTOR_IMAGE:-ankane/pgvector:v0.5.1}
+    # THE DATABASE STACK PIN: Postgres 16 + pgvector 0.8.7,
+    # by digest, so a fresh install, CI and every tenant run the same server. The server is
+    # pinned by digest below; the project's CI fails on any other Postgres image
+    # reference or a floating tag. An instance that must stay on another image sets
+    # PGVECTOR_IMAGE in its env file.
+    image: ${PGVECTOR_IMAGE:-pgvector/pgvector:0.8.7-pg16-bookworm@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f}
+    # MAJOR-VERSION PREFLIGHT: runs before the server starts, on every start, and refuses when
+    # the data volume holds a cluster of another major than this image's (it then names both
+    # and points to docs/reference/postgres-major-upgrade.md). It ends by exec'ing the image's
+    # own docker-entrypoint.sh with the command below, so nothing else about the start changes.
+    entrypoint: ["/bin/sh", "/mandrel-db-preflight/pg-major-preflight.sh"]
     # "mandrel-<h>-postgres" when TENANT_HANDLE is set, "mandrel-postgres" when it is not.
     container_name: "mandrel-${TENANT_HANDLE:+${TENANT_HANDLE}-}postgres"
     # Memory cap; override per instance in the env file.
     mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
     restart: unless-stopped
     logging: *logging-svc
+    # Observability: pg_stat_statements must be preloaded (needs a restart to take effect).
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-mandrel}
       POSTGRES_USER: ${POSTGRES_USER:-mandrel}
@@ -88,7 +96,13 @@ services:
     ports:
       - "127.0.0.1:${MANDREL_POSTGRES_HOST_PORT:-${TENANT_PG_PORT:-}}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # The data volume is chosen by POSTGRES_DATA_VOLUME_KEY (default postgres_data = the volume
+      # every existing install already has: unchanged). A major-version upgrade restores into a NEW
+      # volume: set the key to postgres_data_pg16, declared below (docs/reference/postgres-major-upgrade.md).
+      - ${POSTGRES_DATA_VOLUME_KEY:-postgres_data}:/var/lib/postgresql/data
+      # A DIRECTORY mount (not a file): the preflight is re-read on every container start, so a
+      # git update of it must reach a long-lived container (see bind-file-mount-ban.test.sh).
+      - ./scripts/db-preflight:/mandrel-db-preflight:ro
       # Provisions the required extensions on the first init of a fresh data volume.
       # BIND-FILE-MOUNT-OK: /docker-entrypoint-initdb.d is read ONLY during the first init of a
       # fresh data volume, which only happens in a just-created container, and a just-created
@@ -106,25 +120,6 @@ services:
       <<: *healthcheck-defaults
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mandrel}"]
 
-  # Redis for BullMQ queue system
-  redis:
-    image: redis:7-alpine
-    container_name: "mandrel-${TENANT_HANDLE:+${TENANT_HANDLE}-}redis"
-    # Memory cap: maxmemory 256mb plus AOF/fork headroom; override per instance in the env file.
-    mem_limit: ${REDIS_MEM_LIMIT:-320m}
-    restart: unless-stopped
-    logging: *logging-svc
-    ports:
-      - "127.0.0.1:${MANDREL_REDIS_HOST_PORT:-${TENANT_REDIS_PORT:-}}:6379"
-    volumes:
-      - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
-    networks:
-      - mandrel-network
-    healthcheck:
-      <<: *healthcheck-defaults
-      test: ["CMD", "redis-cli", "ping"]
-
   # MCP Server - Core Mandrel context management service
   #
   # The three CODE services run a NAMED, TAGGED image, mandrel/<svc>:${MANDREL_IMAGE_TAG}.
@@ -138,8 +133,8 @@ services:
   # under that tag. A deployment that rolls prebuilt release images sets it explicitly.
   mcp-server:
     build:
-      context: ./mcp-server
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: mcp-server/Dockerfile
       # The git revision the image was built from; install.sh exports it from the checkout so
       # /health reads <semver>+<sha12>. Empty (no git checkout) reads <semver>+unknown.
       args:
@@ -170,11 +165,9 @@ services:
       DATABASE_USER: ${POSTGRES_USER:-mandrel}
       DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required — set a strong unique value in the instance env file}
       DATABASE_SSL: ${DATABASE_SSL:-false}
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      # REDIS_URL is required by dotenv-safe (mcp-server/.env.example): absent, the container
-      # exits 1 at boot. The two log levels below are ordinary declared config.
-      REDIS_URL: redis://redis:6379
+      # The two log levels below were required by dotenv-safe (mcp-server/.env.example) until
+      # they were de-required on 2026-08-26; they are kept here as ordinary declared
+      # config. Do not re-add them to mcp-server/.env.example to "document" them.
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DB_LOG_LEVEL: ${DB_LOG_LEVEL:-info}
       MCP_HTTP_PORT: 8080
@@ -198,7 +191,8 @@ services:
       MANDREL_TASK_CLAIM_ENABLED: "${MANDREL_TASK_CLAIM_ENABLED:-true}"
       # Session posture flags. ORTHOGONAL: requireActor gates the incoming X-Actor-ID header
       # and enforces even in legacy mode; resolverMode gates which resolver runs.
-      #   resolverMode:  legacy (DEFAULT, resolver never consulted) | shadow | actor
+      #   resolverMode:  legacy (DEFAULT, resolver never consulted) | shadow | actor | connection
+      #                  (connection = actor + one session per X-Connection-ID)
       #   requireActor:  false  (DEFAULT, actorless writes fall to `anonymous`)
       # Both defaults mirror mcp-server/src/config/sessionConfig.ts.
       MANDREL_SESSION_RESOLVER_MODE: "${MANDREL_SESSION_RESOLVER_MODE:-legacy}"
@@ -221,7 +215,7 @@ services:
       MANDREL_PROJECT_SCOPE_GUARD: "${MANDREL_PROJECT_SCOPE_GUARD:-}"
       # Embedder selection: which embedding model this instance uses, and therefore which
       # `contexts` vector column it reads and writes. The default mirrors the code default,
-      # `minilm` (built in, offline), pinned from both ends by
+      # `gemma` (embeddinggemma via Ollama; `minilm` is the in-process opt-in), pinned from both ends by
       # scripts/test/compose-code-default-agreement.test.sh. An UNRECOGNIZED value THROWS in
       # both readers rather than falling back.
       #
@@ -229,7 +223,7 @@ services:
       # INDEPENDENTLY from this one name; if only one of them is handed a value, one writes
       # embedding_gemma while the other queries `embedding` and new rows vanish from the UI's
       # search. Keep the two declarations in lockstep.
-      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-minilm}"
+      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-gemma}"
       # Ollama endpoint for the gemma embedder. The default mirrors
       # mcp-server/src/config/embeddingConfig.ts OLLAMA_ENDPOINT; a containerised instance
       # reaching the host's daemon sets http://host.docker.internal:11434 (mapped by
@@ -294,10 +288,13 @@ services:
       # Identity-state flags; every default mirrors the code default:
       #   MANDREL_ACTOR_COMPOSITE_ENABLED      false  <- actorIdentityConfig.ts
       #   MANDREL_ANCHOR_STRICT_SESSION_KEYING false  <- reliableThreadingConfig.ts
-      #   MANDREL_ACTOR_PROJECT_STATE_ENABLED  false  <- actorProjectStateConfig.ts
       MANDREL_ACTOR_COMPOSITE_ENABLED: "${MANDREL_ACTOR_COMPOSITE_ENABLED:-false}"
       MANDREL_ANCHOR_STRICT_SESSION_KEYING: "${MANDREL_ANCHOR_STRICT_SESSION_KEYING:-false}"
-      MANDREL_ACTOR_PROJECT_STATE_ENABLED: "${MANDREL_ACTOR_PROJECT_STATE_ENABLED:-false}"
+      # Punch stage rules: off | observe | enforce. The default mirrors the code default,
+      # observe (taskStageConfig.ts); an unknown value stops startup.
+      MANDREL_PUNCH_RULES: "${MANDREL_PUNCH_RULES:-observe}"
+      # Console log format: json (one object per line) or text. Default json.
+      MANDREL_LOG_FORMAT: "${MANDREL_LOG_FORMAT:-json}"
       # Unattributed-write notice (config/attributionNoticeConfig.ts). A single-user instance
       # sets SUGGESTED_ACTOR to its one correct name, turning the message into copy-paste
       # instructions; a multi-user instance leaves it unset. Defaults mirror the code, and the
@@ -386,8 +383,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     networks:
       - mandrel-network
     healthcheck:
@@ -401,8 +396,8 @@ services:
   # Builds from its local Dockerfile (see the mcp-server note).
   mandrel-command-backend:
     build:
-      context: ./mandrel-command
-      dockerfile: backend/Dockerfile
+      context: .
+      dockerfile: mandrel-command/backend/Dockerfile
     image: "mandrel/command-backend:${MANDREL_IMAGE_TAG:-local}"
     container_name: "mandrel-${TENANT_HANDLE:+${TENANT_HANDLE}-}command-backend"
     # Memory cap; override per instance in the env file.
@@ -436,9 +431,9 @@ services:
       # Some keys here are required to EXIST by the backend's dotenv-safe validation
       # (mandrel-command/backend/.env.example): a missing one is process.exit(1) in production.
       # The authoritative list is the uncommented lines of that .env.example.
-      # INBOUND machine credential for POST /api/git/push-stats. Declared even though it is
+      # INBOUND machine credential for the task-attachment routes. Declared even though it is
       # optional, because dotenv-safe treats every documented key as required to exist. Empty
-      # is SAFE: the agent path is CLOSED and the route falls back to user-JWT auth.
+      # is SAFE: the agent path is CLOSED and those routes fall back to user-JWT auth.
       MANDREL_AGENT_TOKEN: "${MANDREL_AGENT_TOKEN:-}"
       MANDREL_JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
       JWT_EXPIRES_IN: 24h
@@ -455,9 +450,9 @@ services:
       # Embedder selection: MUST stay in lockstep with the mcp-server declaration above. This
       # backend picks the `contexts` vector column from the SAME env name via its own copy of
       # the key->column map (embeddingColumn.ts). Code default mirrored:
-      #   mandrel-command/backend/src/config/embeddingColumn.ts -> 'minilm'
+      #   mandrel-command/backend/src/config/embeddingColumn.ts -> 'gemma'
       # An unrecognized value throws instead of silently selecting the wrong column.
-      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-minilm}"
+      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-gemma}"
       ENABLE_LOG_ROTATION: "true"
       LOG_MAX_FILE_SIZE: 20m
       LOG_MAX_FILES: 14d
@@ -485,8 +480,8 @@ services:
   # Builds from its local Dockerfile (see the mcp-server note).
   mandrel-command-frontend:
     build:
-      context: ./mandrel-command
-      dockerfile: frontend/Dockerfile
+      context: .
+      dockerfile: mandrel-command/frontend/Dockerfile
     image: "mandrel/command-frontend:${MANDREL_IMAGE_TAG:-local}"
     container_name: "mandrel-${TENANT_HANDLE:+${TENANT_HANDLE}-}command-frontend"
     # Memory cap; override per instance in the env file.
@@ -520,7 +515,9 @@ services:
 volumes:
   postgres_data:
     driver: local
-  redis_data:
+  # The second data volume POSTGRES_DATA_VOLUME_KEY can select (compose does not interpolate the
+  # keys of this block, so a selectable volume must be declared here by name).
+  postgres_data_pg16:
     driver: local
   mcp_data:
     driver: local

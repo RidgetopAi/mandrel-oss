@@ -11,6 +11,7 @@
  */
 
 import type { Pool } from 'pg';
+import { RESOLVABLE_RECORD_TYPES } from '@mandrel/contracts';
 import {
   resolveNavId,
   navQueryLimit,
@@ -39,6 +40,12 @@ function fakePool(rows: Array<{ id: string; type: string; title: string; is_punc
 }
 
 const FULL_UUID = 'b822f00d-1111-4111-8111-111111111111';
+
+describe('RESOLVABLE_TYPES — the @mandrel/contracts declaration', () => {
+  it('is the contracts array itself, not a copy', () => {
+    expect(RESOLVABLE_TYPES).toBe(RESOLVABLE_RECORD_TYPES);
+  });
+});
 
 describe('urlForRecord', () => {
   it('builds /<type>s/<id> for EVERY resolvable type (matches the frontend detail routes)', () => {

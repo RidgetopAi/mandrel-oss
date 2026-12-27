@@ -52,6 +52,11 @@ import { BELIEF_CONFIG } from '../../config/beliefConfig.js';
 import type { BeliefConfig } from '../../config/beliefConfig.js';
 import type { EdgeNodeType } from '../../config/edgeTypes.js';
 import { logger } from '../../utils/logger.js';
+import {
+  readCandidateNeighbours,
+  readPairingSourceRow,
+  readRecordCreatedAtRow,
+} from '../../repos/beliefPairingRepo.js';
 
 /** A record whose neighbours we want to pair (the "left" side of the candidate pairs). */
 export interface PairingSource {
@@ -186,10 +191,7 @@ export async function readRecordCreatedAt(
   const spec = EMBEDDED_TABLES.find((t) => t.type === src.type);
   if (!spec) return { ok: true, createdAt: null }; // e.g. a task — not an embedded belief atom
   try {
-    const r = await pool.query(
-      `SELECT ${spec.createdCol} AS created_at FROM ${spec.table} WHERE id = $1`,
-      [src.id]
-    );
+    const r = await readRecordCreatedAtRow(pool, spec, src.id);
     return { ok: true, createdAt: r.rows[0]?.created_at ?? null };
   } catch (e) {
     logger.warn(`🧪 belief pairing: failed to read created_at for ${src.type} ${src.id}`, {
@@ -234,11 +236,7 @@ async function getSourceRow(
   const spec = EMBEDDED_TABLES.find((t) => t.type === src.type);
   if (!spec) return { ok: true, row: null }; // e.g. a task — not an embedded belief atom
   try {
-    const r = await pool.query(
-      `SELECT ${activeEmbeddingColumn()}::text AS embedding, metadata->>'kind' AS kind, ${spec.contentCol} AS content
-         FROM ${spec.table} WHERE id = $1`,
-      [src.id]
-    );
+    const r = await readPairingSourceRow(pool, spec, activeEmbeddingColumn(), src.id);
     if (r.rows.length === 0) return { ok: true, row: null };
     return {
       ok: true,
@@ -293,41 +291,20 @@ async function getSourceRow(
  * neighbours at the SAME distance otherwise make WHICH one is nominated depend on physical row
  * order. It does not touch the fence.
  *
+ * DISTANCE FIRST, TEXT LAST. The old shape selected `content`
+ * and `created_at` for EVERY row of the project inside the MATERIALIZED CTE, dragging every
+ * row's text through the scan (measured 275.6 ms vs 39.4 ms warm, still an exact scan). Now
+ * `scored` carries only (id, distance) after the cheap filters + the cosine band; `eligible`
+ * applies the legacy content-prefix exclusion (content is only READ there, never carried);
+ * `ranked` applies the LIMIT strictly AFTER every filter that removes candidates (moving the
+ * prefix filter after the LIMIT would drop real candidates); and content/created_at are
+ * fetched by id for the final candidates only. Same ids, same order as before.
+ *
  * Params: $1 source vector, $2 project id, $3 source id, $4 source type, $5 pairMinCosine,
  * $6 pairMaxCosine, $7 excluded auto-record kinds, $8 excluded content-prefix ILIKE patterns,
  * $9 pairTopK.
  */
-export function beliefCandidateSql(
-  spec: (typeof EMBEDDED_TABLES)[number],
-  column: string = activeEmbeddingColumn()
-): string {
-  // Same-project (privacy) + has-embedding + not-self, cosine within [min,max]. project
-  // scoping: match the source's project; when the source project is null we only pair with
-  // other null-project rows (defensive — normally set). Auto-record neighbours
-  // (metadata->>'kind' in the exclude list) are filtered out (`<> ALL($7)`); an empty list is a
-  // no-op (every kind is `<> ALL({})`). Legacy untagged auto-records are ALSO filtered by
-  // content prefix (`NOT ... ILIKE ANY($8)`); an empty pattern array makes `ILIKE ANY`
-  // vacuously false → NOT(false) = no-op. A NaN distance (a zero-norm/degenerate vector on
-  // either side) fails both band comparisons and is excluded here, exactly as before.
-  return `WITH candidates AS MATERIALIZED (
-            SELECT id,
-                   ${spec.contentCol} AS content,
-                   ${spec.createdCol} AS created_at,
-                   (${column} <=> $1::vector) AS distance
-              FROM ${spec.table}
-             WHERE ${column} IS NOT NULL
-               AND ($2::uuid IS NULL AND project_id IS NULL OR project_id = $2::uuid)
-               AND NOT (id = $3::uuid AND $4 = '${spec.type}')
-               AND coalesce(metadata->>'kind', '') <> ALL($7::text[])
-               AND NOT (coalesce(${spec.contentCol}, '') ILIKE ANY($8::text[]))
-          )
-          SELECT id::text AS id, content, created_at, 1 - distance AS cosine
-            FROM candidates
-           WHERE 1 - distance >= $5
-             AND 1 - distance <= $6
-           ORDER BY distance ASC, id ASC
-           LIMIT $9`;
-}
+// (beliefCandidateSql lives in repos/beliefPairingRepo.ts — the statement text is moved verbatim.)
 
 /**
  * Nominate candidate pairs for `src`: its top-K same-project neighbours (across contexts +
@@ -379,8 +356,10 @@ export async function findCandidates(
       // The statement is built by beliefCandidateSql (exported, and PLAN-guarded): its ORDER BY
       // is fenced from the approximate ivfflat index, because nomination is an existence
       // question and an ANN scan cannot answer one. See that function's header.
-      const r = await pool.query(
-        beliefCandidateSql(spec, activeEmbeddingColumn()),
+      const r = await readCandidateNeighbours(
+        pool,
+        spec,
+        activeEmbeddingColumn(),
         [
           srcEmbedding,
           src.projectId,

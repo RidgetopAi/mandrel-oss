@@ -339,8 +339,7 @@ function resolveRelative(fromFile: string, spec: string): string | null {
  *   Full transitive closure over ALL relative imports was implemented first and then
  *   rejected on evidence. It marks 37 of 53 backend test files as DB suites, because
  *   almost any product module transitively imports the shared pool. The 13 files it
- *   newly demanded a gate for include healthController, sessionRoutesAuth and
- *   typeSafetyRoutesAuth — whose own header says "the handlers themselves touch no DB /
+ *   newly demanded a gate for include healthController and sessionRoutesAuth — whose own headers say "the handlers themselves touch no DB /
  *   no network" — every one of them a mocked unit test. Adopting it would have meant
  *   13 exemption markers, and a marker that appears on a quarter of the suite stops
  *   being a decision and becomes noise; the next real one would be waved through.

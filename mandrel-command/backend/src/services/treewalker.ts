@@ -23,9 +23,9 @@
  *
  * GROUNDING (data policy — never fabricate trust or edges):
  *   - EDGES are real declared `links` rows; a genuinely-empty thread returns an empty graph.
- *   - TRUST is the CANONICAL model (PHASE 2 item e): the same bands, math
- *     and config as mcp-server's trustModel.ts, via the mirrored
- *     config/treewalkerTrustModel.ts (parity pinned by treewalkerTrustParity.test.ts).
+ *   - TRUST is the CANONICAL model, declared once in
+ *     @mandrel/contracts (trust.ts) and shared with mcp-server — no mirror, no parity test;
+ *     the backend only builds its env config (config/treewalkerTrustConfig.ts).
  */
 import type { Pool } from 'pg';
 import { db } from '../database/connection';
@@ -39,91 +39,46 @@ import { TreeWalkerTiersService, type RootDoc } from './treewalkerTiers';
 // resolvers without a require cycle); existing import sites keep working.
 export { contextTitle, CONTEXT_TITLE_PREVIEW_CHARS } from './recordTitle';
 import {
-  computeTrustVerdict,
-  mapDecisionOutcome,
-  mapTaskOutcome,
-  BELIEF_EDGE_CREATED_BY,
-  OUTCOME_OUT_EDGE_TYPES,
+  trustVerdict, mapDecisionOutcome, mapTaskOutcome,
+  BELIEF_EDGE_CREATED_BY, OUTCOME_OUT_EDGE_TYPES,
   type OutcomeSample,
-  type TrustBand,
-} from '../config/treewalkerTrustModel';
+  type TrustBand as TrustLevel,
+  type ThreadNode,
+  type ThreadEdge,
+  type ThreadAnchor,
+  type ThreadGraph,
+  type ThreadRecordKind as RecordKind,
+  type ThreadStoryMarker as StoryMarker,
+  type ThreadSpineNode as SpineNode,
+  type ThreadStoryStep as StoryStep,
+  type ThreadWorkedHereChange as WorkedHereChange,
+  type ThreadWorkedHereRecord as WorkedHereRecord,
+} from '@mandrel/contracts';
+import { TRUST_CONFIG } from '../config/treewalkerTrustConfig';
 
-// ── The FE ThreadGraph contract (api/domains/treewalker.ts) — matched exactly. ──────────
-/** A node's trust read — the CANONICAL band vocabulary (config/treewalkerTrustModel.ts). */
-export type TrustLevel = TrustBand;
-export type RecordKind = 'decision' | 'task' | 'context' | 'handoff';
-export type StoryMarker = 'decided' | 'informs' | 'now' | 'next' | 'default';
-
-export interface ThreadNode {
-  id: string;
-  kind: RecordKind;
-  title: string;
-  trust: TrustLevel;
-  /** ISO creation time (decisions: decision_date) — what a client lays the node out by. */
-  createdAt: string;
-  /** True for the spine + members; false for a GHOST cause (context the branch leans on). */
-  inBranch: boolean;
-  /** Contexts only — the context_type. */
-  contextType?: string | null;
-  /** Tasks only — the task status. */
-  status?: string | null;
-  /** Decisions only — outcome_status, null when unset. */
-  outcomeStatus?: string | null;
-  isSpine?: boolean;
-  isCurrent?: boolean;
-}
-export interface ThreadEdge {
-  id: string;
-  source: string;
-  target: string;
-  edgeType: string;
-  /** links.mint_via — the derivation path that minted the edge. */
-  mintVia: string;
-  /** links.provenance_class — always 'declared' on this endpoint. */
-  provenance: string;
-}
-export interface SpineNode {
-  label: string;
-  tier: 'root' | 'tree' | 'trunk' | 'branch';
-  id?: string;
-}
-export interface StoryStep {
-  id: string;
-  kind: RecordKind;
-  title: string;
-  trust?: TrustLevel;
-  relation: string;
-  relationTerm?: string;
-  marker: StoryMarker;
-}
-export interface ThreadAnchor {
-  branchLabel: string;
-  anchorId: string;
-  recordCount: number;
-}
-export interface ThreadGraph {
-  anchor: ThreadAnchor;
-  spine: SpineNode[];
-  nodes: ThreadNode[];
-  edges: ThreadEdge[];
-  story: StoryStep[];
-  /**
-   * The trunk HEAD (the project's newest handoff context) — the real jump-to-trunk
-   * target (PHASE 2 item d). Null when the project has no handoffs (the honest state;
-   * the FE jump control disables rather than pointing nowhere).
-   */
-  trunkAnchorId: string | null;
-  /** TRUE number of eligible branch members (spine included) before the maxMembers cap. */
-  memberTotal: number;
-  /** True when memberTotal exceeded maxMembers and only the newest were returned. */
-  truncated: boolean;
-}
+// ── The thread wire contract — declared once in @mandrel/contracts (treewalkerThread.ts),
+// shared with the Command frontend; re-exported here under the names importers already use.
+/** A node's trust read — the CANONICAL band vocabulary (TRUST_BANDS in @mandrel/contracts). */
+export type { TrustLevel };
+export type {
+  ThreadNode,
+  ThreadEdge,
+  ThreadAnchor,
+  ThreadGraph,
+  RecordKind,
+  StoryMarker,
+  SpineNode,
+  StoryStep,
+  WorkedHereChange,
+  WorkedHereRecord,
+};
 
 /** What buildThreadGraph needs beyond the rows: which nodes are ghosts + the cap report. */
 export interface ThreadShape {
   ghostIds?: ReadonlySet<string>;
   memberTotal?: number;
   truncated?: boolean;
+  workedHere?: WorkedHereRecord[];
 }
 
 /** The data-resolved tier inputs buildSpine renders (PHASE 2 items a/b — no literals). */
@@ -152,6 +107,8 @@ export interface RawRecord {
   supersededBy?: string | null; // decisions
   tags?: string[] | null; // all kinds — `tree:` lineage (contexts) + `branch:<name>` spine names
   createdAt?: Date | string | null; // ordering + freshness reference
+  /** The spine's stored branch name (branch_names, non-alias) — first in the display-name precedence. */
+  storedBranchName?: string | null;
 }
 
 /** A real `links` edge touching the thread. */
@@ -201,11 +158,11 @@ export function kindOf(rec: Pick<RawRecord, 'type' | 'contextType'>): RecordKind
 /**
  * Derive a record's canonical trust band (PHASE 2 item e — the CANONICAL model, not a
  * private heuristic). PURE: takes the record row + gathered signals + `now`, builds the
- * canonical TrustSignals, and calls the mirrored computeTrustVerdict:
+ * canonical TrustSignals, and calls the contracts trustVerdict:
  *   - outcomes: the gathered downstream samples, PLUS a decision's OWN outcome_status
  *     (direct ground-truth for itself — exactly as the canonical trustForRecord folds it).
- *   - supersession: gathered declared/soft, PLUS a decision's own superseded_by column
- *     (a direct DECLARED signal — canonical).
+ *   - supersession: gathered declared/soft ONLY — a decision's own superseded_by column is a
+ *     pointer, not a signal; the declared edge is the receipt (canonical).
  *   - freshness: age in days from the record's createdAt to `now` (missing → epoch,
  *     i.e. maximally stale — the canonical missing-date fallback).
  */
@@ -220,14 +177,13 @@ export function deriveTrust(
   }
   const created = tms(rec.createdAt); // missing → 0 (epoch) → maximally stale
   const ageDays = Math.max(0, (now.getTime() - created) / (1000 * 60 * 60 * 24));
-  return computeTrustVerdict({
+  return trustVerdict({
     outcomes,
     ageDays,
-    supersededDeclared:
-      signals.supersededDeclared || (rec.type === 'decision' && rec.supersededBy != null),
+    supersededDeclared: signals.supersededDeclared,
     supersededSoft: signals.supersededSoft,
     contradicted: false, // T4 sets this; nothing sets it today (canonical behavior)
-  }).band;
+  }, TRUST_CONFIG).band;
 }
 
 /** Millis for a raw createdAt (missing → 0, i.e. sorts earliest — deterministic). */
@@ -282,16 +238,18 @@ export function selectMembers(
 }
 
 /**
- * A branch's display NAME: the once-on-the-spine `branch:<name>` tag when present, else
- * the spine record's title — the membership/identity split. The old `branch:`
- * TITLE-prefix hack is gone (PHASE 2 item f): the prefix is now only a tag GRAMMAR the
- * name is parsed from, never glued onto a label.
+ * A branch's display NAME. Precedence: the STORED branch name
+ * (branch_names, migration 112) → the once-on-the-spine `branch:<name>` tag → the spine
+ * record's title. A stored or tag name counts as `named`. The SQL twin of this rule is
+ * BRANCH_DISPLAY_NAME_SQL (treewalkerTiers.ts); branchNameParity.db.test.ts pins them equal.
+ * The old `branch:` TITLE-prefix hack is gone: the prefix is only a tag GRAMMAR.
  */
 export function branchNameOf(
-  spineTask: Pick<RawRecord, 'title' | 'tags'> | undefined,
+  spineTask: Pick<RawRecord, 'title' | 'tags' | 'storedBranchName'> | undefined,
   config: TreewalkerConfig = TREEWALKER_CONFIG,
 ): { name: string; named: boolean } {
   if (!spineTask) return { name: config.spine.branchFallbackLabel, named: false };
+  if (spineTask.storedBranchName) return { name: spineTask.storedBranchName, named: true };
   const prefix = config.spine.branchNameTagPrefix;
   const tag = (spineTask.tags ?? []).find((t) => t.startsWith(prefix) && t.length > prefix.length);
   return tag ? { name: tag.slice(prefix.length), named: true } : { name: spineTask.title, named: false };
@@ -460,6 +418,7 @@ export function buildThreadGraph(
     trunkAnchorId: tiers.trunkHeadId,
     memberTotal: shape.memberTotal ?? nodes.length - ghostIds.size,
     truncated: shape.truncated ?? false,
+    workedHere: shape.workedHere ?? [],
   };
 }
 
@@ -478,6 +437,7 @@ export function emptyThreadGraph(
     trunkAnchorId,
     memberTotal: 0,
     truncated: false,
+    workedHere: [],
   };
 }
 
@@ -567,6 +527,7 @@ export class TreeWalkerService {
     edges: RawEdge[];
     memberTotal: number;
     truncated: boolean;
+    workedHere: WorkedHereRecord[];
   }> {
     const b = config.branch;
     // MEMBERS: the spine + branch_membership rows + declared strong edges TO the spine.
@@ -626,7 +587,68 @@ export class TreeWalkerService {
       mintVia: r.mint_via,
       provenance: r.provenance_class,
     }));
-    return { records, ghostIds, edges, memberTotal: total, truncated };
+    const workedHere = await TreeWalkerService.gatherWorkedHere(spineId, projectId, eligibleIds, config, pool);
+    return { records, ghostIds, edges, memberTotal: total, truncated, workedHere };
+  }
+
+  /**
+   * "Worked here": live records with a worked_on edge to the spine that are NOT members
+   * (`memberIds` = every eligible member, spine included, so the member cap never leaks a
+   * member into this list). Each carries its edge `changes` newest first; the list is ordered
+   * by newest change. A member's own edits belong on the record, not here.
+   */
+  static async gatherWorkedHere(
+    spineId: string,
+    projectId: string,
+    memberIds: ReadonlySet<string>,
+    config: TreewalkerConfig = TREEWALKER_CONFIG,
+    pool: Pool = db,
+  ): Promise<WorkedHereRecord[]> {
+    const b = config.branch;
+    const rows = await pool.query(
+      `SELECT from_id, created_at, metadata
+         FROM links
+        WHERE to_id = $1
+          AND project_id = $2
+          AND edge_type = ANY($3::text[])
+        ORDER BY created_at, id`,
+      [spineId, projectId, [...b.activityEdgeTypes]],
+    );
+    const byRecord = new Map<string, { changes: WorkedHereChange[]; createdAt: Date }>();
+    for (const r of rows.rows) {
+      const id = r.from_id as string;
+      if (id === spineId || memberIds.has(id)) continue;
+      const raw = Array.isArray(r.metadata?.changes) ? r.metadata.changes : [];
+      const changes: WorkedHereChange[] = raw
+        .filter((c: unknown): c is Record<string, unknown> => !!c && typeof c === 'object')
+        .filter((c: Record<string, unknown>) => typeof c.at === 'string' && !Number.isNaN(Date.parse(c.at)))
+        .map((c: Record<string, unknown>) => ({
+          at: new Date(c.at as string).toISOString(),
+          actor: typeof c.actor === 'string' ? c.actor : '',
+          what: typeof c.what === 'string' ? c.what : '',
+        }));
+      const prior = byRecord.get(id);
+      if (prior) prior.changes.push(...changes);
+      else byRecord.set(id, { changes, createdAt: new Date(r.created_at) });
+    }
+    if (byRecord.size === 0) return [];
+    const fetched = await TreeWalkerService.fetchRecords([...byRecord.keys()], pool, projectId);
+    const out: WorkedHereRecord[] = [];
+    for (const [id, entry] of byRecord) {
+      const rec = fetched.get(id);
+      if (!rec) continue;
+      const changes = entry.changes.sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
+      out.push({
+        id,
+        type: kindOf(rec),
+        title: rec.title,
+        url: `/r/${id.replace(/-/g, '')}`,
+        changes,
+        lastChangedAt: changes[0]?.at ?? entry.createdAt.toISOString(),
+      });
+    }
+    out.sort((x, y) => Date.parse(y.lastChangedAt) - Date.parse(x.lastChangedAt) || (x.id < y.id ? -1 : 1));
+    return out.slice(0, config.maxWorkedHere);
   }
 
   /** Resolve id → RawRecord across contexts / technical_decisions / tasks (live rows only). */
@@ -690,6 +712,17 @@ export class TreeWalkerService {
         tags: r.tags ?? [],
         createdAt: r.created_at ?? null,
       });
+    }
+    // Stored branch names (branch_names, current — not alias) for any spine among the ids.
+    const names = await pool.query(
+      `SELECT spine_id, name FROM branch_names
+        WHERE spine_id = ANY($1::uuid[]) AND NOT is_alias
+          AND ($2::uuid IS NULL OR project_id = $2)`,
+      [nodeIds, projectId ?? null],
+    );
+    for (const r of names.rows) {
+      const rec = out.get(r.spine_id);
+      if (rec) rec.storedBranchName = r.name;
     }
     return out;
   }
@@ -768,15 +801,16 @@ export class TreeWalkerService {
     return signals;
   }
 
-  /** Extract the real `tree:<x>` lineage tier from a context's tags, else a fallback label. */
+  /**
+   * The tree-tier label: the project's plain NAME (tree = project), whatever
+   * tags the anchor carries; the fallback label only when there is no project name.
+   */
   static treeLabelFor(
-    anchor: RawRecord | undefined,
+    _anchor: RawRecord | undefined,
     projectName: string | undefined,
     config: TreewalkerConfig = TREEWALKER_CONFIG,
   ): string {
-    const tag = (anchor?.tags ?? []).find((t) => t.startsWith(config.spine.treeTagPrefix));
-    if (tag) return tag;
-    if (projectName && projectName.trim() !== '') return `${config.spine.treeTagPrefix}${projectName}`;
+    if (projectName && projectName.trim() !== '') return projectName;
     return config.spine.treeFallbackLabel;
   }
 
@@ -810,7 +844,7 @@ export class TreeWalkerService {
         return emptyThreadGraph(config, tiers.trunkHeadId);
       }
       const anchorId = resolved.spineId;
-      const { records, ghostIds, edges, memberTotal, truncated } = await TreeWalkerService.gatherBranch(
+      const { records, ghostIds, edges, memberTotal, truncated, workedHere } = await TreeWalkerService.gatherBranch(
         anchorId,
         resolved.projectId,
         config,
@@ -840,6 +874,7 @@ export class TreeWalkerService {
         ghostIds,
         memberTotal,
         truncated,
+        workedHere,
       });
     } catch (error) {
       if (error instanceof AnchorNotFoundError) throw error;

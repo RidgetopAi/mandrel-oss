@@ -8,6 +8,7 @@ import { resolveAggTimeZone } from '../config/analyticsTime';
 import { getRequestProjectId } from '../services/projectScopeResolver';
 import { ProjectAccessService } from '../services/projectAccess';
 import { ALL_PROJECTS } from '../services/embedding/datasets';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 /**
  * ── TWO UNAUTHORIZED PROJECT DOORS, CLOSED (Reviewer D1) ──────
@@ -137,10 +138,9 @@ router.get('/list', async (req: AuthenticatedRequest, res: Response) => {
     // /list is the only route here that may be UNSCOPED (the UI needs it to build the
     // project picker). Unscoped must not mean "every project": pass the caller's
     // authorized set so a non-admin sees only its own. admin -> null -> all, unchanged.
-    const allowed =
-      req.user.role === 'admin'
-        ? ALL_PROJECTS
-        : await ProjectAccessService.listAccessibleProjectIds(req.user.id);
+    const allowed = roleReachesEveryProject(req.user.role)
+      ? ALL_PROJECTS
+      : await ProjectAccessService.listAccessibleProjectIds(req.user.id);
     const datasets = await EmbeddingService.getAvailableDatasets(
       req.user.id,
       scope,

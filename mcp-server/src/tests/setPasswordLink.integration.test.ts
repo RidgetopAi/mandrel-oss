@@ -18,7 +18,6 @@
  * Env is stubbed before the dynamic imports that read it at module load, and restored in
  * afterAll (vitest.setup env-leak guard).
  */
-import { runScopedTmpPath } from './helpers/runScopedTmp.js';
 import { requireScratchDb } from './helpers/scratchTestDb.js';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { AddressInfo } from 'node:net';
@@ -52,7 +51,6 @@ const buildTestEnv = (): Record<string, string> => ({
   MCP_AUTH_TOKEN: 'static-mcp-token-setpw-test',
   MCP_ALLOWED_HOSTS: `127.0.0.1:${TEST_PORT},localhost:${TEST_PORT},127.0.0.1,localhost`,
   MANDREL_AIDIS_MCP_PORT: String(TEST_PORT),
-  AIDIS_PORT_REGISTRY: runScopedTmpPath('mandrel-setpw-port-registry.json'),
 });
 
 vi.mock('crypto', async (importActual) => await importActual<typeof import('crypto')>());

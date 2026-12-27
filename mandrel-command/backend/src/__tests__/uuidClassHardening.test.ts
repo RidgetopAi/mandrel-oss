@@ -123,7 +123,7 @@ describe('discriminator migration: strict RFC regex -> shared isValidUuid (no ov
 // Build a tiny app mirroring the production route shapes added in this fix.
 function buildApp() {
   const app = express();
-  // :id routes (decisions, sessions GET/:id, naming, tasks/:id/*)
+  // :id routes (decisions, sessions GET/:id, tasks/:id/*)
   app.get('/sessions/:id', validateUUIDParam(), (req, res) => {
     res.status(200).json({ reachedHandler: true, id: req.params.id });
   });

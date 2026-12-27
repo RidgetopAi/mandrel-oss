@@ -10,7 +10,7 @@ import { logger } from '../../utils/logger.js';
 
 /**
  * Session Analytics Router
- * Provides 13 REST endpoints for session tracking and analytics.
+ * Provides the read-only REST endpoints for session tracking and analytics.
  * (The live count is logged computed from the router stack in setupRoutes(), so it
  *  can't drift from this comment again — see the mount log below.)
  */
@@ -43,14 +43,10 @@ export class SessionAnalyticsRouter {
    * Setup all session analytics routes
    */
   private setupRoutes(): void {
-    // Session Lifecycle (NEW)
-    // Note: These must be defined BEFORE the /:sessionId routes to avoid conflicts
-
-    // Start new session
-    this.router.post(
-      '/start',
-      this.controller.startSession.bind(this.controller)
-    );
+    // Read-only surface: sessions are created and ended by the automatic session flow
+    // (connect, first content write, the session_start tool, the timeout sweep); there are
+    // no manual write routes here.
+    // Note: Named routes must be defined BEFORE the /:sessionId routes to avoid conflicts
 
     // Get active session
     this.router.get(
@@ -78,44 +74,16 @@ export class SessionAnalyticsRouter {
       this.controller.listSessions.bind(this.controller)
     );
 
-    // Phase 2D/2E: Activity Tracking
-    this.router.post(
-      '/:sessionId/activities',
-      this.controller.recordActivity.bind(this.controller)
-    );
-
+    // Activity timeline
     this.router.get(
       '/:sessionId/activities',
       this.controller.getActivities.bind(this.controller)
     );
 
-    // Phase 2D/2E: File Tracking
-    this.router.post(
-      '/:sessionId/files',
-      this.controller.recordFileEdit.bind(this.controller)
-    );
-
+    // Modified files
     this.router.get(
       '/:sessionId/files',
       this.controller.getFiles.bind(this.controller)
-    );
-
-    // File Sync (Manual Trigger)
-    this.router.post(
-      '/:sessionId/sync-files',
-      this.controller.syncFiles.bind(this.controller)
-    );
-
-    // Phase 2D/2E: Productivity
-    this.router.post(
-      '/:sessionId/productivity',
-      this.controller.calculateProductivity.bind(this.controller)
-    );
-
-    // End session
-    this.router.post(
-      '/:sessionId/end',
-      this.controller.endSession.bind(this.controller)
     );
 
     // '/:sessionId' route (get single session detail)

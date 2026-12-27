@@ -111,6 +111,7 @@ async function mergeSweep(deps: TickDeps): Promise<void> {
       {
         mode: config.merge.mode,
         remote: repo.remote,
+        push: config.merge.push,
         mainBranch: repo.main,
         gateCommand: repo.gate,
         gateTimeoutMs: repo.gateTimeoutMinutes * 60_000,
@@ -146,7 +147,9 @@ async function criticSweep(deps: TickDeps, onCost: CostSink): Promise<void> {
     const repo = repoOf(config, task);
     const branch = typeof punch[T.bridge.branch] === 'string' ? (punch[T.bridge.branch] as string) : lane.branch;
     if (!repo || typeof branch !== 'string') continue;
-    const sha = branchHead(repo, branch, env) ?? (typeof lane.sha === 'string' ? lane.sha : null);
+    // A bring-your-own builder records the pushed sha on the punch itself, and its branch may exist only on the remote.
+    const recorded = typeof punch[T.bridge.sha] === 'string' ? (punch[T.bridge.sha] as string) : null;
+    const sha = (config.worker.enabled ? null : recorded) ?? branchHead(repo, branch, env) ?? (typeof lane.sha === 'string' ? lane.sha : recorded);
     if (!sha) continue;
     try {
       await withClaim(board, task.id, task.stage, async (claimId) => {
@@ -233,7 +236,7 @@ export async function tick(deps: TickDeps, consecutiveNotStarted = 0): Promise<T
   const free = Math.max(0, config.lanes - busy);
   const ready = skipUnknownRepo(deps, await load(board, await board.listStage('ready')));
   await prime(ready);
-  const picked = orderPickable(ready, isClosed).slice(0, free);
+  const picked = config.worker.enabled ? orderPickable(ready, isClosed).slice(0, free) : [];
   const results = await Promise.all(picked.map((t) => dispatch(deps, t, onCost)));
 
   const outcomes: WorkerResult[] = [];

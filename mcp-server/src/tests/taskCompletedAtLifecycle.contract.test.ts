@@ -40,7 +40,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
 // THE POPULATION — DERIVED FROM THE TYPE, NOT FROM THE SPEC'S EXAMPLES

@@ -75,6 +75,18 @@ router.use(contractEnforcementMiddleware);
  *           type: string
  *         description: Comma-separated tags filter
  *       - in: query
+ *         name: source
+ *         schema:
+ *           type: string
+ *           maxLength: 64
+ *         description: Exact match on metadata.source (browse mode, no free-text query)
+ *       - in: query
+ *         name: unread
+ *         schema:
+ *           type: string
+ *           enum: ['true', 'false']
+ *         description: When 'true', only rows with no metadata.readAt (browse mode)
+ *       - in: query
  *         name: limit
  *         schema:
  *           type: integer

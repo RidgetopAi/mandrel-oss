@@ -12,5 +12,9 @@ export type ApiToken = {
     createdAt: string;
     lastUsedAt: string | null;
     expiresAt: string | null;
+    /**
+     * Role scope enforced on punch build/verdict writes; read may call read operations only and every write is refused
+     */
+    role: 'full' | 'worker' | 'critic' | 'read';
 };
 

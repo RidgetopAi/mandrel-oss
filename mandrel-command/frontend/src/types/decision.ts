@@ -15,6 +15,8 @@
  *   - `created_by`     — NOT currently serialised by the backend (always absent) → the "by X"
  *                        chip is omitted rather than faked (data-gap policy).
  */
+import type { DecisionStatus, OutcomeStatus } from '@mandrel/contracts';
+
 export interface Decision {
   id: string;
   project_id?: string;
@@ -26,10 +28,10 @@ export interface Decision {
   rationale?: string;
   decision_type?: string;
   impact_level?: 'critical' | 'high' | 'medium' | 'low' | string;
-  status?: 'active' | 'under_review' | 'superseded' | 'deprecated' | string;
+  status?: DecisionStatus | string;
   implementationStatus?: string;
   successCriteria?: string;
-  outcomeStatus?: 'unknown' | 'successful' | 'failed' | 'mixed' | 'too_early' | string;
+  outcomeStatus?: OutcomeStatus | string;
   outcomeNotes?: string | null;
   lessonsLearned?: string | null;
   supersededBy?: string | null;

@@ -39,7 +39,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 
 const STAMP = Date.now();
@@ -107,8 +107,8 @@ describe('decision_update supersededBy id8 resolution (74218558, symmetry with a
     // The reproduction: the id8 short form (previously → clean zod REJECT; the whole point
     // of this contract is that it now resolves like every other id arg).
     const resp = await viaTool('decision_update', {
-      decisionId: newId,
-      supersededBy: id8(oldId),
+      decisionId: oldId,
+      supersededBy: id8(newId),
       supersededReason: 'replaced by the new approach',
     });
     const text = responseText(resp);
@@ -121,13 +121,13 @@ describe('decision_update supersededBy id8 resolution (74218558, symmetry with a
     const row = (
       await db.query(
         'SELECT superseded_by::text AS superseded_by, status FROM technical_decisions WHERE id = $1',
-        [newId]
+        [oldId]
       )
     ).rows[0];
-    expect(row.superseded_by).toBe(oldId);
+    expect(row.superseded_by).toBe(newId);
     expect(row.status).toBe('superseded');
 
-    // The auto-minted `supersedes` edge endpoint is the RESOLVED full UUID too.
+    // The auto-minted `supersedes` edge endpoint is the RESOLVED full UUID too (newer → older).
     const edge = await db.query(
       `SELECT to_id::text AS to_id FROM links
        WHERE from_id = $1 AND edge_type = 'supersedes'`,
@@ -141,18 +141,18 @@ describe('decision_update supersededBy id8 resolution (74218558, symmetry with a
     const newId = await recordDecision(`new-full ${STAMP}`);
 
     const resp = await viaTool('decision_update', {
-      decisionId: newId,
-      supersededBy: oldId,
+      decisionId: oldId,
+      supersededBy: newId,
     });
     expect(resp.isError).not.toBe(true);
 
     const row = (
       await db.query(
         'SELECT superseded_by::text AS superseded_by FROM technical_decisions WHERE id = $1',
-        [newId]
+        [oldId]
       )
     ).rows[0];
-    expect(row.superseded_by).toBe(oldId);
+    expect(row.superseded_by).toBe(newId);
   });
 
   test('an UNKNOWN supersededBy id8 → tool-level not-found, NO raw cast leak, NOTHING mutated', async () => {

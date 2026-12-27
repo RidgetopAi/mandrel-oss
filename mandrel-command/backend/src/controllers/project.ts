@@ -1,48 +1,11 @@
 import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../types/auth';
 import { ProjectService } from '../services/project';
-import { McpService } from '../services/mcp';
 import { ProjectInsightsService } from '../services/projectInsights';
-import { db } from '../database/connection';
 import { logger } from '../config/logger';
 import { resolveListScope } from '../services/projectListScope';
 
 export class ProjectController {
-  /**
-   * GET /projects/watchable - Get projects with root_directory for mandrel-watcher.
-   *
-   * THIS ENDPOINT REQUIRES AUTHENTICATION. It previously did not, and the
-   * line that used to sit here — "This endpoint is unauthenticated - used by local watcher
-   * daemon" — is the exact claim that justified the leak: the route was registered above
-   * `router.use(authenticateToken)` in routes/projects.ts and served project `name` +
-   * `root_directory` (customer project names and absolute host filesystem paths) to any
-   * caller with no credential, on prod and all 7 tenants.
-   *
-   * The comment is corrected HERE as well as at the route because this is where
-   * `git grep getWatchableProjects` and any stack trace land you. A route's authz status is
-   * decided by registration order in routes/projects.ts, not by anything in this file, so
-   * do not trust either comment alone — read the router.
-   */
-  static async getWatchableProjects(_req: Request, res: Response): Promise<void> {
-    try {
-      const projects = await ProjectService.getWatchableProjects();
-
-      res.json({
-        success: true,
-        data: {
-          projects,
-          total: projects.length
-        }
-      });
-    } catch (error) {
-      logger.error('Get watchable projects error', { error });
-      res.status(500).json({
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get watchable projects'
-      });
-    }
-  }
-
   /**
    * GET /projects - Get all projects
    */
@@ -128,7 +91,7 @@ export class ProjectController {
         return;
       }
 
-      const project = await ProjectService.createProject(projectData, createdBy);
+      const project = await ProjectService.createProject(projectData, createdBy, (req as AuthenticatedRequest).user?.username);
 
       res.status(201).json({
         success: true,
@@ -160,7 +123,7 @@ export class ProjectController {
       const { id } = req.params;
       const updates = req.body;
 
-      const project = await ProjectService.updateProject(id, updates);
+      const project = await ProjectService.updateProject(id, updates, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
 
       if (!project) {
         res.status(404).json({
@@ -239,7 +202,8 @@ export class ProjectController {
       const outcome = await ProjectService.deleteProject(
         id,
         confirm,
-        (req as AuthenticatedRequest).user?.username
+        (req as AuthenticatedRequest).user?.username,
+        (req as AuthenticatedRequest).user?.id
       );
 
       if (!outcome.deleted) {
@@ -352,6 +316,24 @@ export class ProjectController {
   }
 
   /**
+   * GET /projects/sessions/latest - the most recent session's project (one row, no counts)
+   */
+  static async getLatestSession(req: Request, res: Response): Promise<void> {
+    try {
+      const session = await ProjectService.getLatestSessionProject(
+        await resolveListScope(req as AuthenticatedRequest)
+      );
+      res.json({ success: true, data: { session } });
+    } catch (error) {
+      logger.error('Get latest session error', { error });
+      res.status(500).json({
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get latest session'
+      });
+    }
+  }
+
+  /**
    * GET /projects/stats - Get project statistics
    */
   static async getProjectStats(req: Request, res: Response): Promise<void> {
@@ -397,77 +379,6 @@ export class ProjectController {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to get project insights'
       });
-    }
-  }
-
-  /**
-   * POST /projects/:id/set-primary - Set project as primary/default
-   * Proxies to MCP server's /api/v2/projects/:id/set-primary endpoint
-   */
-  static async setPrimary(req: Request, res: Response): Promise<void> {
-    try {
-      const { id } = req.params;
-
-      logger.info(`[Set Primary] Setting project ${id} as primary`);
-
-      // Call MCP server's set-primary endpoint — forward the authenticated principal as
-      // X-Actor-ID so the attribution class is whole.
-      const mcpResponse = await McpService.callMcpEndpoint(
-        `/api/v2/projects/${id}/set-primary`,
-        'POST',
-        undefined,
-        (req as AuthenticatedRequest).user?.username
-      );
-
-      logger.info('[Set Primary] MCP response', { mcpResponse });
-
-      res.json(mcpResponse);
-    } catch (error) {
-      logger.error('Set primary project error', { error });
-      res.status(500).json({
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to set primary project'
-      });
-    }
-  }
-
-  /**
-   * POST /projects/clear-primary - Clear the primary/default flag from all projects
-   *
-   * Unlike set-primary, there is no MCP REST endpoint to clear the flag, so this
-   * clears the is_primary metadata key directly against the shared database. This
-   * persists a "no default project" choice server-side so the next login's seed
-   * does not re-apply a previously-set primary.
-   */
-  static async clearPrimary(_req: Request, res: Response): Promise<void> {
-    const client = await db.connect();
-
-    try {
-      logger.info('[Clear Primary] Clearing is_primary flag from all projects');
-
-      const updateResult = await client.query(
-        `UPDATE projects
-         SET metadata = metadata - 'is_primary'
-         WHERE metadata->>'is_primary' = 'true'`
-      );
-
-      logger.info('[Clear Primary] Cleared primary flag', { cleared: updateResult.rowCount });
-
-      res.json({
-        success: true,
-        data: {
-          cleared: updateResult.rowCount ?? 0,
-          is_primary: false
-        }
-      });
-    } catch (error) {
-      logger.error('Clear primary project error', { error });
-      res.status(500).json({
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to clear primary project'
-      });
-    } finally {
-      client.release();
     }
   }
 }

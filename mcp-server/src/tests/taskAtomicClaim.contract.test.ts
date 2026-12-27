@@ -37,7 +37,7 @@ import { randomUUID } from 'node:crypto';
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
 import { taskClaimService } from '../services/taskClaim.js';
 import { tasksHandler } from '../handlers/tasks.js';
@@ -46,6 +46,9 @@ import { AIDIS_TOOL_DEFINITIONS, categoryForTool } from '../config/toolDefinitio
 import { ACTOR_IDENTITY_ENV } from '../config/actorIdentityConfig.js';
 import { outputZodSchemas } from '../config/outputSchemas.js';
 import { rawDatastoreMessage } from '../utils/datastoreError.js';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry.js';
+
+const AGENT_A = `${ACTOR_PREFIX_RULES[0].prefix}lane-alpha`;
 
 const STAMP = Date.now();
 const PROJ_NAME = `claim-${STAMP}`;
@@ -1137,7 +1140,47 @@ describe('11. mutation probe — the guards are proven capable of failing', () =
    * MUTANT A: the pre-claim behaviour — SELECT-then-UPDATE with no CAS predicate. This is
    * literally today's `task_update` shape (WHERE id ONLY), i.e. the reproduced bug.
    */
-  async function brokenClaimNoCas(taskId: string, actor: string): Promise<boolean> {
+  // Both knobs are the latch's, not the worker's: it must release with only 2 arrivals because
+  // the pool allows few simultaneous connections and the remaining workers queue for one.
+  const LATCH_MIN_READERS = 2;
+  const LATCH_DEADLINE_MS = 20_000;
+
+  /**
+   * A one-shot latch: `arrive()` counts a worker whose read found the row free and resolves
+   * once LATCH_MIN_READERS have arrived; it rejects (with a message) if that never happens.
+   */
+  function makeReadLatch() {
+    let arrived = 0;
+    let release!: () => void;
+    let fail!: (e: Error) => void;
+    const released = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    const timer = setTimeout(
+      () => fail(new Error(`read latch: fewer than ${LATCH_MIN_READERS} workers found the row free within ${LATCH_DEADLINE_MS} ms (${arrived} arrived)`)),
+      LATCH_DEADLINE_MS,
+    );
+    released.then(() => clearTimeout(timer), () => clearTimeout(timer));
+    return {
+      arrive: () => {
+        arrived += 1;
+        if (arrived >= LATCH_MIN_READERS) release();
+        return released;
+      },
+    };
+  }
+
+  /**
+   * Resolves { sawFree, won }: `won` only when this worker's UPDATE changed a row. After its
+   * read found the row free it WAITS on the latch, so two overlapping readers of an uncompared
+   * UPDATE are two winners every time — the race is structural, not timing-dependent.
+   */
+  async function brokenClaimNoCas(
+    taskId: string,
+    actor: string,
+    latch: ReturnType<typeof makeReadLatch>,
+  ): Promise<{ sawFree: boolean; won: boolean }> {
     const client = await db.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
@@ -1146,17 +1189,20 @@ describe('11. mutation probe — the guards are proven capable of failing', () =
       // A polite worker even CHECKS first — and still both win, which is the whole point.
       if (!free) {
         await client.query('ROLLBACK');
-        return false;
+        return { sawFree: false, won: false };
       }
-      await new Promise((r) => setTimeout(r, 30)); // widen the window the real CAS closes
-      await client.query(
+      await latch.arrive(); // hold AFTER the read saw the row free, BEFORE the UPDATE
+      const upd = await client.query(
         `UPDATE tasks SET claim_id = $2, claim_actor = $3, claim_expires_at = now() + interval '1 hour',
                           status = 'in_progress', assigned_to = $3
            WHERE id = $1`,
         [taskId, randomUUID(), actor],
       );
       await client.query('COMMIT');
-      return true;
+      return { sawFree: true, won: upd.rowCount === 1 };
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
     } finally {
       client.release();
     }
@@ -1164,15 +1210,18 @@ describe('11. mutation probe — the guards are proven capable of failing', () =
 
   test('PROBE A: with the CAS predicate removed, the 10-worker harness reports MORE THAN ONE winner', async () => {
     const taskId = await makeTask('mutant A');
+    const latch = makeReadLatch();
     const results = await Promise.all(
-      Array.from({ length: 10 }, (_, i) => brokenClaimNoCas(taskId, `mutant-${i}`)),
+      Array.from({ length: 10 }, (_, i) => brokenClaimNoCas(taskId, `mutant-${i}`, latch)),
     );
-    const winners = results.filter(Boolean).length;
+    const winners = results.filter((r) => r.won).length;
+    // The latch released only because at least 2 workers observed the row free.
+    expect(results.filter((r) => r.sawFree).length).toBeGreaterThanOrEqual(LATCH_MIN_READERS);
     // The EXACT assertion case 1 makes (=== 1) is what would go RED here. If this ever
     // reports 1, the harness cannot distinguish a working lock from a broken one and case 1
     // proves nothing.
     expect(winners).toBeGreaterThan(1);
-  });
+  }, LATCH_DEADLINE_MS + 10_000);
 
   /**
    * MUTANT B: the D1 status guard removed from an otherwise-correct single-statement claim.
@@ -1430,8 +1479,8 @@ describe('task_claim — attribution actor cannot be forged (a7e9f00d)', () => {
   test('a caller with NO derived principal still gets its declared handle (dispatcher path preserved)', async () => {
     delete process.env[FLAG];
     const taskId = await makeTask('no principal');
-    await claimAs(undefined, { projectId, taskId, actor: 'builder-0803f00d' });
-    expect((await readTask(taskId)).claim_actor).toBe('builder-0803f00d');
+    await claimAs(undefined, { projectId, taskId, actor: AGENT_A });
+    expect((await readTask(taskId)).claim_actor).toBe(AGENT_A);
   });
 
   /**

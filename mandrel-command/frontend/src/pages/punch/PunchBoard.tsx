@@ -27,10 +27,11 @@ import { Spinner, Empty, Alert, cx } from '../../components/ui';
 import { apiErrorMessage } from '../../api/request';
 import { PunchColumn } from './PunchColumn';
 import { Segmented } from './Segmented';
-import { PUNCH_COLUMNS, PUNCH_CONFIG, BLOCKED_LANE, type PunchColumnId } from './config';
+import { PUNCH_COLUMNS, PUNCH_CONFIG, ATTENTION_CONFIG, BLOCKED_LANE, type PunchColumnId } from './config';
 import { stageChangeFromDrop } from './stage';
 import { useStageDrag, useBeforeThumbnails, useTaskColumnPage, type RequestScope } from './hooks';
 import { punchIncompleteMissing } from './punchError';
+import { needsAttention } from './attention';
 import { matchesSearch } from '../tasks/search';
 import type { Task } from '../../types/task';
 import type { TaskUpdateInput } from '../tasks/hooks';
@@ -42,6 +43,8 @@ export interface PunchBoardProps {
   scope: RequestScope;
   enabled: boolean;
   search: string;
+  /** Show only parked / stuck punches (the "Needs attention" filter). */
+  attentionOnly?: boolean;
   selectedId: string | null;
   highlightedId?: string | null;
   projectNames: Record<string, string>;
@@ -56,6 +59,9 @@ export interface PunchBoardProps {
   totalOnBoardLoading: boolean;
   totalOnBoardError: boolean;
   totalOnBoardErrorObj?: unknown;
+  /** Reports how many cards the board is rendering after the search + attention filters
+   *  (the header's "V of T"). */
+  onVisibleCount?: (n: number) => void;
 }
 
 const INITIAL_LIMITS: Record<PunchColumnId, number> = Object.fromEntries(
@@ -67,6 +73,7 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
   scope,
   enabled,
   search,
+  attentionOnly = false,
   selectedId,
   highlightedId,
   projectNames,
@@ -77,6 +84,7 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
   totalOnBoardLoading,
   totalOnBoardError,
   totalOnBoardErrorObj,
+  onVisibleCount,
 }) => {
   const [phoneColumn, setPhoneColumn] = React.useState<PunchColumnId>('ready');
   const [limits, setLimits] = React.useState<Record<PunchColumnId, number>>(INITIAL_LIMITS);
@@ -85,14 +93,14 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
   }, []);
 
   // EIGHT explicit calls — see the file header for why this cannot be `PUNCH_COLUMNS.map`.
-  const draftQ = useTaskColumnPage(projectId, scope, { stage: 'draft', excludeStatus: 'blocked', limit: limits.draft, enabled });
-  const readyQ = useTaskColumnPage(projectId, scope, { stage: 'ready', excludeStatus: 'blocked', limit: limits.ready, enabled });
-  const claimedQ = useTaskColumnPage(projectId, scope, { stage: 'claimed', excludeStatus: 'blocked', limit: limits.claimed, enabled });
-  const verifyingQ = useTaskColumnPage(projectId, scope, { stage: 'verifying', excludeStatus: 'blocked', limit: limits.verifying, enabled });
-  const evidenceQ = useTaskColumnPage(projectId, scope, { stage: 'evidence', excludeStatus: 'blocked', limit: limits.evidence, enabled });
-  const mergedQ = useTaskColumnPage(projectId, scope, { stage: 'merged', excludeStatus: 'blocked', limit: limits.merged, enabled });
-  const deployedQ = useTaskColumnPage(projectId, scope, { stage: 'deployed', excludeStatus: 'blocked', limit: limits.deployed, enabled });
-  const blockedQ = useTaskColumnPage(projectId, scope, { status: 'blocked', limit: limits.blocked, enabled });
+  const draftQ = useTaskColumnPage(projectId, scope, { stage: 'draft', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.draft, enabled, view: PUNCH_CONFIG.columnView });
+  const readyQ = useTaskColumnPage(projectId, scope, { stage: 'ready', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.ready, enabled, view: PUNCH_CONFIG.columnView });
+  const claimedQ = useTaskColumnPage(projectId, scope, { stage: 'claimed', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.claimed, enabled, view: PUNCH_CONFIG.columnView });
+  const verifyingQ = useTaskColumnPage(projectId, scope, { stage: 'verifying', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.verifying, enabled, view: PUNCH_CONFIG.columnView });
+  const evidenceQ = useTaskColumnPage(projectId, scope, { stage: 'evidence', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.evidence, enabled, view: PUNCH_CONFIG.columnView });
+  const mergedQ = useTaskColumnPage(projectId, scope, { stage: 'merged', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.merged, enabled, view: PUNCH_CONFIG.columnView });
+  const deployedQ = useTaskColumnPage(projectId, scope, { stage: 'deployed', excludeStatus: 'blocked', needsAttention: attentionOnly, limit: limits.deployed, enabled, view: PUNCH_CONFIG.columnView });
+  const blockedQ = useTaskColumnPage(projectId, scope, { status: 'blocked', needsAttention: attentionOnly, limit: limits.blocked, enabled, view: PUNCH_CONFIG.columnView });
 
   const queries = {
     draft: draftQ,
@@ -123,6 +131,18 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
     ],
   );
   const thumbs = useBeforeThumbnails(allLoaded);
+
+  // Cards actually rendered on the board: the loaded rows after search + attention, per
+  // column (the `visible` the column render below computes — same filters, one definition).
+  const searchingNow = search.trim().length > 0;
+  const visibleCount = PUNCH_COLUMNS.reduce((n, c) => {
+    const loaded = queries[c.id].data?.tasks ?? [];
+    const searched = searchingNow ? loaded.filter((t: Task) => matchesSearch(t, search)) : loaded;
+    return n + (attentionOnly ? searched.filter(needsAttention) : searched).length;
+  }, 0);
+  React.useEffect(() => {
+    onVisibleCount?.(visibleCount);
+  }, [onVisibleCount, visibleCount]);
 
   const handleDragError = React.useCallback(
     (err: unknown, id: string, _updates: TaskUpdateInput) => {
@@ -181,6 +201,15 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
     );
   }
 
+  // The server already narrowed every column to parked punches when the filter is on, so
+  // an empty board here is an honest "none", not "none loaded".
+  const attentionEmpty =
+    attentionOnly &&
+    PUNCH_COLUMNS.every((c) => {
+      const q = queries[c.id];
+      return !q.isLoading && !q.isError && (q.data?.tasks ?? []).filter(needsAttention).length === 0;
+    });
+
   const columns = desktop ? PUNCH_COLUMNS : PUNCH_COLUMNS.filter((c) => c.id === phoneColumn);
   const searching = search.trim().length > 0;
 
@@ -190,6 +219,12 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
         <Alert variant="error" title="Couldn't move the punch" className={drag.moveError} onClose={reset}>
           {apiErrorMessage(moveError, 'The request failed.')} The card has been put back.
         </Alert>
+      )}
+
+      {attentionEmpty && (
+        <div className={styles.boardState} data-testid="attention-empty">
+          <Empty title={ATTENTION_CONFIG.filterLabel} description={ATTENTION_CONFIG.filterEmpty} />
+        </div>
       )}
 
       {!desktop && (
@@ -213,9 +248,10 @@ export const PunchBoard: React.FC<PunchBoardProps> = ({
             const q = queries[col.id];
             const loaded = q.data?.tasks ?? [];
             const total = q.data?.total ?? 0;
-            const visible = searching
+            const searched = searching
               ? loaded.filter((t: Task) => matchesSearch(t, search))
               : loaded;
+            const visible = attentionOnly ? searched.filter(needsAttention) : searched;
             return (
               <PunchColumn
                 key={col.id}

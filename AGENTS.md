@@ -108,13 +108,13 @@ ARE session tools for reading and pinning attribution (`session_status`, `sessio
 `session_get`, `session_pin`, `session_start`, `session_end`); read their contracts with
 `explain` rather than from this list.
 
-**REST API (8 endpoints - for Mandrel Command UI):**
+**REST API (5 read-only endpoints - for Mandrel Command UI):**
 
-- `POST /api/v2/sessions/:id/activities` - Record session activity
+Sessions are created automatically: when a client connects, on its first content write
+(`context_store`, `task_create` or `decision_record`), or through the `session_start` tool.
+
 - `GET /api/v2/sessions/:id/activities` - Get activity timeline
-- `POST /api/v2/sessions/:id/files` - Record file modifications
 - `GET /api/v2/sessions/:id/files` - Get modified files
-- `POST /api/v2/sessions/:id/productivity` - Calculate productivity score
 - `GET /api/v2/sessions` - List sessions (with filters/pagination)
 - `GET /api/v2/sessions/stats` - Aggregate statistics
 - `GET /api/v2/sessions/compare` - Compare two sessions
@@ -323,5 +323,5 @@ project_list(includeStats?: boolean)
 **Last Updated**: 2026-08-21
 **Tools**: TWO surfaces (gateway + flat per-tool). Ask the server for the count —
 `discover({action:'catalog'})` or `mandrel_help`. Never hand-copy it into a doc.
-**REST API**: 8 session analytics endpoints at /api/v2/sessions/* (for Mandrel Command UI)
+**REST API**: 5 session analytics endpoints at /api/v2/sessions/* (for Mandrel Command UI)
 **Auth**: `/mcp/tools/*` is bearer-guarded and FAILS CLOSED; writes also need `X-Actor-ID`.

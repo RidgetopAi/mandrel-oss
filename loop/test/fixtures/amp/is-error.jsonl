@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","cwd":"/work","session_id":"T-2","tools":[]}
+{"type":"result","subtype":"success","duration_ms":50,"is_error":true,"num_turns":1,"result":"credit balance too low","session_id":"T-2","usage":{"input_tokens":1,"output_tokens":0}}

@@ -58,14 +58,22 @@
  * wire.
  *
  * ─────────────────────────────────────────────────────────────────────────────────────────
- * THE OTHER PACKAGE.
+ * WHERE THE ALGORITHM LIVES.
  * ─────────────────────────────────────────────────────────────────────────────────────────
- * `mandrel-command/backend` is a separate CommonJS service whose runtime image does not
- * contain `mcp-server/`, so it cannot import this module. It carries a MIRROR
- * (`services/recordTitle.ts`) pinned to this file by `recordHeadlineDrift.test.ts`, which
- * reads THIS file off disk — the same technique `actorRegistryDrift.test.ts` uses for the
- * actor taxonomy. One declaration, one guard, no second opinion.
+ * The algorithm and its tunables are declared once in `@mandrel/contracts`
+ * (`packages/contracts/src/recordHeadline.ts`: `RECORD_HEADLINE_DEFAULTS`,
+ * `deriveRecordHeadline`). This file keeps the environment read and the module-load floor
+ * guard, builds `RECORD_HEADLINE_CONFIG` over the contracts defaults, and re-exports a
+ * `deriveRecordHeadline` bound to it so its importers do not change. The Command backend
+ * (`services/recordTitle.ts`) builds its own config over the same defaults and calls the
+ * same function; there is no mirror and no drift test any more.
  */
+
+import {
+  RECORD_HEADLINE_DEFAULTS,
+  deriveRecordHeadline as contractsDeriveRecordHeadline,
+} from '@mandrel/contracts';
+import type { RecordHeadlineConfig } from '@mandrel/contracts';
 
 /** Read a positive-integer env var, falling back to `fallback` on missing/garbage. */
 function envInt(name: string, fallback: number): number {
@@ -80,7 +88,7 @@ function envInt(name: string, fallback: number): number {
  * and including the ellipsis. See the measurement block above for how 180 was chosen.
  * env: MANDREL_RECORD_HEADLINE_MAX_CHARS
  */
-const HEADLINE_MAX_CHARS_DEFAULT = 180;
+const HEADLINE_MAX_CHARS_DEFAULT = RECORD_HEADLINE_DEFAULTS.maxChars;
 
 /**
  * The floor below which a headline stops being a headline. Two jobs. (1) A caller passing a
@@ -88,7 +96,7 @@ const HEADLINE_MAX_CHARS_DEFAULT = 180;
  * here instead. (2) It bounds the env knob: a misconfigured `…MAX_CHARS=5` would silently
  * turn every search result into a stub, which reads as a data problem, not a config one.
  */
-const HEADLINE_MIN_CHARS = 40;
+const HEADLINE_MIN_CHARS = RECORD_HEADLINE_DEFAULTS.minChars;
 
 const maxChars = envInt('MANDREL_RECORD_HEADLINE_MAX_CHARS', HEADLINE_MAX_CHARS_DEFAULT);
 
@@ -102,113 +110,22 @@ if (maxChars < HEADLINE_MIN_CHARS) {
   );
 }
 
-/**
- * How much of a candidate line we normalise before clipping. Any comfortable multiple of the
- * budget works; the only requirement is that it exceed `maxChars` by enough that collapsing
- * runs of whitespace inside this window can never shorten a line to below the budget.
- */
-const SCAN_WINDOW_CHARS = maxChars * 8;
-
-export const RECORD_HEADLINE_CONFIG = {
+export const RECORD_HEADLINE_CONFIG: RecordHeadlineConfig = Object.freeze({
+  ...RECORD_HEADLINE_DEFAULTS,
   /** See HEADLINE_MAX_CHARS_DEFAULT. Whole rendered line, prefix and ellipsis included. */
   maxChars,
-
-  /** The floor the budget is clamped to, exported so the guards assert the same number. */
-  minChars: HEADLINE_MIN_CHARS,
-
-  /**
-   * ONE ellipsis for every surface. The four pre-existing sites disagreed even here — two
-   * wrote `'...'` (three characters) and two wrote `'…'` (one). The single character is
-   * cheaper and is what the recall surfaces already used.
-   */
-  ellipsis: '…',
-
-  /**
-   * Characters that end a sentence. If one of these is followed by whitespace (or ends the
-   * text) inside the budget, we cut there and the reader gets a complete thought.
-   */
-  sentenceTerminators: '.!?',
-
-  /**
-   * A sentence-boundary cut is only preferred when it keeps at least this fraction of the
-   * budget. Without it, a headline that opens with an abbreviation ("v1.2 …", "e.g. …")
-   * would be cut to four characters and call that a complete thought — which is the same
-   * class of defect as the 60-char clip, arrived at from the other direction.
-   */
-  sentenceMinFraction: 0.5,
-
-  /**
-   * A word-boundary cut is only preferred when it keeps at least this fraction of the
-   * budget. A single 200-character token (a URL, a base64 blob) has no interior boundary,
-   * and backing off to character zero would be worse than a hard cut.
-   */
-  wordMinFraction: 0.6,
-
-  /** Separator between a record's type prefix and its body, e.g. `ERROR: …`. */
-  typePrefixSeparator: ': ',
-} as const;
+});
 
 /**
- * THE ONE ALGORITHM. Every surface in this package calls this and nothing else.
- *
- * `prefix` is charged against the same budget, because the budget is a property of the LINE
- * the reader sees, not of the substring some particular call site happens to hold. A
- * surface that renders `ERROR: ` pays for those seven characters; one that renders nothing
- * gets them back as body.
- *
- * Returns `null` for content with no non-empty line — an ABSENT headline, which is a
- * different fact from an empty string and is what every caller's `| null` type already
- * meant. (C1: absence gets its own value, never folded into a "no".)
- *
- * INVARIANT, asserted in `src/tests/recordHeadline.contract.test.ts`: the returned string is
- * never longer than `RECORD_HEADLINE_CONFIG.maxChars`, given a prefix short enough to leave
- * a real headline behind it (`prefix.length + minChars <= maxChars`). Every context type we
- * have is far inside that; a longer prefix degrades to `minChars` of body rather than to a
- * negative slice, which is the safe direction
+ * THE ONE ALGORITHM (declared in `@mandrel/contracts`), bound to this package's config.
+ * `prefix` is charged against the same budget. Returns `null` for content with no non-empty
+ * line — an ABSENT headline. See `packages/contracts/src/recordHeadline.ts`.
  */
 export function deriveRecordHeadline(
   content: string | null | undefined,
   prefix = '',
 ): string | null {
-  // Only the first `SCAN_WINDOW_CHARS` of any candidate line are normalised. `contexts.content`
-  // is a TEXT column whose validator ceiling is in the millions of characters, and a
-  // whitespace-collapsing regex over a multi-megabyte body — once per row, per search — is
-  // work whose result we throw away past the budget by construction.
-  const firstLine = (content ?? '')
-    .split('\n')
-    .map((s) => s.slice(0, SCAN_WINDOW_CHARS).replace(/\s+/g, ' ').trim())
-    .find((s) => s.length > 0);
-  if (!firstLine) return null;
-
-  const { maxChars: max, minChars, ellipsis, sentenceTerminators } = RECORD_HEADLINE_CONFIG;
-
-  // The prefix is charged against the line budget, clamped so an absurd prefix cannot
-  // produce a negative or sub-headline body budget.
-  const bodyBudget = Math.max(minChars, max - prefix.length);
-  if (firstLine.length <= bodyBudget) return prefix + firstLine;
-
-  // We ARE truncating, so the ellipsis has to fit inside the budget too.
-  const cutBudget = Math.max(1, bodyBudget - ellipsis.length);
-
-  // Prefer a complete sentence. Scan the widest window we may keep and take the LAST
-  // terminator in it, which maximises surviving content.
-  const window = firstLine.slice(0, cutBudget + 1);
-  let cut = -1;
-  for (let i = 0; i < window.length - 1; i++) {
-    if (sentenceTerminators.includes(window[i]) && /\s/.test(window[i + 1])) cut = i + 1;
-  }
-  if (cut >= Math.floor(cutBudget * RECORD_HEADLINE_CONFIG.sentenceMinFraction)) {
-    return prefix + window.slice(0, cut).trimEnd() + ellipsis;
-  }
-
-  // Otherwise fall back to the last word boundary inside the budget.
-  const space = window.lastIndexOf(' ');
-  if (space >= Math.floor(cutBudget * RECORD_HEADLINE_CONFIG.wordMinFraction)) {
-    return prefix + window.slice(0, space).trimEnd() + ellipsis;
-  }
-
-  // One unbroken token wider than the budget. A hard cut is the honest answer.
-  return prefix + firstLine.slice(0, cutBudget) + ellipsis;
+  return contractsDeriveRecordHeadline(content, { prefix }, RECORD_HEADLINE_CONFIG);
 }
 
 /**

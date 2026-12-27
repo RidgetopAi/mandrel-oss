@@ -21,6 +21,8 @@
 
 import { db, initializeDatabase } from '../config/database.js';
 import { autoMintFromTags, autoMintFromDecision } from './links.js';
+import { mintReplacementSupersedesEdge } from './decisionSupersession.js';
+import { readTaggedContexts, readAllDecisions } from '../repos/backfillTypedEdgesRepo.js';
 
 export interface BackfillStats {
   contextsScanned: number;
@@ -60,11 +62,7 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillS
     await client.query('BEGIN');
 
     // ── Contexts: threading-tag edges ──────────────────────────────────────────
-    const contexts = await client.query<{ id: string; project_id: string | null; tags: string[] | null }>(
-      `SELECT id, project_id, tags FROM contexts
-       WHERE tags IS NOT NULL AND array_length(tags, 1) > 0
-       ORDER BY created_at ASC`
-    );
+    const contexts = await readTaggedContexts(client);
     for (const row of contexts.rows) {
       stats.contextsScanned++;
       try {
@@ -86,16 +84,7 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillS
     }
 
     // ── Decisions: threading-tag + evidence + supersession edges ────────────────
-    const decisions = await client.query<{
-      id: string;
-      project_id: string | null;
-      tags: string[] | null;
-      metadata: any;
-      superseded_by: string | null;
-    }>(
-      `SELECT id, project_id, tags, metadata, superseded_by FROM technical_decisions
-       ORDER BY decision_date ASC`
-    );
+    const decisions = await readAllDecisions(client);
     for (const row of decisions.rows) {
       stats.decisionsScanned++;
       try {
@@ -113,14 +102,28 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillS
           {
             decisionId: row.id,
             metadata: typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata ?? {},
-            supersededBy: row.superseded_by,
             projectId: row.project_id ?? undefined,
             createdBy: 'backfill',
           },
           client as any
         );
-        stats.edgesAttempted += tagRes.attempted + decRes.attempted;
-        stats.edgesCreated += tagRes.minted + decRes.minted;
+        let pointerAttempted = 0;
+        let pointerMinted = 0;
+        if (row.superseded_by) {
+          pointerAttempted = 1;
+          const edge = await mintReplacementSupersedesEdge(
+            {
+              decisionId: row.id,
+              replacementId: row.superseded_by,
+              projectId: row.project_id,
+              createdBy: 'backfill',
+            },
+            client
+          );
+          if (edge.created) pointerMinted = 1;
+        }
+        stats.edgesAttempted += tagRes.attempted + decRes.attempted + pointerAttempted;
+        stats.edgesCreated += tagRes.minted + decRes.minted + pointerMinted;
       } catch (e) {
         stats.errors.push({ recordType: 'decision', id: row.id, error: (e as Error)?.message ?? 'error' });
       }

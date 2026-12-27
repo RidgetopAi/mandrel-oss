@@ -142,13 +142,39 @@ export const CLAUDE_RUN_CONFIG = {
   noPunch: '-',
 } as const;
 
-/** `plan`: how the claude binary is run and where the planner card lives. */
-export const PLAN_CONFIG = {
+/** The `claude` agent adapter: its name, binary hook, flags, and the model aliases it can resolve. */
+export const CLAUDE_AGENT_CONFIG = {
+  name: 'claude',
   /** Env var naming the claude binary; falls back to `defaultBin`. */
   binEnv: 'MANDREL_LOOP_CLAUDE_BIN',
   defaultBin: 'claude',
-  /** Arguments placed before the prompt, which is fed on stdin. */
-  args: ['-p', CLAUDE_RUN_CONFIG.outputFormatFlag, CLAUDE_RUN_CONFIG.outputFormat],
+  flags: { print: '-p', permissionMode: '--permission-mode', outputFormat: '--output-format', model: '--model' },
+  /** Lower-case alias -> canonical model id, so critic-differs refuses two names for one model. */
+  modelAliases: {
+    example: 'claude-example-5-1',
+    opus: 'claude-opus-5-5',
+    sonnet: 'claude-sonnet-5-5',
+    haiku: 'claude-haiku-5-5',
+  } as Readonly<Record<string, string>>,
+} as const;
+
+/** The `amp` agent adapter: `amp -x --stream-json`, brief on stdin; Amp picks the model by mode. */
+export const AMP_AGENT_CONFIG = {
+  name: 'amp',
+  /** Env var naming the amp binary; falls back to `defaultBin`. */
+  binEnv: 'MANDREL_LOOP_AMP_BIN',
+  defaultBin: 'amp',
+  /** Amp's key, billed to the user's own Amp account; passed to the child, never logged. */
+  apiKeyEnv: 'AMP_API_KEY',
+  args: ['-x', '--stream-json'],
+  resultType: 'result',
+  successSubtype: 'success',
+  noResultMessage: 'amp produced no result',
+  modelSelectionError: 'Amp chooses the model by mode and no CLI selection is documented; remove the model for this role',
+} as const;
+
+/** `plan`: how the claude binary is run and where the planner card lives. */
+export const PLAN_CONFIG = {
   /** Planner card, relative to the package root (loop/). */
   cardPath: 'cards/planner.md',
   /** Default output file for `plan`. */
@@ -172,14 +198,20 @@ export const CONFIG_DEFAULTS = {
   lanes: 1,
   tickSeconds: 300,
   mergeMode: MERGE_MODES[0],
+  /** Whether the tick claims and builds `ready` punches; false leaves the build to a bring-your-own builder. */
+  workerEnabled: true,
   workerTimeoutMinutes: 45,
   workerMaxAttempts: 2,
   workerPermissionMode: 'bypassPermissions',
   workerAllowRoot: false,
+  /** Whether a direct merge pushes to the repo's remote; a repo with no remote never pushes. */
+  mergePush: true,
   /** The critic must run node/npm to measure; it defaults to the worker's mode. */
   criticPermissionMode: 'bypassPermissions',
   criticMaxAttempts: 2,
   criticAllowSameModel: false,
+  /** Agent adapter a role runs through, unless config names another. */
+  agent: 'claude',
   /** Directory name under the user's home. */
   workdirName: '.mandrel-loop',
 } as const;
@@ -195,6 +227,12 @@ export const AUTH_CONFIG = {
   ghAuthArgs: ['auth', 'status'],
   /** Always passed to child processes when present in the parent. */
   childEnvBase: ['PATH', 'HOME', 'LANG'],
+  /** git's own config-location variables: passed through so an operator's (or a hermetic test's) git config choice is honoured. */
+  gitConfigEnv: ['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'],
+  /** Agent credentials passed to child processes when present (never reported by doctor's credential list). */
+  agentEnv: ['AMP_API_KEY'],
+  /** Added to worker and critic child env when worker.allowRoot is true: Claude Code refuses root without it. */
+  rootSandboxEnv: { name: 'IS_SANDBOX', value: '1' },
   /** Exit code for refusals (missing auth, root). */
   refusalExit: 2,
 } as const;
@@ -210,8 +248,6 @@ export const WORKER_CONFIG = {
   worktreeDir: 'worktrees',
   /** Worker brief, relative to the package root (loop/). */
   cardPath: 'cards/worker.md',
-  /** Arguments around the permission mode / model; the brief is fed on stdin. */
-  args: { print: '-p', permissionMode: '--permission-mode', outputFormat: '--output-format', outputValue: CLAUDE_RUN_CONFIG.outputFormat, model: '--model' },
   /** How often the claim lease is renewed while the worker runs. */
   renewEveryMs: 5 * 60 * 1000,
   /** Output kept (tail) for failure notes. */
@@ -226,6 +262,7 @@ export const WORKER_CONFIG = {
 export const MERGER_CONFIG = {
   /** `pr` opens a pull request and waits for it to merge; `direct` gates and merges locally. */
   defaultMode: CONFIG_DEFAULTS.mergeMode,
+  defaultPush: CONFIG_DEFAULTS.mergePush,
   modes: MERGE_MODES,
   /** Env var naming the gh binary; falls back to `defaultGhBin`. */
   ghBinEnv: 'MANDREL_LOOP_GH_BIN',
@@ -264,10 +301,6 @@ export const CRITIC_VERDICTS = ['PASS', 'FAIL', 'COULD-NOT-MEASURE', 'CONTRACT-D
 export const CRITIC_CONFIG = {
   /** Critic card, relative to the package root (loop/). */
   cardPath: 'cards/walkthrough.md',
-  /** Arguments placed before `--model <models.critic>`; the prompt is fed on stdin. */
-  args: ['-p', CLAUDE_RUN_CONFIG.outputFormatFlag, CLAUDE_RUN_CONFIG.outputFormat],
-  permissionModeFlag: '--permission-mode',
-  modelFlag: '--model',
   /** Source of record, inside the evidence directory. */
   verdictFile: 'verdict.json',
   /** Fallback: the last stdout line starting with this marker, followed by the verdict JSON. */

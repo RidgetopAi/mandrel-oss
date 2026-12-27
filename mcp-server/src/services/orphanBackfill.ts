@@ -30,6 +30,12 @@
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
 import { inferAndMintRelatedTo } from './threadInference.js';
+import {
+  findProjectsByIdText,
+  findProjectsByName,
+  countActiveContexts,
+  findOrphanIds,
+} from '../repos/graphBackfillRepo.js';
 
 // Re-export the DB-free CLI surface so callers can `import { ... } from './orphanBackfill.js'`
 // for the whole API. (The parsing itself lives in the db-free ./orphanBackfill.cli.js so
@@ -106,46 +112,15 @@ export interface BackfillSummary {
  * no-match or an ambiguous name (multiple projects share the name).
  */
 export async function resolveProjectRef(ref: string, pool: Pool = db): Promise<ResolvedProject> {
-  const byId = await pool.query('SELECT id::text AS id, name FROM projects WHERE id::text = $1', [ref]);
-  if (byId.rows[0]) return byId.rows[0];
+  const byId = await findProjectsByIdText(pool, ref);
+  if (byId[0]) return byId[0];
 
-  const byName = await pool.query('SELECT id::text AS id, name FROM projects WHERE name = $1', [ref]);
-  if (byName.rows.length === 1) return byName.rows[0];
-  if (byName.rows.length > 1) {
-    throw new Error(`Project name "${ref}" is ambiguous (${byName.rows.length} matches) — pass the id instead.`);
+  const byName = await findProjectsByName(pool, ref);
+  if (byName.length === 1) return byName[0];
+  if (byName.length > 1) {
+    throw new Error(`Project name "${ref}" is ambiguous (${byName.length} matches) — pass the id instead.`);
   }
   throw new Error(`No project matches "${ref}" by id or name.`);
-}
-
-// ── DB helpers (single owner of the orphan definition) ──────────────────────────────────
-
-/** Active (non-archived) context count in a project — the orphan-rate denominator. */
-async function countActiveContexts(projectId: string, pool: Pool): Promise<number> {
-  const r = await pool.query(
-    `SELECT count(*)::int AS n FROM contexts WHERE project_id = $1 AND archived_at IS NULL`,
-    [projectId]
-  );
-  return r.rows[0].n;
-}
-
-/**
- * The orphan set: active contexts in the project with NO edge in `links` on either endpoint.
- * This is the SAME orphan definition used everywhere (NOT EXISTS a links row referencing it).
- * Ordered oldest-first for deterministic processing.
- */
-async function findOrphanIds(projectId: string, pool: Pool): Promise<string[]> {
-  const r = await pool.query(
-    `SELECT c.id::text AS id
-       FROM contexts c
-      WHERE c.project_id = $1
-        AND c.archived_at IS NULL
-        AND NOT EXISTS (
-              SELECT 1 FROM links l WHERE l.from_id = c.id OR l.to_id = c.id
-            )
-      ORDER BY c.created_at ASC`,
-    [projectId]
-  );
-  return r.rows.map((row) => row.id);
 }
 
 /**
@@ -195,8 +170,8 @@ export async function backfillOrphanThreads(
 ): Promise<BackfillSummary> {
   const { projectId, projectName, dryRun, threshold } = opts;
 
-  const totalContexts = await countActiveContexts(projectId, pool);
-  const orphanIds = await findOrphanIds(projectId, pool);
+  const totalContexts = await countActiveContexts(pool, projectId);
+  const orphanIds = await findOrphanIds(pool, projectId);
   const orphansBefore = orphanIds.length;
 
   let rescuable = 0;
@@ -248,7 +223,7 @@ export async function backfillOrphanThreads(
 
   // Orphans after: in dry-run nothing changed, so project (before − rescuable). In a live run
   // re-query the ACTUAL remaining orphans (truthful, and a built-in idempotency cross-check).
-  const orphansAfter = dryRun ? orphansBefore - rescuable : (await findOrphanIds(projectId, pool)).length;
+  const orphansAfter = dryRun ? orphansBefore - rescuable : (await findOrphanIds(pool, projectId)).length;
 
   const projectedOrphanRatePct = totalContexts > 0 ? (orphansAfter / totalContexts) * 100 : 0;
 

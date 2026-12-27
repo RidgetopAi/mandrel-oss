@@ -39,13 +39,14 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 
@@ -58,7 +59,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `sk8-prov-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 

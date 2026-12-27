@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Mandrel install validator — checks a RUNNING container stack. Needs only the container
-# runtime: everything is executed INSIDE the containers (no host psql, node, curl or redis-cli).
+# runtime: everything is executed INSIDE the containers (no host psql, node or curl).
 #
 # Usage: ./scripts/validate-install.sh
 # Exit codes: 0 all checks passed · 1 a check failed (including /health reporting mock embeddings)
 #
-# Tunables: MANDREL_RUNTIME (default docker) · MANDREL_PG_SERVICE / MANDREL_MCP_SERVICE /
-# MANDREL_REDIS_SERVICE (compose service names) · MANDREL_HEALTH_URL (as seen INSIDE the mcp-server container)
+# Tunables: MANDREL_RUNTIME (default docker) · MANDREL_PG_SERVICE / MANDREL_MCP_SERVICE
+# (compose service names) · MANDREL_HEALTH_URL (as seen INSIDE the mcp-server container)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,7 +14,6 @@ cd "$ROOT" || exit 1
 RUNTIME="${MANDREL_RUNTIME:-docker}"
 PG_SERVICE="${MANDREL_PG_SERVICE:-postgres}"
 MCP_SERVICE="${MANDREL_MCP_SERVICE:-mcp-server}"
-REDIS_SERVICE="${MANDREL_REDIS_SERVICE:-redis}"
 HEALTH_URL="${MANDREL_HEALTH_URL:-http://localhost:8080/health}"
 EXTENSIONS=(vector pg_trgm pgcrypto uuid-ossp)
 
@@ -48,12 +47,6 @@ if dcx "$PG_SERVICE" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
   done
 else
   fail "PostgreSQL is not accepting connections" "$RUNTIME compose logs $PG_SERVICE"
-fi
-
-if [[ "$(dcx "$REDIS_SERVICE" redis-cli ping 2>/dev/null | tr -d '[:space:]')" == "PONG" ]]; then
-  pass "Redis answers PING (inside $REDIS_SERVICE)"
-else
-  fail "Redis did not answer PING" "$RUNTIME compose logs $REDIS_SERVICE"
 fi
 
 body="$(dcx "$MCP_SERVICE" wget -qO- "$HEALTH_URL" 2>/dev/null)"

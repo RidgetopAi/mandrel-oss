@@ -9,8 +9,8 @@ export interface User {
   theme?: string;
   /**
    * This user's default project (an earlier epic §A) — a UUID, or null when they have set
-   * none. Per-user and stored as an ID, replacing the instance-wide, name-keyed
-   * `projects.metadata.is_primary` flag the UI used to read.
+   * none. Per-user and stored as an ID. The retired instance-wide
+   * `projects.metadata.is_primary` flag is no longer read or written.
    */
   default_project_id?: string | null;
   is_active: boolean;

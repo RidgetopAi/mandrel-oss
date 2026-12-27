@@ -31,6 +31,8 @@ export interface TreewalkerConfig {
   maxMembers: number;
   /** Hard cap on GHOST causes (non-member records a member leans on) a thread returns. */
   maxGhosts: number;
+  /** Cap on the "Worked here" records one branch read returns (newest kept). */
+  maxWorkedHere: number;
   /**
    * The branch-walk vocabulary (thread v2): which declared edges make a record a member of a
    * spine's thread, which make a non-member a ghost cause, and what is kept out. Nothing here
@@ -43,6 +45,9 @@ export interface TreewalkerConfig {
     strongEdgeTypes: readonly string[];
     /** Edge types a member points OUT through to a ghost cause (context it leans on). */
     ghostEdgeTypes: readonly string[];
+    /** Edge types that count as branch ACTIVITY for the branch list's `lastActiveAt` (a record
+     *  worked on from the branch) but are NOT membership — the members count ignores them. */
+    activityEdgeTypes: readonly string[];
     /** `mint_via` values that never confer membership (trunk plumbing, not story). */
     excludedMintVia: readonly string[];
     /** Context types that are the trunk, not story members (handoffs). */
@@ -67,9 +72,7 @@ export interface TreewalkerConfig {
      *  spine record). A spine with no name tag is labeled by its title (an earlier change
      *  membership/identity split — the `branch:` TITLE-prefix hack is gone). */
     branchNameTagPrefix: string;
-    /** The context-tag prefix that carries the real `tree:<x>` lineage tier. */
-    treeTagPrefix: string;
-    /** Fallback tree-tier label when the anchor carries no `tree:` tag and no project name. */
+    /** Fallback tree-tier label when there is no project name. */
     treeFallbackLabel: string;
     /** Fallback branch label when no spine task resolves. */
     branchFallbackLabel: string;
@@ -85,6 +88,12 @@ export interface TreewalkerConfig {
    *  full pre-cap `total`, so a caller can tell a truncated page from the whole set
    *  instead of inferring it from this env var. */
   branchListMax: number;
+  /** Most branch ids one `ids=` request may name (more is refused with 400). */
+  branchIdsMax: number;
+  /** Most branches one user may keep pinned per project (over it, pinning is a 409). */
+  pinsMax: number;
+  /** Leading characters of a context spine's body scanned to derive its name for `q`. */
+  branchSearchScanChars: number;
   /**
    * The Map view's branch-list window + milestone stations + the unbranched share. The
    * window default lives here so a caller omitting `sinceDays` and a caller passing it
@@ -135,6 +144,7 @@ export interface TreewalkerConfig {
 export const TREEWALKER_CONFIG: TreewalkerConfig = {
   maxMembers: envInt('MANDREL_TW_MAX_MEMBERS', 500),
   maxGhosts: envInt('MANDREL_TW_MAX_GHOSTS', 25),
+  maxWorkedHere: envInt('MANDREL_TW_MAX_WORKED_HERE', 50),
   branch: {
     declaredProvenance: 'declared',
     strongEdgeTypes: [
@@ -147,6 +157,9 @@ export const TREEWALKER_CONFIG: TreewalkerConfig = {
       'depends_on',
     ],
     ghostEdgeTypes: ['decided_by', 'learned_from', 'depends_on'],
+    // Worked-here edges: update-shaped work done FROM a branch moves its
+    // last_active; it never adds a member.
+    activityEdgeTypes: ['worked_on'],
     excludedMintVia: ['trunk-ref', 'handoff-timeline'],
     excludedContextTypes: ['handoff'],
     excludedTagPrefix: 'alert',
@@ -156,13 +169,15 @@ export const TREEWALKER_CONFIG: TreewalkerConfig = {
     rootFallbackLabel: 'roots',
     trunkEmptyLabel: 'no handoffs yet',
     branchNameTagPrefix: 'branch:',
-    treeTagPrefix: 'tree:',
     treeFallbackLabel: 'tree',
     branchFallbackLabel: 'thread',
     rootTitleMaxChars: 48,
   },
   trunkMaxEntries: envInt('MANDREL_TW_TRUNK_MAX_ENTRIES', 500),
   branchListMax: envInt('MANDREL_TW_BRANCH_LIST_MAX', 30),
+  branchIdsMax: envInt('MANDREL_TW_BRANCH_IDS_MAX', 10),
+  pinsMax: envInt('MANDREL_TW_PINS_MAX', 20),
+  branchSearchScanChars: envInt('MANDREL_TW_BRANCH_SEARCH_SCAN_CHARS', 2000),
   map: {
     sinceDaysDefault: envInt('MANDREL_TW_BRANCH_SINCE_DAYS', 45),
     sinceDaysMax: envInt('MANDREL_TW_BRANCH_SINCE_DAYS_MAX', 3650),

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "about": "Ordered top-N fixture keys per query for tasksHandler.searchTasks and decisionsHandler.searchDecisions, written by hand from the corpus design (recallOracle.taskDecision.corpus.ts), not dumped from a handler. No update flag: changing this file is a reviewed edit.",
+  "queries": {
+    "tq01": ["t01", "t03", "t02", "t04", "t05", "t14", "t06", "t07", "t08", "t09", "t12", "t15", "t13", "t10"],
+    "tq02": ["t01", "t03", "t02", "t05", "t04", "t06", "t14"],
+    "tq03": ["t06", "t01", "t07"],
+    "tq04": ["t12", "t01", "t07"],
+    "tq05": ["t01", "t11", "t03", "t02", "t04", "t05", "t14", "t06", "t07", "t08", "t09", "t12", "t15", "t13", "t10"],
+    "tq06": ["t08", "t12", "t13", "t14", "t01", "t07"],
+    "tq07": [],
+    "dq01": ["d01", "d03", "d02", "d04", "d05", "d14", "d06", "d07", "d08", "d09", "d12", "d15", "d13", "d10"],
+    "dq02": ["d01", "d03", "d02", "d05", "d04", "d06", "d14"],
+    "dq03": ["d06", "d01", "d07"],
+    "dq04": ["d12", "d01", "d07"],
+    "dq05": ["d01", "d11", "d03", "d02", "d04", "d05", "d14", "d06", "d07", "d08", "d09", "d12", "d15", "d13", "d10"],
+    "dq06": ["d02", "d03", "d01", "d04", "d05", "d14", "d06", "d10", "d13", "d15", "d12", "d09", "d08", "d07"],
+    "dq07": ["d01", "d03", "d02", "d05", "d14", "d10"],
+    "dq08": ["d01", "d03", "d02", "d04"],
+    "dq09": ["d05", "d14", "d06", "d07"]
+  }
+}

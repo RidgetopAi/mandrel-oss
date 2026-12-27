@@ -22,6 +22,7 @@ import { tasksRoutes } from '../routes/tasks.routes.js';
 import { decisionsRoutes } from '../routes/decisions.routes.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { inCtxScope, principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const PROJ_NAME = `contract-drift-fixes-${STAMP}`;
@@ -34,7 +35,7 @@ const PROJ_NAME = `contract-drift-fixes-${STAMP}`;
 // ambient current-project is non-deterministic; this is that statement applied to the
 // whole file instead of one test.
 const CONN = `contract-drift-fixes-conn-${STAMP}`;
-const CTX = { connectionId: CONN };
+const CTX = principalCtx(CONN);
 let projectId: string;
 
 function textOf(resp: any): string {
@@ -50,7 +51,7 @@ async function viaPublicTool(
   rawArgs: any,
   handler: (a: any, ctx: typeof CTX) => Promise<any>,
 ) {
-  return handler(validateToolArguments(toolName, rawArgs), CTX);
+  return inCtxScope(CTX, () => handler(validateToolArguments(toolName, rawArgs), CTX));
 }
 
 describe('tool-contract-drift fixes (public-tool path, real DB, zero SQL on writes)', () => {
@@ -269,7 +270,7 @@ describe('tool-contract-drift fixes (public-tool path, real DB, zero SQL on writ
     const supId = idFrom(textOf(supRec));
 
     await viaPublicTool('decision_update', {
-      decisionId: supId, status: 'superseded',
+      decisionId: supId, status: 'deprecated',
     }, (a, c) => decisionsRoutes.handleUpdate(a, c));
 
     // Search WITH status:'active' must return the active one and EXCLUDE the superseded one.

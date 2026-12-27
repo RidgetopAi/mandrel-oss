@@ -3,21 +3,19 @@
  *
  * ## Why this exists
  *
- * `POST /api/git/push-stats` was the only STATE-CHANGING route on the whole served
- * surface reachable with no credential at all. Anyone on the internet could write git
- * statistics into a customer's Mandrel instance. It was honestly declared
- * (`declareIntentionallyUnauthenticated('... id-possession is not authentication')`), so
- * this is a scoping decision being closed, not a discovery.
+ * Task attachments (`routes/taskAttachments.ts`) are read and written by headless agents
+ * (the Walkthrough agent uploads evidence to a task). A headless agent has no browser
+ * session and no way to refresh a user JWT, so this middleware lets it present a static
+ * service credential instead. That is the only consumer: the task-attachment routes.
  *
  * ## Why a static service token rather than a JWT
  *
- * The consumer is `mandrel-watcher`, a long-lived local daemon. `authenticateToken`
- * accepts only user JWTs and `config.auth.jwtExpiresIn` is `24h`, so the only way to
- * credential a daemon with the existing mechanism is to widen token lifetime for every
- * human user. That is the wrong trade and an earlier task rules it out by name. mTLS was
- * considered and rejected for this batch: it moves the enforcement point into Traefik and
- * the deploy scripts, which are outside this change's blast radius, for the same security
- * property on ONE route.
+ * `authenticateToken` accepts only user JWTs and `config.auth.jwtExpiresIn` is `24h`, so
+ * the only way to credential a long-lived machine caller with the existing mechanism is
+ * to widen token lifetime for every human user. That is the wrong trade. mTLS was
+ * considered and rejected: it moves the enforcement point into Traefik and the deploy
+ * scripts, which are outside this change's blast radius, for the same security property
+ * on one route family.
  *
  * ## Fail-CLOSED, in the direction that matters
  *
@@ -70,7 +68,7 @@ const authenticateAgentOrUserImpl = async function authenticateAgentOrUser(
   const presented = bearerToken(req);
   if (presented && secretsMatch(presented, config.agent.pushToken)) {
     // A machine, not a person. `req.user` is deliberately NOT populated: nothing
-    // downstream should be able to mistake the watcher for a logged-in human, and anything
+    // downstream should be able to mistake the agent for a logged-in human, and anything
     // that needs a user must fail rather than silently inherit one. `agentAuthenticated` is
     // the explicit signal for a downstream check (e.g. a project-ownership authorizer) that
     // needs to know a trusted machine, not an unauthenticated caller, is behind `!req.user`.
@@ -93,5 +91,5 @@ const authenticateAgentOrUserImpl = async function authenticateAgentOrUser(
  */
 export const authenticateAgentOrUser = markAuthenticator(
   authenticateAgentOrUserImpl,
-  'accepts the MANDREL_AGENT_TOKEN service credential (headless mandrel-watcher) or a user JWT; responds 401 when neither is presented'
+  'accepts the MANDREL_AGENT_TOKEN service credential (headless agents on task attachments) or a user JWT; responds 401 when neither is presented'
 );

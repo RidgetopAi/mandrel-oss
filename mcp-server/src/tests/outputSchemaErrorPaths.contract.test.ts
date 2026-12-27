@@ -47,6 +47,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { ensureTestPrincipal, principalCtx } from './helpers/principalCtx.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import {
   buildOutputSchema,
@@ -65,7 +66,7 @@ let projectId: string;
 /** Run a tool through the FULL public path: validate THEN routeExecutor (the seam runs). */
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /**
@@ -97,6 +98,7 @@ function expectConformant(toolName: OutputSchemaToolName, resp: any, label: stri
 
 describe('outputSchema error/edge-path conformance', () => {
   beforeAll(async () => {
+    await ensureTestPrincipal();
     projectId = (
       await db.query(
         `INSERT INTO projects (name, description) VALUES ($1, 'outputschema err-path fuse') RETURNING id`,
@@ -301,7 +303,7 @@ describe('outputSchema error/edge-path conformance', () => {
     const freshConn = `outputschema-nothread-${STAMP}`;
     // FRESH means "no BRANCH open", not "no project chosen". Leaving the
     // project unchosen too would have handed this connection whatever project the DATABASE
-    // touched last (initializeSession Priority 4 → projects[0] ORDER BY updated_at DESC),
+    // touched last (the retired ambient fallback Priority 4 → projects[0] ORDER BY updated_at DESC),
     // which is not the subject and is not this file's to assert. Binding it changes nothing
     // about the branch state under test: branch_open is the only thing that opens a branch,
     // and the assertions below still require `position` to be null.
@@ -309,7 +311,7 @@ describe('outputSchema error/edge-path conformance', () => {
     const cur: any = await routeExecutor(
       'branch_current',
       validateToolArguments('branch_current', {}),
-      { connectionId: freshConn }
+      principalCtx(freshConn)
     );
     expect(cur.structuredContent.ok).toBe(true);
     expect(cur.structuredContent.position).toBeNull();
@@ -318,7 +320,7 @@ describe('outputSchema error/edge-path conformance', () => {
     const clr: any = await routeExecutor(
       'branch_close',
       validateToolArguments('branch_close', {}),
-      { connectionId: freshConn }
+      principalCtx(freshConn)
     );
     expect(clr.structuredContent.ok).toBe(true);
     expectConformant('branch_close', clr, 'nothing to close');
@@ -327,7 +329,7 @@ describe('outputSchema error/edge-path conformance', () => {
     const aliasCur: any = await routeExecutor(
       'thread_current',
       validateToolArguments('thread_current', {}),
-      { connectionId: freshConn }
+      principalCtx(freshConn)
     );
     expect(aliasCur.structuredContent.ok).toBe(true);
     expect(aliasCur.structuredContent.position).toBeNull();
@@ -337,7 +339,7 @@ describe('outputSchema error/edge-path conformance', () => {
     const aliasClr: any = await routeExecutor(
       'thread_clear',
       validateToolArguments('thread_clear', {}),
-      { connectionId: freshConn }
+      principalCtx(freshConn)
     );
     expect(aliasClr.structuredContent.ok).toBe(true);
     expectConformant('thread_clear', aliasClr, 'deprecated alias, nothing to close');

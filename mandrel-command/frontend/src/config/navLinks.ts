@@ -19,6 +19,8 @@
  * Banned by the `.eslintrc.cjs` env-access rule and RED-gated by
  * scripts/check-frontend-bundle-env.sh.
  */
+import { shortIdFloorFromEnv } from '@mandrel/contracts';
+
 function intFromEnv(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw === '') return fallback;
   const parsed = parseInt(raw, 10);
@@ -39,7 +41,7 @@ export const navLinksConfig = {
    * Mirrors the backend resolver's floor (8 = the short-id form every Mandrel
    * task/decision/context reference uses).
    */
-  shortIdMinLength: intFromEnv(import.meta.env.VITE_NAV_SHORT_ID_MIN_LENGTH, 8),
+  shortIdMinLength: shortIdFloorFromEnv(import.meta.env.VITE_NAV_SHORT_ID_MIN_LENGTH),
 
   /**
    * Maximum length (hex chars) of a bare hex run we will linkify. A full undashed

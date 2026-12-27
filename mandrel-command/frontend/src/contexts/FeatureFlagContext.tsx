@@ -1,3 +1,5 @@
+import { api } from '../api';
+import { apiErrorMessage } from '../api/request';
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
 export interface FeatureFlagContextValue {
@@ -11,18 +13,6 @@ const FeatureFlagContext = createContext<FeatureFlagContextValue | undefined>(un
 
 const FETCH_INTERVAL_MS = 10000;
 
-async function fetchFeatureFlags(): Promise<Record<string, boolean>> {
-  const response = await fetch('/api/feature-flags');
-  if (!response.ok) {
-    throw new Error(`Failed to load feature flags: ${response.status} ${response.statusText}`);
-  }
-  const data = await response.json();
-  if (!data || typeof data !== 'object' || !data.flags) {
-    throw new Error('Invalid feature flag payload');
-  }
-  return data.flags as Record<string, boolean>;
-}
-
 export const FeatureFlagProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [flags, setFlags] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
@@ -33,7 +23,7 @@ export const FeatureFlagProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     const load = async () => {
       try {
-        const data = await fetchFeatureFlags();
+        const data = await api.meta.featureFlags();
         if (isMounted) {
           setFlags(data);
           setError(null);
@@ -41,7 +31,7 @@ export const FeatureFlagProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
       } catch (err) {
         if (isMounted) {
-          setError(err as Error);
+          setError(new Error(apiErrorMessage(err, 'Failed to load feature flags')));
           setLoading(false);
         }
       }

@@ -180,3 +180,24 @@ export const SMART_SEARCH_CLIP_AFFORDANCE = envStr(
   'MANDREL_SMART_SEARCH_CLIP_AFFORDANCE',
   '…[clipped: {omitted} more chars — re-call with altitude: "full" for the whole body]'
 );
+
+/**
+ * THE SNIPPET BUDGET for one tool at `summary` — how many characters of body survive, and
+ * the affordance appended when the clip actually bit.
+ *
+ * Both fields come from named config at every call site (threadConfig for recall_thread,
+ * recallConfig for context_*, altitudeConfig for smart_search). This interface exists so a
+ * route cannot pass a literal: there is nowhere in the shape to put one that is not already
+ * a named constant somewhere.
+ */
+export interface SnippetBudget {
+  /** Max characters of body returned at `summary`. */
+  maxlen: number;
+  /**
+   * The suffix appended to a body that WAS clipped. `{omitted}` is substituted with the
+   * number of characters dropped. It must name a PARAMETER, never a `tool arg:value` form:
+   * the string `context_search id:<id>` previously taught agents to call
+   * `query:'id:<uuid>'`, which silently returned an unrelated record (recallConfig.ts).
+   */
+  affordance: string;
+}

@@ -13,12 +13,9 @@
  * guaranteed to 400, and degrades gracefully instead.
  */
 
-export const UNASSIGNED_PROJECT_ID = '00000000-0000-0000-0000-000000000000';
+import { UUID_REGEX } from '@mandrel/contracts';
 
-// RFC 4122 canonical form, case-insensitive. Matches what the backend Zod
-// UUIDParamSchema accepts.
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UNASSIGNED_PROJECT_ID = '00000000-0000-0000-0000-000000000000';
 
 /**
  * True only for a real, non-nil UUID that the backend will accept on a

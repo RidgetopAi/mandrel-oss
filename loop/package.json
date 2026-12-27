@@ -1,6 +1,6 @@
 {
   "name": "mandrel-loop",
-  "version": "0.1.0",
+  "version": "0.83.62",
   "description": "Reference Punch List loop for Mandrel — a client of the public Mandrel tool API",
   "type": "module",
   "bin": {

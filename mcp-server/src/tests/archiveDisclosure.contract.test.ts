@@ -50,6 +50,7 @@ import {
 } from '../config/archiveDisclosureConfig.js';
 import { renderArchiveDisclosure } from '../services/archiveDisclosure.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const PROJ_NAME = `archive-disclosure-${STAMP}`;
@@ -68,7 +69,7 @@ function shapeOf(s: any): Record<string, any> | null {
   let cur = s;
   let hops = 0;
   while (cur && hops++ < 10) {
-    const sh = cur?._def?.shape?.() ?? (typeof cur?.shape === 'object' ? cur.shape : null);
+    const sh = (typeof cur?.shape === 'object' ? cur.shape : null);
     if (sh) return sh;
     cur = cur._def?.schema ?? cur._def?.innerType ?? null;
   }
@@ -99,7 +100,7 @@ function opsDeclaringIncludeArchived(): { ops: string[]; unresolved: string[] } 
  * ever sees, and would report a shape the wire does not carry.
  */
 async function callOp(op: string, rawArgs: any): Promise<any> {
-  return routeExecutor(op, validateToolArguments(op, rawArgs), { connectionId: CONN });
+  return routeExecutor(op, validateToolArguments(op, rawArgs), principalCtx(CONN));
 }
 
 /**

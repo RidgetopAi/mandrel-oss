@@ -26,6 +26,7 @@ export interface SessionActivity {
   session_id: string;
   activity_type: string;                          // e.g., 'file_edit', 'context_create', 'decision_record'
   activity_data: Record<string, any>;             // JSONB - flexible metadata
+  to_session_id?: string | null;                  // declared link to another session (migration 116)
   occurred_at: Date;                              // When the activity occurred
   created_at: Date;                               // When the record was created
 }

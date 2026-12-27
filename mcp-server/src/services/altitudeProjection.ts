@@ -26,29 +26,11 @@ import {
   isAltitude,
   TRUST_WIRE_SCORE_PRECISION,
   type Altitude,
+  type SnippetBudget,
 } from '../config/altitudeConfig.js';
 import type { Trust } from './trustModel.js';
 
-/**
- * THE SNIPPET BUDGET for one tool at `summary` — how many characters of body survive, and
- * the affordance appended when the clip actually bit.
- *
- * Both fields come from named config at every call site (threadConfig for recall_thread,
- * recallConfig for context_*, altitudeConfig for smart_search). This interface exists so a
- * route cannot pass a literal: there is nowhere in the shape to put one that is not already
- * a named constant somewhere.
- */
-export interface SnippetBudget {
-  /** Max characters of body returned at `summary`. */
-  maxlen: number;
-  /**
-   * The suffix appended to a body that WAS clipped. `{omitted}` is substituted with the
-   * number of characters dropped. It must name a PARAMETER, never a `tool arg:value` form:
-   * the string `context_search id:<id>` previously taught agents to call
-   * `query:'id:<uuid>'`, which silently returned an unrelated record (recallConfig.ts).
-   */
-  affordance: string;
-}
+export type { SnippetBudget };
 
 /** Substitute the omitted-char count into a clip affordance template. ONE definition. */
 export function formatOmitted(template: string, omittedChars: number): string {

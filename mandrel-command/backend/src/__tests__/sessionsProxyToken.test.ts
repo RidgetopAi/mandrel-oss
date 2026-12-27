@@ -55,13 +55,10 @@ const mockFetch = jest.fn(async () => ({
 // Each proxy route that fetches the mcp-server (NOT /current, which is served by the
 // controller and does not proxy). UUID keeps validateUUIDParam (runs AFTER auth) happy.
 const UUID = '11111111-1111-4111-8111-111111111111';
-const PROXY_ROUTES: Array<{ name: string; method: 'get' | 'post'; path: string; mcpPathPart: string }> = [
+const PROXY_ROUTES: Array<{ name: string; method: 'get'; path: string; mcpPathPart: string }> = [
   { name: 'GET  /api/v2/sessions (list)', method: 'get', path: '/api/v2/sessions', mcpPathPart: '/api/v2/sessions' },
   { name: 'GET  /api/v2/sessions/active', method: 'get', path: '/api/v2/sessions/active', mcpPathPart: '/api/v2/sessions/active' },
-  { name: 'POST /api/v2/sessions/start', method: 'post', path: '/api/v2/sessions/start', mcpPathPart: '/api/v2/sessions/start' },
   { name: 'GET  /api/v2/sessions/:id/files', method: 'get', path: `/api/v2/sessions/${UUID}/files`, mcpPathPart: `/${UUID}/files` },
-  { name: 'POST /api/v2/sessions/:id/sync-files', method: 'post', path: `/api/v2/sessions/${UUID}/sync-files`, mcpPathPart: `/${UUID}/sync-files` },
-  { name: 'POST /api/v2/sessions/:id/end', method: 'post', path: `/api/v2/sessions/${UUID}/end`, mcpPathPart: `/${UUID}/end` },
 ];
 
 let app: Express;
@@ -102,13 +99,4 @@ describe('sessionsProxy — presents the internal service token to the mcp-serve
       expect(headers.Authorization).toBe(`Bearer ${SERVICE_TOKEN}`);
     },
   );
-
-  it('POST /start ALSO forwards the authenticated user as X-Actor-ID alongside the service token', async () => {
-    await request(app).post('/api/v2/sessions/start').set('Authorization', `Bearer ${VALID_TOKEN}`).send({});
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    const [, init] = mockFetch.mock.calls[0] as unknown as [string, RequestInit];
-    const headers = init.headers as Record<string, string>;
-    expect(headers.Authorization).toBe(`Bearer ${SERVICE_TOKEN}`); // service token still present
-    expect(headers['X-Actor-ID']).toBe('coordinator'); // and the attributed human
-  });
 });

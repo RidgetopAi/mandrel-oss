@@ -49,8 +49,7 @@ router.param('id', authorizeIdParam);
  *       - in: query
  *         name: status
  *         schema:
- *           type: string
- *           enum: [active, under_review, superseded, deprecated]
+ *           $ref: '#/components/schemas/DecisionStatus'
  *         description: Filter decisions by lifecycle status
  *       - in: query
  *         name: project_id

@@ -1,28 +1,12 @@
 /**
- * Sessions manual start/stop controls — proves the previously-DEAD
- * lifecycle methods now have real CALL SITES:
- *   • "New session" → opens NewSessionModal → submits → api.sessions.start() fires.
- *   • a live stream card's "End session" → confirm → api.sessions.end(id) fires.
- *   • an ENDED session exposes NO end control (canEnd is false).
+ * Sessions — the manual controls are GONE (and stay gone). Mandrel opens each agent's
+ * session itself (on connect, on the first content write, or through the session_start
+ * tool), so the Sessions screen is read-only apart from navigation:
+ *   • no "New session" button in the page header;
+ *   • an expanded card (live or ended) offers "Open" and neither "Edit" nor "End session".
  *
- * This is the regression guard for the class the task names (stub-never-wired /
- * orphaned lifecycle client methods): if a future refactor unwires either button,
- * these call-site assertions go red. Raw react-dom + React.act harness, mirroring
- * Sessions.test.tsx; modal content lives in a portal, so those queries hit
- * document.body / the open [role="dialog"].
- *
- * ── AND, SINCE an earlier epic, THE WRITE-SCOPE GUARD ──────────────────────────────────
- * "New session" is the one WRITE surface on this screen, and writes are the dangerous
- * half of this change set. A write carries no query param and the backend's write
- * precedence is HEADER > body, so an unscoped start is filed against the AMBIENT default
- * project — which is now, BY DESIGN, not necessarily the project the page is showing. The
- * user would be looking at project A, the session would be created in B, and nothing would
- * error, because both projects authorize.
- *
- * So the ambient project in localStorage below is deliberately set to a DIFFERENT project
- * from the one the page displays, and the start assertions read the `X-Project-ID` the
- * request would actually carry after the real axios interceptor has run. If the page ever
- * stops scoping this write, the ambient B shows up here instead of A.
+ * Raw react-dom + React.act harness, mirroring Sessions.test.tsx. The list holds one live
+ * and one ended session, and each card must render.
  */
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -35,16 +19,10 @@ vi.mock('../api', () => ({
     sessions: {
       list: vi.fn(),
       get: vi.fn(),
-      update: vi.fn(),
-      start: vi.fn(),
-      end: vi.fn(),
     },
   },
 }));
 
-/** The project the page shows. */
-const PROJECT_A = { id: 'aaaaaaaa-1111-4111-8111-111111111111', name: 'riverbend' };
-/** The user's DEFAULT project, and the ambient header. A mis-scoped write lands here. */
 const PROJECT_B = { id: 'bbbbbbbb-2222-4222-8222-222222222222', name: 'daisy' };
 
 const settings = vi.hoisted(() => ({ defaultProjectId: undefined as string | undefined }));
@@ -63,37 +41,13 @@ vi.mock('../hooks/useSettings', () => ({
 
 import Sessions from './Sessions';
 import { api } from '../api';
-import { apiConfig } from '../config/apiConfig';
-import { PROJECT_URL_PARAM } from '../hooks/usePageProject';
 
 const mockApi = api as unknown as {
   sessions: {
     list: ReturnType<typeof vi.fn>;
     get: ReturnType<typeof vi.fn>;
-    update: ReturnType<typeof vi.fn>;
-    start: ReturnType<typeof vi.fn>;
-    end: ReturnType<typeof vi.fn>;
   };
 };
-
-/**
- * The `X-Project-ID` a config would ACTUALLY send, after the real request interceptor.
- * Reading the raw config instead would let an unscoped write pass, because the interceptor
- * silently supplies the ambient default — which is the bug.
- */
-async function headerOnTheWire(config: unknown): Promise<unknown> {
-  const { apiClient } = await import('../services/api');
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const instance = (apiClient as any).instance ?? (apiClient as any)._instance;
-  const handlers = instance.interceptors.request.handlers.filter(Boolean);
-  const cfg = (config ?? {}) as Record<string, unknown>;
-  let out = { ...cfg, headers: { ...((cfg.headers as object) ?? {}) }, url: '/x', method: 'post' };
-  for (const h of handlers) {
-    // eslint-disable-next-line no-await-in-loop
-    out = await h.fulfilled(out);
-  }
-  return (out.headers as Record<string, unknown>)[apiConfig.projectHeader];
-}
 
 const NOW = new Date().toISOString();
 const YESTERDAY = new Date(Date.now() - 1000 * 60 * 60 * 26).toISOString();
@@ -145,8 +99,6 @@ function setHappy() {
   mockApi.sessions.list.mockResolvedValue([LIVE_SESSION, ENDED_SESSION]);
   // get returns a detail keyed to whichever id the card requests.
   mockApi.sessions.get.mockImplementation(async (id: string) => ({ ...DETAIL, id }));
-  mockApi.sessions.start.mockResolvedValue({ ...DETAIL, id: 'new-session' });
-  mockApi.sessions.end.mockImplementation(async (id: string) => ({ ...DETAIL, id, ended_at: NOW }));
 }
 
 let container: HTMLDivElement;
@@ -193,20 +145,10 @@ function buttonByText(scope: ParentNode, text: string): HTMLButtonElement | unde
   ) as HTMLButtonElement | undefined;
 }
 
-function openDialog(): HTMLElement {
-  const dialog = document.querySelector('[role="dialog"]') as HTMLElement | null;
-  expect(dialog, 'a modal dialog should be open').toBeTruthy();
-  return dialog as HTMLElement;
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   settings.defaultProjectId = PROJECT_B.id;
-  // THE AMBIENT SCOPE IS B, DELIBERATELY — see the header. Without this, "the write named
-  // A" would be unfalsifiable, because nothing else could have supplied a project.
-  localStorage.setItem('aidis_selected_project', JSON.stringify({ id: PROJECT_B.id }));
-  localStorage.setItem('aidis_current_project', JSON.stringify({ id: PROJECT_B.id }));
   setHappy();
 });
 
@@ -214,139 +156,34 @@ afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
   localStorage.clear();
-  // Portals attach to document.body — clear any leftover dialog between tests.
-  document.querySelectorAll('[role="dialog"]').forEach((d) => d.remove());
 });
 
-describe('Sessions — manual start control', () => {
-  it('"New session" opens the modal and submitting calls api.sessions.start', async () => {
+describe('Sessions — read-only controls', () => {
+  it('renders a card for the live session and for the ended session', async () => {
     await mount();
     await settle();
-
-    const newBtn = buttonByText(container, 'New session');
-    expect(newBtn, 'the New session button should render in the header').toBeTruthy();
-    await act(async () => click(newBtn!));
-    await settle();
-
-    const dialog = openDialog();
-    const startBtn = buttonByText(dialog, 'Start session');
-    expect(startBtn, 'the modal should offer a Start session button').toBeTruthy();
-
-    await act(async () => click(startBtn!));
-    await settle();
-
-    expect(mockApi.sessions.start).toHaveBeenCalledTimes(1);
+    expect(buttonByText(container, 'Live work'), 'live card').toBeTruthy();
+    expect(buttonByText(container, 'Old work'), 'ended card').toBeTruthy();
   });
 
-  it('files the new session in the PAGE\'s project, not the ambient default', async () => {
-    // The page is showing A. The user's default — and therefore the ambient header — is B.
-    await mount(`/sessions?${PROJECT_URL_PARAM}=${PROJECT_A.id}`);
-    await settle();
-
-    await act(async () => click(buttonByText(container, 'New session')!));
-    await settle();
-    await act(async () => click(buttonByText(openDialog(), 'Start session')!));
-    await settle();
-
-    expect(mockApi.sessions.start).toHaveBeenCalledTimes(1);
-    const [, config] = mockApi.sessions.start.mock.calls[0];
-    const sent = await headerOnTheWire(config);
-    // Three ways, so no failure mode reads as a pass:
-    expect(sent).toBe(PROJECT_A.id); // it named A…
-    expect(sent).not.toBe(PROJECT_B.id); // …not the ambient default, which is the bug…
-    expect(sent).toBeDefined(); // …and not "no project", which the backend would guess at.
-  });
-
-  it('MUTATION — an UNSCOPED start would have carried the ambient default instead', async () => {
-    // Proof the assertion above is earned rather than vacuous: the interceptor really does
-    // supply B for a request that says nothing, so "it named A" could only come from the
-    // page having scoped the write itself.
-    await mount(`/sessions?${PROJECT_URL_PARAM}=${PROJECT_A.id}`);
-    await settle();
-    expect(await headerOnTheWire({})).toBe(PROJECT_B.id);
-  });
-
-  it('an explicit project chosen in the form wins over the page scope', async () => {
-    // The form's Project field names the session's project. When the user picks one, THAT
-    // is what the write is scoped to — the page selection is only the fallback for
-    // "Auto-detect / unassigned".
-    await mount(`/sessions?${PROJECT_URL_PARAM}=${PROJECT_A.id}`);
-    await settle();
-
-    await act(async () => click(buttonByText(container, 'New session')!));
-    await settle();
-
-    const dialog = openDialog();
-    const projectTrigger = dialog.querySelector('[aria-label="Session project"]') as HTMLElement;
-    expect(projectTrigger, 'the modal should offer a project field').toBeTruthy();
-    await act(async () => click(projectTrigger));
-    await settle();
-
-    const option = Array.from(document.querySelectorAll('[role="option"]')).find(
-      (el) => (el.textContent ?? '').trim() === PROJECT_B.name,
-    );
-    expect(option, `an option for ${PROJECT_B.name} should be offered`).toBeTruthy();
-    await act(async () => click(option as Element));
-    await settle();
-
-    await act(async () => click(buttonByText(openDialog(), 'Start session')!));
-    await settle();
-
-    const [input, config] = mockApi.sessions.start.mock.calls[0];
-    expect((input as { projectId?: string }).projectId).toBe(PROJECT_B.id);
-    expect(await headerOnTheWire(config)).toBe(PROJECT_B.id);
-  });
-});
-
-describe('Sessions — manual end control', () => {
-  it('a live card End session + confirm calls api.sessions.end with the session id', async () => {
+  it('has no "New session" button', async () => {
     await mount();
     await settle();
+    expect(buttonByText(container, 'New session')).toBeUndefined();
+  });
 
-    // Cards mount collapsed, so expand the live one first; its detail resolves → the
-    // End control renders in the card action row (NOT inside a dialog yet).
-    const liveHead = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('Live work'),
-    );
+  it('an expanded live card offers Open and neither Edit nor End session', async () => {
+    await mount();
+    await settle();
+    const liveHead = buttonByText(container, 'Live work');
     expect(liveHead, 'the live card header should render').toBeTruthy();
     await act(async () => click(liveHead!));
     await settle();
 
-    const cardEnd = buttonByText(container, 'End session');
-    expect(cardEnd, 'a live card should expose an End session control').toBeTruthy();
-
-    await act(async () => click(cardEnd!));
-    await settle();
-
-    const dialog = openDialog();
-    const confirmEnd = buttonByText(dialog, 'End session');
-    expect(confirmEnd, 'the confirm dialog should offer End session').toBeTruthy();
-
-    await act(async () => click(confirmEnd!));
-    await settle();
-
-    expect(mockApi.sessions.end).toHaveBeenCalledTimes(1);
-    expect(mockApi.sessions.end).toHaveBeenCalledWith('sess-live-0001');
-  });
-
-  it('an ended session exposes no End session control', async () => {
-    await mount();
-    await settle();
-
-    // Expand the ended card. Its header button carries the session title; clicking it
-    // toggles the accordion open. The check is scoped to that card's OWN subtree so a
-    // live card's End control elsewhere on the page cannot answer for it.
-    const endedHead = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('Old work'),
-    );
-    expect(endedHead, 'the ended card header should render').toBeTruthy();
-    await act(async () => click(endedHead!));
-    await settle();
-
-    const endedCard = endedHead!.parentElement as HTMLElement;
-    // Sanity: the card is expanded (its action row rendered Edit/Open).
-    expect(buttonByText(endedCard, 'Edit'), 'ended card should be expanded').toBeTruthy();
-    // But an already-ended session offers NO End session control.
-    expect(buttonByText(endedCard, 'End session')).toBeUndefined();
+    const liveCard = liveHead!.parentElement as HTMLElement;
+    expect(buttonByText(liveCard, 'Open'), 'expanded card offers Open').toBeTruthy();
+    expect(buttonByText(liveCard, 'Edit')).toBeUndefined();
+    expect(buttonByText(liveCard, 'End session')).toBeUndefined();
+    expect(buttonByText(container, 'End session')).toBeUndefined();
   });
 });

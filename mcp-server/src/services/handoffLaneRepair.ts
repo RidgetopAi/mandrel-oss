@@ -9,6 +9,7 @@
  */
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import { deleteCrossLaneSupersedes } from '../repos/linksRepo.js';
 import { READ_HANDOFF_LANE_TAG_PREFIX, READ_HANDOFF_DEFAULT_LANE } from '../config/handoffLaneConfig.js';
 import {
   HANDOFF_SUPERSESSION_CREATED_BY,
@@ -16,21 +17,10 @@ import {
 } from './handoffSupersession.js';
 
 export async function repairCrossLaneHandoffSupersession(pool: Pool = db): Promise<number> {
-  const r = await pool.query(
-    `DELETE FROM links l
-      USING contexts f, contexts t
-      WHERE l.created_by = $1
-        AND l.edge_type = 'supersedes'
-        AND l.from_type = 'context' AND l.to_type = 'context'
-        AND f.id = l.from_id AND t.id = l.to_id
-        AND mandrel_handoff_lane(f.tags, $2, $3) <> mandrel_handoff_lane(t.tags, $2, $3)
-        AND COALESCE(l.metadata->>'predecessor_source', '') <> ALL($4::text[])`,
-    [
-      HANDOFF_SUPERSESSION_CREATED_BY,
-      READ_HANDOFF_LANE_TAG_PREFIX(),
-      READ_HANDOFF_DEFAULT_LANE(),
-      [...HANDOFF_CROSS_LANE_PREDECESSOR_SOURCES],
-    ]
-  );
-  return r.rowCount ?? 0;
+  return deleteCrossLaneSupersedes(pool, {
+    createdBy: HANDOFF_SUPERSESSION_CREATED_BY,
+    lanePrefix: READ_HANDOFF_LANE_TAG_PREFIX(),
+    defaultLane: READ_HANDOFF_DEFAULT_LANE(),
+    keepPredecessorSources: HANDOFF_CROSS_LANE_PREDECESSOR_SOURCES,
+  });
 }

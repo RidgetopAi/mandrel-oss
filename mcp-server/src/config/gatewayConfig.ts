@@ -106,8 +106,8 @@ export const FLAT_LAZY_DESCRIPTIONS: Record<string, string> = {
  * are DELIBERATELY excluded — lazy+core is about making un-guessable WRITE contracts guessable.
  */
 export const WRITE_ACTIONS: ReadonlySet<string> = new Set([
-  'store', 'create', 'record', 'update', 'bulk_update', 'delete', 'restore', 'cancel',
-  'switch', 'start', 'end', 'pin_set', 'pin_clear', 'link', 'unlink', 'thread_set',
+  'store', 'create', 'record', 'update', 'bulk_update', 'bulk_delete', 'delete', 'restore', 'cancel',
+  'switch', 'start', 'end', 'heartbeat', 'activity', 'git_push', 'feedback', 'branch_pin', 'pin_set', 'pin_clear', 'link', 'unlink', 'thread_set',
   'thread_clear', 'scan',
   // Branch position (PHASE 1 positional membership): open/close mutate the
   // session's durable position row (branch_current stays a read, like thread_current).
@@ -127,6 +127,9 @@ export const WRITE_ACTIONS: ReadonlySet<string> = new Set([
   // chosen/answered_at/answered_by/answer_status/alternatives_considered; `discuss` UPDATEs
   // answer_status/answer_note. Both mutate durable state by the same verb rule.
   'answer', 'discuss',
+  // Task attachments: `task.attachment_put` writes the row and its bytes; filename / mime / bytes
+  // are un-guessable as a set, so lifting them is what makes a first-call attach possible.
+  'attachment_put',
 ]);
 
 /**
@@ -151,6 +154,8 @@ export const IDENTIFIER_PARAMS: ReadonlySet<string> = new Set([
   // `spine` reads as un-guessable content and lazy+core lifts the whole action onto the
   // `graph` envelope, spending wire bytes on every tools/list to teach a model to pass an id.
   'spine',
+  // `attachmentId` is a record handle like `claimId`: the caller was handed it by an upload or a list.
+  'attachmentId',
 ]);
 
 /**
@@ -172,3 +177,13 @@ export const IDENTIFIER_PARAMS: ReadonlySet<string> = new Set([
 export const UNGUESSABLE_READ_ACTIONS: ReadonlySet<string> = new Set([
   'explain', 'examples',
 ]);
+
+/**
+ * The paging rule for the lazy envelope: the ONLY optional params a lazy gateway publishes are
+ * these paging params, and only on the list/search actions (verbs) of that gateway whose op
+ * schema accepts them. Every other optional param stays one discover.explain away.
+ */
+export const LAZY_PAGING_PARAMS: readonly string[] = ['limit', 'offset'];
+
+/** The action verbs whose paging params are published on the lazy envelope. */
+export const LAZY_PAGING_ACTIONS: ReadonlySet<string> = new Set(['list', 'search']);

@@ -1,0 +1,89 @@
+# .dockerignore for the REPO-ROOT build context (W3.1 P1).
+#
+# All three images (mcp-server, Command backend, Command frontend) build from the repo root
+# (docker-compose.yml / docker-compose.build.yml: context: .) because they install from the
+# ROOT package.json + package-lock.json (npm workspaces) and need packages/contracts. This
+# file REPLACES the two per-context ignore files (mcp-server/.dockerignore and
+# mandrel-command/.dockerignore), which Docker no longer reads from a root context.
+#
+# It is an ALLOW-LIST: everything is excluded, then exactly the trees the Dockerfiles COPY are
+# let back in, then the exclusions that must win over an allowed tree are repeated LAST (the
+# last matching line wins). The repo's docs, reports, deploy/infra, .git and every host-only
+# file therefore never reach the daemon.
+*
+
+# --- the workspace root: manifests, the single lockfile, npm settings --------------------------
+!package.json
+!package-lock.json
+!.npmrc
+
+# --- the shared-contracts package (built inside the image) -------------------------------------
+!packages/contracts
+
+# --- mcp-server (mcp-server/Dockerfile) --------------------------------------------------------
+!mcp-server
+
+# --- Command (backend/Dockerfile, frontend/Dockerfile); `shared` contributes its manifest only -
+!mandrel-command/backend
+!mandrel-command/frontend
+
+# =================================================================================================
+# EXCLUSIONS THAT MUST WIN OVER THE ALLOWED TREES (keep these last)
+# =================================================================================================
+
+# Dependencies and build outputs are always regenerated inside the image from the lockfile.
+**/node_modules
+**/dist
+**/build
+**/coverage
+.nyc_output
+.jest-cache
+npm-debug.log*
+yarn-debug.log*
+.pnpm-debug.log*
+
+# Environment files — secrets must never enter an image. `.env.example` is allowlisted because
+# dotenv-safe validates process.env against it at runtime. `**/*.local` is THE per-machine
+# override hole (measured 2026-07-30: an untracked frontend/.env.production.local was picked up
+# by Vite at the highest precedence and would bake a host name into the bundle); `**` covers
+# every depth because a .dockerignore pattern matches path segments.
+**/.env
+**/.env.*
+**/*.local
+!**/.env.example
+
+# Logs / runtime data
+**/logs
+**/*.log
+**/pids
+**/*.pid
+**/*.seed
+**/*.pid.lock
+**/uploads
+
+# Tests (not needed for the runtime artifact; tsconfig.build.json already excludes src/tests)
+**/*.test.ts
+**/*.test.tsx
+**/*.test.js
+**/*.spec.ts
+**/*.spec.tsx
+
+# Docs, VCS and editor cruft
+mcp-server/docs
+mcp-server/*.md
+mcp-server/*.txt
+mandrel-command/*/docs
+mandrel-command/*/*.md
+**/.git
+**/.gitignore
+**/.vscode
+**/.idea
+**/*.swp
+**/*.swo
+**/*~
+**/.DS_Store
+**/Thumbs.db
+**/Dockerfile*
+**/docker-compose*.yml
+mandrel-command/create-admin.js
+mandrel-command/demo-*

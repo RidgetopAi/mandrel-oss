@@ -12,7 +12,7 @@
  *
  * THE FIX (class fix, not instance):
  *   toolDefinitions.ts now DERIVES each retrieval tool's inputSchema from that
- *   tool's zod schema via zod-to-json-schema. The two layers are generated from one
+ *   tool's zod schema via zod native JSON Schema output (config/jsonSchemaConvert.ts). The two layers are generated from one
  *   source and cannot diverge again. Human descriptions are an OVERLAY ONLY — they
  *   can never add/rename a param zod doesn't define.
  *
@@ -273,7 +273,7 @@ describe('retrieval schema-drift class guard (declared == zod)', () => {
     const props = def.inputSchema.properties as Record<string, any>;
     // The param a context needed to carry STRUCTURED back-links (not just tags).
     expect(Object.keys(props)).toContain('metadata');
-    // metadata is a jsonb object at the tool layer (zod z.record(z.any())).
+    // metadata is a jsonb object at the tool layer (zod z.record(z.string(), z.any())).
     expect(props.metadata.type).toBe('object');
     // Only content+type are required; metadata (and the rest) stay optional.
     expect((def.inputSchema.required ?? []).sort()).toEqual(['content', 'type']);

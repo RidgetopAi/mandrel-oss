@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { principalCtx } from './helpers/principalCtx.js';
 
 // Env is stubbed in beforeAll (NOT at module scope) and restored in afterAll — same class
 // of fix as betterAuthOAuth.integration.test.ts. process.env is shared by
@@ -28,12 +29,12 @@ afterAll(() => {
 
 const mocks = vi.hoisted(() => ({
   projectHandler: {
-    initializeSession: vi.fn(),
     getCurrentProjectId: vi.fn(),
     getCurrentProject: vi.fn(),
     listProjects: vi.fn(),
     createProject: vi.fn(),
     getProject: vi.fn(),
+    resolveProject: vi.fn(),
   },
   switchProjectWithValidation: vi.fn(),
   contextHandler: {
@@ -46,6 +47,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../handlers/project.js', () => ({
   projectHandler: mocks.projectHandler,
+}));
+
+// Binding resolution looks projects up through the lookup service; keep the test's resolver seam.
+vi.mock('../services/projectLookup.js', async (orig) => ({
+  ...(await orig<typeof import('../services/projectLookup.js')>()),
+  resolveProject: (...a: unknown[]) => (mocks.projectHandler.resolveProject as (...x: unknown[]) => unknown)(...a),
 }));
 
 vi.mock('../services/projectSwitchValidator.js', () => ({
@@ -84,10 +91,14 @@ describe('connection-scoped project isolation', () => {
 
     // the transport now also states WHETHER the caller presented an identity.
     // A present X-Connection-ID is one, so this call is `identified: true`.
-    expect(executor).toHaveBeenCalledWith('project_current', {}, {
+    // and WHAT it declared — the id session keying (mode 'connection') reads.
+    // W3.2 punch 8: the context also carries `call` (a CallContext, or undefined when none was
+    // built), which this suite does not pin; the identity fields it pins are unchanged.
+    expect(executor).toHaveBeenCalledWith('project_current', {}, expect.objectContaining({
       connectionId: 'client-a',
       identified: true,
-    });
+      declaredConnectionId: 'client-a',
+    }));
     expect(res.json).toHaveBeenCalledWith({
       success: true,
       result: { content: [{ type: 'text', text: 'ok' }] },
@@ -95,18 +106,10 @@ describe('connection-scoped project isolation', () => {
   });
 
   /**
-   * WAS: `expect(executor).toHaveBeenCalledWith('project_current', {},
-   * { connectionId: 'http-default' })` — an assertion that PINNED the bug. It said the whole
-   * truth about a header-less caller is the shared literal, which is exactly the information
-   * loss that let every unidentified caller share one project slot: downstream, "sent no
-   * identity" and "explicitly named http-default" were the same string.
-   *
-   * The literal is deliberately UNCHANGED (removing it re-keys reads — guard G3), so this
-   * test still asserts it. What is added is the fact the collapse used to destroy: the
-   * transport now says `identified: false` alongside it. Any correct fix had to make this
-   * assertion RED, which is how we knew the change landed.
+   * A header-less caller's connectionId stays undefined end to end; the transport says
+   * `identified: false` alongside it, and the call is keyed by its own principal downstream.
    */
-  it('uses a named shared HTTP fallback when the connection header is absent, and SAYS SO', async () => {
+  it('leaves connectionId undefined when the connection header is absent, and SAYS SO', async () => {
     const { HealthServer } = await import('../server/healthServer.js');
     const executor = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] });
     const healthServer = new HealthServer(executor);
@@ -123,10 +126,12 @@ describe('connection-scoped project isolation', () => {
 
     await (healthServer as any).handleMcpToolExpress(req, res);
 
-    expect(executor).toHaveBeenCalledWith('project_current', {}, {
-      connectionId: 'http-default',
+    expect(executor).toHaveBeenCalledWith('project_current', {}, expect.objectContaining({
       identified: false,
-    });
+    }));
+    expect(executor.mock.calls[0][2].connectionId).toBeUndefined();
+    // nothing is substituted for a connection id the caller did not declare.
+    expect(executor.mock.calls[0][2].declaredConnectionId).toBeUndefined();
   });
 
   /**
@@ -135,7 +140,7 @@ describe('connection-scoped project isolation', () => {
    *
    * The project IDENTIFIER form changed under routeExecutor now canonicalises
    * an explicit project argument name→UUID at the choke point before dispatch, so the handler
-   * receives the resolved id rather than the raw name. `projectHandler.getProject` is
+   * receives the resolved id rather than the raw name. `projectHandler.resolveProject` is
    * therefore stubbed to resolve these fixture names (previously it returned undefined, which
    * only went unnoticed because nothing consulted it on this path). The isolation assertion —
    * one switch per connection, correct connectionId, in order — is unchanged and is still the
@@ -145,9 +150,9 @@ describe('connection-scoped project isolation', () => {
     const { routeExecutor } = await import('../routes/index.js');
     const RESOLVED: Record<string, string> = {
       'mandrel-stab': '11111111-1111-4111-8111-111111111111',
-      'assistant-agent': '22222222-2222-4222-8222-222222222222',
+      'second-project': '22222222-2222-4222-8222-222222222222',
     };
-    mocks.projectHandler.getProject.mockImplementation(async (identifier: string) => {
+    mocks.projectHandler.resolveProject.mockImplementation(async (identifier: string) => {
       const id = RESOLVED[identifier];
       return id ? { id, name: identifier } : null;
     });
@@ -160,53 +165,14 @@ describe('connection-scoped project isolation', () => {
       updatedAt: new Date('2026-05-11T00:00:00.000Z'),
     }));
 
-    await routeExecutor('project_switch', { project: 'mandrel-stab' }, { connectionId: 'client-a' });
-    await routeExecutor('project_switch', { project: 'assistant-agent' }, { connectionId: 'client-b' });
+    await routeExecutor('project_switch', { project: 'mandrel-stab' }, principalCtx('client-a'));
+    await routeExecutor('project_switch', { project: 'second-project' }, principalCtx('client-b'));
 
     expect(mocks.switchProjectWithValidation).toHaveBeenNthCalledWith(
       1, RESOLVED['mandrel-stab'], 'client-a'
     );
     expect(mocks.switchProjectWithValidation).toHaveBeenNthCalledWith(
-      2, RESOLVED['assistant-agent'], 'client-b'
-    );
-  });
-
-  it('resolves implicit context_store project from the calling connection', async () => {
-    const { routeExecutor } = await import('../routes/index.js');
-
-    mocks.projectHandler.initializeSession.mockResolvedValue(null);
-    mocks.projectHandler.getCurrentProjectId.mockImplementation(async (sessionId: string) => {
-      if (sessionId === 'client-a') return 'project-a';
-      if (sessionId === 'client-b') return 'project-b';
-      return null;
-    });
-    mocks.contextHandler.storeContext.mockImplementation(async (input: any) => ({
-      id: `ctx-${input.projectId}`,
-      contextType: input.type,
-      relevanceScore: 5,
-      tags: input.tags || [],
-      createdAt: new Date('2026-05-11T00:00:00.000Z'),
-      content: input.content,
-    }));
-
-    await routeExecutor(
-      'context_store',
-      { content: 'client A memory', type: 'completion' },
-      { connectionId: 'client-a' },
-    );
-    await routeExecutor(
-      'context_store',
-      { content: 'client B memory', type: 'completion' },
-      { connectionId: 'client-b' },
-    );
-
-    expect(mocks.contextHandler.storeContext).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ projectId: 'project-a', content: 'client A memory' }),
-    );
-    expect(mocks.contextHandler.storeContext).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ projectId: 'project-b', content: 'client B memory' }),
+      2, RESOLVED['second-project'], 'client-b'
     );
   });
 });

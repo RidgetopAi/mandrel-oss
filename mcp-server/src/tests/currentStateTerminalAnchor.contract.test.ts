@@ -29,7 +29,8 @@ import { validateToolArguments } from '../middleware/validation.js';
 import { THREAD_PROJECTION_ALTITUDES } from '../config/threadConfig.js';
 import { CURRENT_STATE_CONFIG } from '../config/currentStateConfig.js';
 import { ARTIFACT_REF_CONFIG, PROVIDER_RULES, effectiveProviders, effectiveArtifactTypes } from '../config/artifactRefConfig.js';
-import { validateArtifactRef } from '../services/artifactRef.js';
+import { validateArtifactRef } from '../config/artifactRef.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `current-state-conn-${STAMP}`;
@@ -42,7 +43,7 @@ let projectId: string;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function createTask(title: string, status?: string, metadata?: any): Promise<string> {
@@ -97,7 +98,7 @@ describe('recall_thread altitude:current — terminal task anchor, structural ed
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     // Completed + released, with a todo task linked ONLY by related_to.
     weakRoot = await createTask('WEAK root', 'completed', artifactMetadata());
@@ -129,7 +130,7 @@ describe('recall_thread altitude:current — terminal task anchor, structural ed
 
   async function next(anchor: string) {
     const v = validateToolArguments('recall_thread', { anchor, altitude: CURRENT });
-    const r = await routeExecutor('recall_thread', v, { connectionId: CONN });
+    const r = await routeExecutor('recall_thread', v, principalCtx(CONN));
     return r.structuredContent!.currentState.nextAction;
   }
 

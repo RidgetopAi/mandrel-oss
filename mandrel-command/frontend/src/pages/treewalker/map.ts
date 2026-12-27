@@ -23,6 +23,16 @@ export interface MapInput {
   sinceDays: number;
   /** The window's right edge (epoch ms). Passed in so the module never reads a clock. */
   now: number;
+  /**
+   * Measured width of the plot box, in px. The plotted window is stretched to fill it;
+   * absent or 0 (or narrower than the floor scale needs) → laid out at the floor scale.
+   */
+  availableWidth?: number;
+  /**
+   * Selected only: the branches passed are the one selected branch, and the window ends at its
+   * last activity plus a margin instead of at `now` (no trunk tail, no trunk head past it).
+   */
+  selectedOnly?: boolean;
 }
 
 export interface MapStation {
@@ -123,11 +133,22 @@ const labelText = (b: BranchSummary, nameMax: number) =>
 
 export function buildMap(input: MapInput, opts: MapOptions = {}): MapLayout {
   const c = { ...MAP_CONFIG, ...opts };
-  const end = input.now;
-  const start = end - input.sinceDays * DAY_MS;
-  const width = Math.max(c.minPlotPx, Math.round(input.sinceDays * c.pxPerDay) + c.padLeftPx + c.padRightPx);
+  const windowStart = input.now - input.sinceDays * DAY_MS;
+  const lasts = input.branches.map((b) => Date.parse(b.lastActiveAt)).filter((t) => Number.isFinite(t));
+  const spanOnly = !!input.selectedOnly && lasts.length > 0;
+  const end = spanOnly ? Math.min(input.now, Math.max(...lasts) + c.selectedEndMarginDays * DAY_MS) : input.now;
+  // The axis fits the branches: it starts one margin before the earliest branch's first
+  // activity (never before the served window). With no branches it is the served window.
+  const firsts = input.branches.map((b) => Date.parse(b.firstActiveAt)).filter((t) => Number.isFinite(t));
+  const fitted = firsts.length > 0;
+  const start = fitted ? Math.min(end - DAY_MS, Math.max(windowStart, Math.min(...firsts) - c.fitMarginDays * DAY_MS)) : windowStart;
+  const windowDays = (end - start) / DAY_MS;
+  const pxPerDay = fitted ? Math.max(c.pxPerDay, c.minPxPerDay) : c.pxPerDay;
+  const padRight = Math.max(c.padRightPx, c.labelRoomPx);
+  const floorWidth = Math.max(c.minPlotPx, Math.round(windowDays * pxPerDay) + c.padLeftPx + padRight);
+  const width = Math.max(floorWidth, Math.floor(input.availableWidth ?? 0));
   const plotLeft = c.padLeftPx;
-  const plotRight = width - c.padRightPx;
+  const plotRight = width - padRight;
   const span = plotRight - plotLeft;
 
   /** The one date → x function; every marker goes through it, clamped to the window. */
@@ -209,7 +230,10 @@ export function buildMap(input: MapInput, opts: MapOptions = {}): MapLayout {
   const entries = input.trunk?.entries ?? [];
   const head = entries.find((e) => e.id === input.trunk?.headId) ?? entries[0];
   const headMs = head ? Date.parse(head.createdAt) : NaN;
-  const trunkCount = input.trunk?.count ?? 0;
+  // The served count is the FULL one; once the axis is narrowed it counts the handoffs on it.
+  const trunkCount = (fitted && start > windowStart) || spanOnly
+    ? entries.filter((e) => Date.parse(e.createdAt) >= start && Date.parse(e.createdAt) <= end).length
+    : (input.trunk?.count ?? 0);
   const trunk: MapTrunk = {
     y: trunkY,
     x0: plotLeft,
@@ -219,7 +243,7 @@ export function buildMap(input: MapInput, opts: MapOptions = {}): MapLayout {
     ticks: entries
       .filter((e) => Date.parse(e.createdAt) >= start && Date.parse(e.createdAt) <= end)
       .map((e) => ({ x: xAt(Date.parse(e.createdAt)), id: e.id })),
-    head: head
+    head: head && !(spanOnly && (headMs < start || headMs > end))
       ? { x: xAt(headMs), id: head.id, label: c.youAreHereLabel, clamped: headMs < start || headMs > end }
       : null,
   };

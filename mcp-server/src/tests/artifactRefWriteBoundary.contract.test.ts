@@ -11,7 +11,7 @@
  * schema in `validationSchemas` and finding each one that accepts a `metadata` property. Every
  * discovered boundary must reject a malformed artifact reference — so a NEW metadata boundary
  * added later is covered the moment it lands, and one that opts out of the shared `baseMetadata`
- * (re-declaring a raw `z.record(z.any())`) goes RED instead of quietly becoming a hole.
+ * (re-declaring a raw `z.record(z.string(), z.any())`) goes RED instead of quietly becoming a hole.
  *
  * The discovery itself is guarded: if it ever finds fewer boundaries than the floor below, the
  * suite fails LOUD rather than passing vacuously on an empty set.
@@ -19,6 +19,7 @@
 
 import { describe, test, expect } from 'vitest';
 import { z } from 'zod';
+import { kindOf, unwrapZodType } from '../utils/zodIntrospect.js';
 import { validationSchemas } from '../middleware/validation.js';
 import { ARTIFACT_REF_CONFIG } from '../config/artifactRefConfig.js';
 
@@ -45,17 +46,10 @@ const VALID_REF = {
  */
 const KNOWN_METADATA_BOUNDARY_FLOOR = 10;
 
-/** Unwrap ZodEffects/ZodOptional layers to reach the underlying ZodObject, if any. */
+/** Unwrap pipe/optional/nullable/default layers to reach the underlying ZodObject, if any. */
 function asObjectSchema(schema: z.ZodTypeAny): z.ZodObject<any> | null {
-  let cur: any = schema;
-  for (let i = 0; i < 10 && cur; i++) {
-    const name = cur?._def?.typeName;
-    if (name === 'ZodObject') return cur as z.ZodObject<any>;
-    if (name === 'ZodEffects') cur = cur._def.schema;
-    else if (name === 'ZodOptional' || name === 'ZodNullable' || name === 'ZodDefault') cur = cur._def.innerType;
-    else return null;
-  }
-  return null;
+  const base = unwrapZodType(schema);
+  return kindOf(base) === 'object' ? (base as z.ZodObject<any>) : null;
 }
 
 /** Every tool schema that accepts a `metadata` property — discovered, never listed. */
@@ -120,7 +114,9 @@ describe('EVERY metadata boundary rejects a malformed artifact reference', () =>
     const text = issueTextFor(tool, { [KEY]: [VALID_REF] });
     // Other required fields of the tool may be missing — that is fine and expected. What must
     // NOT appear is any complaint about the artifact reference itself.
-    expect(text).not.toMatch(/artifact|ARRAY|provider|sha256|MISMATCH/i);
+    // ("must be an ARRAY" is this guard's own wording; zod 4's generic "expected array" for a missing
+    // required field is not a complaint about the reference, so bare /array/ must not match.)
+    expect(text).not.toMatch(/artifact|must be an ARRAY|provider|sha256|MISMATCH/i);
   });
 
   test.each(METADATA_BOUNDARIES)('%s leaves unrelated metadata completely alone', (tool) => {

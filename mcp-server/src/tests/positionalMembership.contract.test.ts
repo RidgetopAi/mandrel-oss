@@ -25,7 +25,7 @@
  *      structural claim needs declared intent); the explicit `parentTaskId` param on
  *      task_create is its only source.
  *
- * (Acceptance 5 — the D1 migration — lives in d1AnchorDemotion.contract.test.ts;
+ * (Acceptance 5 — the D1 anchor-edge demotion — was a one-time migration, now folded into the baseline;
  *  acceptance 8 — the 9-record reachability check — runs against a prod-seeded
  *  disposable DB, outside vitest, with per-id results in the task report.)
  *
@@ -46,13 +46,14 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
@@ -68,7 +69,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `p1pos-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 
@@ -187,7 +188,7 @@ describe('acceptance 3 — parallel agents: per-session positions never bleed', 
     const { conn: connX } = await freshCase('acc3');
     // SECOND agent: same project, DIFFERENT connection (its own session slot).
     const connY = `p1pos-conn-acc3-second-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectIds[projectIds.length - 1] }, { connectionId: connY });
+    await routeExecutor('project_switch', { project: projectIds[projectIds.length - 1] }, principalCtx(connY));
 
     const taskX = await makeTask(connX, 'agent X branch');
     const taskY = await makeTask(connX, 'agent Y branch');
@@ -250,12 +251,12 @@ describe('acceptance 4 — multi-name: naming ≠ membership; standing there = m
     // so "naming >=2 tasks demotes you" still has a guard when no deliberate stance exists.
     const { projectId } = await freshCase('acc4-trunk-unpositioned');
     const setup = `p1pos-conn-acc4-setup-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: setup });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(setup));
     const named1 = await makeTask(setup, 'named task one');
     const named2 = await makeTask(setup, 'named task two');
 
     const virgin = `p1pos-conn-acc4-virgin-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: virgin });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(virgin));
     const resp = await viaTool('context_store', {
       content: `Batch summary touching ${id8(named1)} and ${named2} in one pass`,
       type: 'completion',
@@ -309,8 +310,8 @@ describe('acceptance 4 — multi-name: naming ≠ membership; standing there = m
     for (const suffix of ['-0000-4000-8000-000000000001', '-0000-4000-8000-000000000002']) {
       expect(await edgesTo(ctxId, `${prefix}${suffix}`)).toEqual([]);
     }
-    const warnings: string[] = resp.structuredContent.context.positional.warnings;
-    expect(warnings.some((w) => w.includes(prefix) && w.includes('AMBIGUOUS'))).toBe(true);
+    const warnings: Array<{ code: string; text: string }> = resp.structuredContent.context.positional.warnings;
+    expect(warnings.some((w) => w.text.includes(prefix) && w.text.includes('AMBIGUOUS'))).toBe(true);
     // Still a member of its position (the ambiguity is about the REF, not the membership).
     expect(await edgesTo(ctxId, spine)).toHaveLength(1);
   });

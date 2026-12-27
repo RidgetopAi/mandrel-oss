@@ -44,12 +44,14 @@
 import { DECLARED_LIMBS_CONFIG } from './declaredLimbsConfig.js';
 import { THREAD_TERMINALITY_CONFIG } from './threadTerminalityConfig.js';
 import { TASK_EDGE_MINT_CONFIG } from './tagEdgeConfig.js';
+import { PUNCH_LOOP_CONFIG } from './taskStageConfig.js';
 
 export interface LiveFeatureFlags {
   declaredLimbsWriteTime: boolean;
   threadTerminality: string;
   threadTerminalitySource: string;
   taskEdgeMint: boolean;
+  punchLoop: string;
 }
 
 /**
@@ -71,5 +73,7 @@ export function liveFeatureFlags(): LiveFeatureFlags {
     // config object (the value the write path consults), so "switched off" is
     // distinguishable from "minting and erroring".
     taskEdgeMint: TASK_EDGE_MINT_CONFIG.enabled,
+    // P2c: per-instance punch-loop switch, 'on' | 'off', from the live config.
+    punchLoop: PUNCH_LOOP_CONFIG.mode,
   };
 }

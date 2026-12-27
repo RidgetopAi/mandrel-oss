@@ -38,7 +38,7 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 
 const STAMP = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 const CONN = `deadline-read-conn-${STAMP}`;

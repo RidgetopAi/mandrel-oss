@@ -41,9 +41,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { nodeModulesBin } from './helpers/nodeModulesPath.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TSX = path.resolve(HERE, '../../node_modules/.bin/tsx');
+const TSX = nodeModulesBin('tsx');
 const CHILD = path.join(HERE, 'fixtures', 'poolBounceChild.ts');
 const REPO = path.resolve(HERE, '../../..');
 const PROVISION = path.join(REPO, 'scripts', 'provision-test-db.sh');
@@ -73,10 +74,22 @@ const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), 'poolbounce-'));
  * not two. `the CI gate`'s cleanup drops this derived name too, so a crashed run cannot leak
  * it. The tests below assert, executably, that the child ran against THIS database and that its
  * applied-migration fingerprint equals the suite DB's.
+ *
+ * IN A PUNCH LANE OR WALK SANDBOX that path cannot work: the suite DB is a per-lane
+ * `ra_lane_*` name (provision-test-db.sh's ci_*-only guard rightly refuses `ra_lane_*_pb`), the lane
+ * role has no CREATEDB, and sudo is blocked. So the lane provisions this suite's DB itself — scratch
+ * role `pb` (scripts/config/scratch-db-roles.json; runtime picker `laneDbScratchRoles`) — and
+ * names it in DATABASE_NAME_SCRATCH_PB. When that is set this suite uses it AS GIVEN: no create, no
+ * drop (the lane owns its lifecycle). The lane hands it over EMPTY, and ISOLATED below requires the
+ * suite DB's migration set, so the suite runs the same `migrate.ts` provision-test-db.sh runs
+ * (idempotent). A name equal to DATABASE_NAME, or a DB that cannot be reached/migrated, FAILS LOUDLY
+ * in beforeAll — never a fallback, never a skip. When unset, the derived path above runs unchanged.
  */
 const SUITE_DB = process.env.DATABASE_NAME;
+const LANE_SCRATCH_DB = process.env.DATABASE_NAME_SCRATCH_PB || '';
 const BOUNCE_DB_SUFFIX = '_pb';
-const BOUNCE_DB = `${SUITE_DB ?? ''}${BOUNCE_DB_SUFFIX}`;
+const BOUNCE_DB = LANE_SCRATCH_DB || `${SUITE_DB ?? ''}${BOUNCE_DB_SUFFIX}`;
+const MCP_DIR = path.resolve(HERE, '../..');
 /** Filled by beforeAll from the provisioner's own `export DATABASE_*` output. */
 let bounceEnv: Record<string, string> = {};
 let suiteMigrationFingerprint: string | null = null;
@@ -149,6 +162,31 @@ function provisionBounceDb(): Record<string, string> {
   return env;
 }
 
+/** The lane's pre-provisioned bounce DB, with the ambient connection settings — migrated, never created or dropped. */
+function laneBounceDbEnv(): Record<string, string> {
+  if (LANE_SCRATCH_DB === SUITE_DB) {
+    throw new Error(
+      `DATABASE_NAME_SCRATCH_PB ('${LANE_SCRATCH_DB}') is the suite's own DATABASE_NAME — this suite terminates connections and must never run in the run DB.`,
+    );
+  }
+  const env: Record<string, string> = { DATABASE_NAME: LANE_SCRATCH_DB };
+  for (const k of ['DATABASE_HOST', 'DATABASE_PORT', 'DATABASE_USER', 'DATABASE_PASSWORD'] as const) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  const r = spawnSync(TSX, ['scripts/migrate.ts'], {
+    cwd: MCP_DIR,
+    env: { ...process.env, ...env, NODE_ENV: 'development', AIDIS_LOG_DIR: path.join(SCRATCH, 'logs'), LOG_DIR: path.join(SCRATCH, 'logs') },
+    encoding: 'utf8',
+  });
+  if (r.status !== 0) {
+    throw new Error(
+      `DATABASE_NAME_SCRATCH_PB ('${LANE_SCRATCH_DB}') could not be reached/migrated (rc=${r.status}).\n${r.stdout}\n${r.stderr}`,
+    );
+  }
+  return env;
+}
+
 interface Leg {
   code: number | null;
   stdout: string;
@@ -191,7 +229,7 @@ describe('a real datastore bounce must not kill the process', () => {
           'from it (see scripts/provision-test-db.sh --print-env for the local workflow).',
       );
     }
-    bounceEnv = provisionBounceDb();
+    bounceEnv = LANE_SCRATCH_DB ? laneBounceDbEnv() : provisionBounceDb();
     suiteMigrationFingerprint = await migrationFingerprint(process.env);
     control = await runLeg([]);
     mutated = await runLeg(['--remove-pool-error-handler']);
@@ -255,7 +293,8 @@ describe('a real datastore bounce must not kill the process', () => {
     fs.rmSync(SCRATCH, { recursive: true, force: true });
     // Drop the bounce DB + its role. the CI gate's cleanup drops the same derived name on every
     // exit path, so this is the fast path, not the only one (CLASSES.md C5 — systems fill).
-    if (SUITE_DB) {
+    // A lane's scratch DB is the lane's to drop — never this suite's.
+    if (SUITE_DB && !LANE_SCRATCH_DB) {
       spawnSync('bash', [PROVISION, BOUNCE_DB, '--drop'], { encoding: 'utf8' });
     }
   });

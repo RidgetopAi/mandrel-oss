@@ -21,6 +21,7 @@ import { AuthenticatedRequest } from '../types/auth';
 import { isValidUuid } from '../utils/uuid';
 import { ProjectAccessService } from '../services/projectAccess';
 import { TaskAttachmentService } from '../services/taskAttachment';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 type ProjectIdLookup = (id: string) => Promise<string | null>;
 
@@ -53,7 +54,7 @@ function buildAuthorizer(paramName: string, lookup: ProjectIdLookup) {
       deny(401, 'Authentication required', 'This request requires a valid token');
       return;
     }
-    if (user.role === 'admin') {
+    if (roleReachesEveryProject(user.role)) {
       next();
       return;
     }

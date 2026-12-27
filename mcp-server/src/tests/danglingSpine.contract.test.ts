@@ -50,13 +50,14 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string, actor?: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn, actor });
+  return routeExecutor(toolName, validated, principalCtx(conn, actor));
 }
 
 async function freshProject(label: string): Promise<string> {

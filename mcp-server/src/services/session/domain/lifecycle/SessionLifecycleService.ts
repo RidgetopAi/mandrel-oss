@@ -4,7 +4,10 @@
 
 import { randomUUID } from 'crypto';
 import { ActiveSessionStore, isEmptyDelta } from '../../state/index.js';
-import { SessionRepo, AnalyticsEventsRepo } from '../../infra/db/index.js';
+import { SessionRepo } from '../../infra/db/index.js';
+import { runSessionEndWrite } from '../../../sessionEndUow.js';
+import { runSessionStartWrite, type SessionStartDetails } from '../../../sessionStartUow.js';
+import type { CallContext } from '../../../../identity/callContext.js';
 import { GitFileSync } from '../../infra/git/index.js';
 import { TokenTracker, OperationTracker } from '../tracking/index.js';
 import { calculateBasicProductivity } from '../productivity/index.js';
@@ -12,10 +15,26 @@ import { resolveProjectForSession } from './projectResolution.js';
 import { resolveSession } from './resolveSession.js';
 import { logger } from '../../../../utils/logger.js';
 import { monitoring } from '../../../../utils/monitoring.js';
-import { SESSION_CONFIG } from '../../../../config/sessionConfig.js';
-import { ACTOR_ANONYMOUS, classifyActor, normalizeActor } from '../../../../config/actorRegistry.js';
+import { SESSION_CONFIG, isActorFamilyMode } from '../../../../config/sessionConfig.js';
+import { sessionConnectionKey } from './sessionConnectionKey.js';
+import { ACTOR_ANONYMOUS, classifyActor, declaredActorForDisplay, normalizeActor } from '../../../../config/actorRegistry.js';
 import type { SessionCreationReason } from '../../../../config/sessionIdentityConfig.js';
 import type { SessionData } from '../../types.js';
+import { boundProjectInForce } from '../../../effectiveProjectScope.js';
+import { connectionSwitchedProject } from '../../../connectionProjectSwitch.js';
+
+/** Actor mode keys a connection-less call by its actor alone: it never shares a RAM slot. */
+const cacheable = (connectionId: string | undefined): boolean =>
+  connectionId !== undefined || !isActorFamilyMode(SESSION_CONFIG.resolverMode);
+
+/**
+ * The project a session lookup must be confined to: a BOUND connection's project
+ * always wins; else the project this connection explicitly switched to; else null =
+ * unfiltered (a connection that never switched resumes exactly as before).
+ */
+async function sessionProjectFilter(connectionId: string | undefined): Promise<string | null> {
+  return (await boundProjectInForce())?.id ?? connectionSwitchedProject(connectionId);
+}
 
 export interface StartSessionOptions {
   projectId?: string;
@@ -42,6 +61,16 @@ export interface StartSessionOptions {
    * calling path actually knows, never a default this service invented on its behalf.
    */
   creationReason: SessionCreationReason;
+  /** The call that asked for this start: with it the writes and one op_events row commit together. Absent = no event. */
+  call?: CallContext;
+  /** How many prior sessions the caller ended (through the session_end unit) just before this start. */
+  endedPrior?: number;
+}
+
+/** What a start needs to run as one unit with its op_events row (see sessionStartUow). */
+interface StartUnitOptions {
+  call?: CallContext;
+  endedPrior?: number;
 }
 
 export const SessionLifecycleService = {
@@ -121,6 +150,8 @@ export const SessionLifecycleService = {
         connectionId: options.connectionId ?? null,
         // Phase 1: stamp the resolved actor (attribution/coverage; not yet resolution).
         actor,
+        // the actor as declared (original case) — display/links only.
+        actorDeclared: declaredActorForDisplay(options.actor, normalizedActor),
         // W3: WHY this row exists, as declared by the calling path.
         creationReason: options.creationReason,
         metadata: {
@@ -142,51 +173,21 @@ export const SessionLifecycleService = {
         }
       };
 
-      let finalSessionId: string = sessionId;
-      let created = true;
-      if (options.connectionId) {
-        ({ sessionId: finalSessionId, created } = await SessionRepo.createForConnectionLocked({
-          ...createParams,
-          connectionId: options.connectionId
-        }));
-      } else {
-        await SessionRepo.create(createParams);
-      }
+      // The create-or-resume, the details of a resumed row and the analytics row: one write (one unit with the
+      // op_events row when the call is present). A lost create race resumes the winner's row: no analytics row,
+      // and the caller's details land on it.
+      const details = { title: options.title, description: options.description, sessionGoal: options.sessionGoal, tags: options.tags };
+      const { sessionId: finalSessionId, created } = await runSessionStartWrite({
+        target: options.connectionId
+          ? { kind: 'connection', params: { ...createParams, connectionId: options.connectionId, boundProjectId: await sessionProjectFilter(options.connectionId) } }
+          : { kind: 'plain', params: createParams },
+        details,
+        detailsOnCreate: false,
+        analytics: { projectId: options.projectId, metadata: { start_time: startTime.toISOString() } },
+        endedPrior: options.endedPrior ?? 0,
+      }, options.call);
 
       if (!created) {
-        // We LOST the create race for this connection and adopted the winner's row. Reactivate
-        // it (idempotent, and the same move ensureSessionForActor makes on a resolve) so an
-        // adopted row parked 'interrupted'/'dormant' is live for the action that needed it —
-        // otherwise touchActivity (WHERE status='active') would silently no-op on it.
-        // Deliberately NO analytics 'session_start' event: no session started here, and
-        // claiming one would put a second start on a single session's timeline.
-        await SessionRepo.reactivate(finalSessionId);
-
-        // The INSERT is what would have persisted the caller's title/description/goal/tags, and
-        // the adopt SKIPS it — so without this they are silently dropped while the caller is told
-        // "✅ New session started". That is silent data loss replacing what used to be a loud
-        // duplicate-key error, which is the wrong direction. Apply them to the adopted row, the
-        // same move the actor route already makes after a resolve (session.routes.ts). Guarded so
-        // a detail-less lazy write-gate adopt (the common case) writes nothing at all.
-        //
-        // updateDetails COALESCEs, so an undefined field never wipes the winner's existing value.
-        // actor and project_id are deliberately NOT re-stamped: an adopt is a re-attach, and
-        // re-attach has never re-stamped either — the row keeps the identity it was born with.
-        if (
-          options.title !== undefined ||
-          options.description !== undefined ||
-          options.sessionGoal !== undefined ||
-          (options.tags !== undefined && options.tags.length > 0)
-        ) {
-          await SessionRepo.updateDetails(
-            finalSessionId,
-            options.title,
-            options.description,
-            options.sessionGoal,
-            options.tags
-          );
-        }
-
         ActiveSessionStore.set(finalSessionId, options.connectionId);
         logger.info(
           `🤝 Session create race on connection ${options.connectionId}: adopted existing open ` +
@@ -194,11 +195,6 @@ export const SessionLifecycleService = {
         );
         return finalSessionId;
       }
-
-      // Log analytics event
-      await AnalyticsEventsRepo.insertSessionEvent(finalSessionId, 'session_start', options.projectId, {
-        start_time: startTime.toISOString()
-      });
 
       // Set as active session for this connection
       ActiveSessionStore.set(finalSessionId, options.connectionId);
@@ -214,7 +210,7 @@ export const SessionLifecycleService = {
 
   /**
    * Sessions Foundation Phase 2b — the ACTOR-MODE resolve-or-create for the action gate.
-   * Consulted ONLY when SESSION_CONFIG.resolverMode === 'actor'; legacy/shadow keep the
+   * Consulted ONLY when isActorFamilyMode(SESSION_CONFIG.resolverMode); legacy/shadow keep the
    * untouched connection-keyed ensureActiveSession path (byte-identical to pre-2b).
    *
    * Shape (the auditor review, all four fixes load-bearing):
@@ -243,17 +239,32 @@ export const SessionLifecycleService = {
      * rewrite history).
      */
     creationReason: SessionCreationReason;
-  }): Promise<string> {
+    /** The caller's title/goal/…, written to the resolved or created row in the same write. */
+    details?: SessionStartDetails;
+  } & StartUnitOptions): Promise<string> {
     // D1: anonymous normalization BEFORE the resolver.
     const actor = normalizeActor(options.actor) ?? ACTOR_ANONYMOUS;
 
     // The ONE resolver — explicit id → actor's pin → actor's newest open. No global fallback.
-    const resolved = await resolveSession(actor, options.explicitSessionId);
+    // Mode 'connection': key by the DECLARED X-Connection-ID only (never `connectionId`, which a
+    // transport fills in for a header-less client). See sessionConnectionKey.ts.
+    const connectionKey = sessionConnectionKey();
+    // a connection BOUND to project P (X-Mandrel-Project) resumes only an open
+    // session in P. Unbound → null → no project filter, resume exactly as before.
+    const boundProjectId = await sessionProjectFilter(options.connectionId);
+    const resolved = await resolveSession(actor, options.explicitSessionId, undefined, connectionKey, boundProjectId);
 
     if (resolved.sessionId) {
-      // D2: reactivate (idempotent) + cache for this connection before using it.
-      await SessionRepo.reactivate(resolved.sessionId);
-      ActiveSessionStore.set(resolved.sessionId, options.connectionId);
+      // D2: reactivate (idempotent) + cache for this connection before using it. The reactivation and the caller's
+      // details are one write: one unit with the op_events row when the call is present.
+      await runSessionStartWrite({
+        target: { kind: 'resolved', sessionId: resolved.sessionId },
+        details: options.details,
+        detailsOnCreate: true,
+        analytics: { projectId: null, metadata: {} },
+        endedPrior: options.endedPrior ?? 0,
+      }, options.call);
+      if (cacheable(options.connectionId)) ActiveSessionStore.set(resolved.sessionId, options.connectionId);
       logger.info(
         `🎯 actor-mode resolve: actor '${actor}' → session ${resolved.sessionId.substring(0, 8)}... ` +
           `(${resolved.source}); reactivated + cached${options.connectionId ? ` (connection: ${options.connectionId})` : ''}.`
@@ -266,7 +277,11 @@ export const SessionLifecycleService = {
       actor,
       options.connectionId,
       options.projectId,
-      options.creationReason
+      options.creationReason,
+      connectionKey,
+      declaredActorForDisplay(options.actor, normalizeActor(options.actor)),
+      boundProjectId,
+      options
     );
   },
 
@@ -287,7 +302,11 @@ export const SessionLifecycleService = {
     actor: string,
     connectionId: string | undefined,
     projectId: string | undefined,
-    creationReason: SessionCreationReason
+    creationReason: SessionCreationReason,
+    connectionKey?: string,
+    actorDeclared?: string | null,
+    boundProjectId?: string | null,
+    unit?: StartUnitOptions & { details?: SessionStartDetails }
   ): Promise<string> {
     const sessionId = randomUUID();
     const startTime = new Date();
@@ -301,17 +320,19 @@ export const SessionLifecycleService = {
     const finalSessionType = 'AI Model';
     const sameUtcDayOnly = classifyActor(actor) === 'automation';
 
-    const { sessionId: finalId, created } = await SessionRepo.createForActorLocked({
+    const actorParams = {
       sessionId,
       projectId: resolvedProjectId,
       sessionType: finalSessionType,
       startTime,
       activeBranch: gitInfo.branch,
       workingCommitSha: gitInfo.commitSha,
-      // connection_id is forced NULL inside createForActorLocked; the minting connection is
-      // preserved as telemetry only.
+      // connection_id is NULL inside createForActorLocked unless mode 'connection' passes a
+      // connectionKey; the minting connection is always preserved as telemetry.
       createdViaConnection: connectionId ?? null,
       actor,
+      // the actor as declared (original case) — display/links only.
+      actorDeclared: actorDeclared ?? null,
       // W3: WHY this row exists, as declared by the calling path.
       creationReason,
       metadata: {
@@ -322,19 +343,30 @@ export const SessionLifecycleService = {
         actor,
         actor_kind: classifyActor(actor),
         actor_is_anonymous: actor === ACTOR_ANONYMOUS,
-        resolver_mode: 'actor',
+        resolver_mode: SESSION_CONFIG.resolverMode,
         created_via_connection: connectionId ?? null,
         git_branch: gitInfo.branch,
         git_start_commit: gitInfo.commitSha,
       },
       sameUtcDayOnly,
-    });
+      connectionKey,
+      boundProjectId,
+    };
+
+    // The create-or-resume and the caller's details, then (for a created row) the analytics row: one write, in one
+    // unit with the op_events row when the call is present.
+    const { sessionId: finalId, created } = await runSessionStartWrite({
+      target: { kind: 'actor', params: actorParams },
+      details: unit?.details,
+      detailsOnCreate: true,
+      analytics: { projectId: resolvedProjectId ?? undefined, metadata: { start_time: startTime.toISOString(), resolver_mode: SESSION_CONFIG.resolverMode } },
+      endedPrior: unit?.endedPrior ?? 0,
+    }, unit?.call);
 
     // Lost the advisory-lock race: a concurrent same-actor create already won. Adopt its
-    // session (reactivate + cache) instead of the id we generated (which was never inserted).
+    // session (cache) instead of the id we generated (which was never inserted); the write reactivated it.
     if (!created) {
-      await SessionRepo.reactivate(finalId);
-      ActiveSessionStore.set(finalId, connectionId);
+      if (cacheable(connectionId)) ActiveSessionStore.set(finalId, connectionId);
       logger.info(
         `🎯 actor-mode create: actor '${actor}' adopted concurrently-created session ` +
           `${finalId.substring(0, 8)}... (advisory-lock double-check); no duplicate minted.`
@@ -342,12 +374,7 @@ export const SessionLifecycleService = {
       return finalId;
     }
 
-    // We inserted the row. Emit the analytics event + coverage counter, cache it, and return.
-    await AnalyticsEventsRepo.insertSessionEvent(sessionId, 'session_start', resolvedProjectId ?? undefined, {
-      start_time: startTime.toISOString(),
-      resolver_mode: 'actor',
-    });
-
+    // We inserted the row (and its analytics row). Emit the coverage counter, cache it, and return.
     if (actor === ACTOR_ANONYMOUS) {
       monitoring.incrementCounter('sessions_created_anonymous_actor', {
         connection_id: connectionId ?? 'none',
@@ -356,7 +383,7 @@ export const SessionLifecycleService = {
       monitoring.incrementCounter('sessions_created_with_actor', { actor_kind: classifyActor(actor) });
     }
 
-    ActiveSessionStore.set(sessionId, connectionId);
+    if (cacheable(connectionId)) ActiveSessionStore.set(sessionId, connectionId);
     logger.info(
       `✅ actor-mode session created: ${sessionId.substring(0, 8)}... actor '${actor}' ` +
         `(connection_id NULL; created_via_connection=${connectionId ?? 'none'}).`
@@ -367,7 +394,7 @@ export const SessionLifecycleService = {
   /**
    * End an active session and calculate final metrics
    */
-  async endSession(sessionId: string): Promise<SessionData> {
+  async endSession(sessionId: string, call?: CallContext): Promise<SessionData> {
     try {
       const endTime = new Date();
 
@@ -512,30 +539,26 @@ export const SessionLifecycleService = {
 
       // STEP 3 — terminalize. `finish` writes status/ended_at/summary/metadata ONLY;
       // it does not touch a counter column.
-      await SessionRepo.finish({
-        sessionId,
-        endTime,
-        durationMs,
-        finalCounts,
-        operationsCount: sessionData.operations_count,
-        productivityScore
-      });
-
-      await SessionRepo.updateProductivityScore(sessionId, productivityScore);
-
-      // Log analytics event
-      await AnalyticsEventsRepo.insertSessionEvent(sessionId, 'session_end', sessionData.project_id, {
-        end_time: endTime.toISOString(),
-        contexts_created: finalCounts.contexts_created,
-        decisions_created: finalCounts.decisions_created,
-        tasks_created: finalCounts.tasks_created,
-        tasks_completed: finalCounts.tasks_completed,
-        operations_count: sessionData.operations_count,
-        productivity_score: productivityScore,
-        input_tokens: finalCounts.input_tokens,
-        output_tokens: finalCounts.output_tokens,
-        total_tokens: finalCounts.total_tokens
-      }, durationMs);
+      // Terminalize: the finish, the score and the analytics row (with one op_events row when the call carries a
+      // CallContext) commit together. Everything above ran before the unit.
+      const successStatus = sessionData.operations_count > 0 ? 'completed' : 'abandoned';
+      await runSessionEndWrite({
+        finish: { sessionId, endTime, durationMs, finalCounts, operationsCount: sessionData.operations_count, productivityScore },
+        projectId: sessionData.project_id ?? null,
+        analytics: {
+          end_time: endTime.toISOString(),
+          contexts_created: finalCounts.contexts_created,
+          decisions_created: finalCounts.decisions_created,
+          tasks_created: finalCounts.tasks_created,
+          tasks_completed: finalCounts.tasks_completed,
+          operations_count: sessionData.operations_count,
+          productivity_score: productivityScore,
+          input_tokens: finalCounts.input_tokens,
+          output_tokens: finalCounts.output_tokens,
+          total_tokens: finalCounts.total_tokens
+        },
+        successStatus
+      }, call);
 
       // Clear remaining in-memory state. The token/activity stores were already
       // emptied by the STEP 0 `consume()` — re-clearing them here would be harmless but
@@ -546,7 +569,7 @@ export const SessionLifecycleService = {
         ...sessionData,
         end_time: endTime,
         duration_ms: durationMs,
-        success_status: sessionData.operations_count > 0 ? 'completed' : 'abandoned',
+        success_status: successStatus,
         contexts_created: finalCounts.contexts_created,
         // `SessionRepo.getSessionData` hard-codes `decisions_created: 0 // Filled by
         // caller` and the caller never filled it, so the decisions term of the
@@ -612,9 +635,14 @@ export const SessionLifecycleService = {
       // validate with existsActive() (ended_at NULL AND status active|interrupted). On
       // a miss we evict the stale entry and fall through to re-attach/mint a real,
       // live session.
-      const memorySession = ActiveSessionStore.get(connectionId);
+      // a bound connection only keeps a cached/re-attached session that lives in
+      // its bound project; unbound → null → no project filter, as before.
+      const boundProjectId = await sessionProjectFilter(connectionId);
+      const memorySession = cacheable(connectionId) ? ActiveSessionStore.get(connectionId) : null;
       if (memorySession) {
-        const stillOpen = await SessionRepo.existsActive(memorySession);
+        const stillOpen = await (boundProjectId
+          ? SessionRepo.existsActive(memorySession, boundProjectId)
+          : SessionRepo.existsActive(memorySession));
         if (stillOpen) {
           return memorySession;
         }
@@ -634,12 +662,18 @@ export const SessionLifecycleService = {
       // miss returns null (the action gate creates lazily; a read caller reports "none"). This
       // branch is INERT unless resolverMode === 'actor', so legacy/shadow fall straight through
       // to the unchanged findReattachable path below.
-      if (SESSION_CONFIG.resolverMode === 'actor') {
+      if (isActorFamilyMode(SESSION_CONFIG.resolverMode)) {
         const actor = normalizeActor(opts.actor) ?? ACTOR_ANONYMOUS;
-        const resolved = await resolveSession(actor, undefined);
+        const resolved = await resolveSession(
+          actor,
+          undefined,
+          undefined,
+          sessionConnectionKey(),
+          boundProjectId
+        );
         if (resolved.sessionId) {
           await SessionRepo.reactivate(resolved.sessionId);
-          ActiveSessionStore.set(resolved.sessionId, connectionId);
+          if (cacheable(connectionId)) ActiveSessionStore.set(resolved.sessionId, connectionId);
           logger.info(
             `🎯 actor-mode getActiveSession: actor '${actor}' → session ` +
               `${resolved.sessionId.substring(0, 8)}... (${resolved.source}); reactivated + cached.`
@@ -659,7 +693,8 @@ export const SessionLifecycleService = {
       if (connectionId) {
         const reattachId = await SessionRepo.findReattachable(
           connectionId,
-          SESSION_CONFIG.reattachWindowSec
+          SESSION_CONFIG.reattachWindowSec,
+          boundProjectId
         );
         if (reattachId) {
           await SessionRepo.reactivate(reattachId);
@@ -678,12 +713,8 @@ export const SessionLifecycleService = {
       if (opts.allowGlobalFallback) {
         const dbSession = await SessionRepo.getLastActive();
         if (dbSession) {
-          // D1 fix (Phase 0, the auditor review): a READ path must NEVER write targeting
-          // state. Previously we cached this global-fallback hit via
-          // ActiveSessionStore.set(dbSession, connectionId) — with a connection-less
-          // reader that lands under the shared 'default' key, polluting the bucket so a
-          // later scoped, connection-less caller could adopt this arbitrary session for
-          // a WRITE. Return it for this read only; nothing is cached.
+          // A READ path must NEVER write targeting state: a connection-less reader would cache
+          // this hit under the shared 'default' key. Return it for this read only.
           return dbSession;
         }
       }
@@ -744,7 +775,7 @@ export const SessionLifecycleService = {
    */
   async markAllInterrupted(): Promise<number> {
     try {
-      const actorMode = SESSION_CONFIG.resolverMode === 'actor';
+      const actorMode = isActorFamilyMode(SESSION_CONFIG.resolverMode);
       const connIds = actorMode
         ? await SessionRepo.markDormant()
         : await SessionRepo.markInterrupted();

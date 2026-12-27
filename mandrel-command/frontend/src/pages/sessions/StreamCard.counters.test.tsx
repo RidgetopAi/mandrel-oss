@@ -46,7 +46,6 @@ vi.mock('./hooks', async () => {
   return {
     ...actual,
     useSessionDetail: (...args: unknown[]) => mockDetail(...args),
-    useEndSession: () => ({ mutate: vi.fn(), isPending: false, error: null, reset: vi.fn() }),
   };
 });
 vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
@@ -99,7 +98,7 @@ const POISONED_ROW: SessionListRow = {
  */
 function render(row: SessionListRow) {
   act(() => {
-    root.render(<StreamCard row={row} onEdit={() => {}} />);
+    root.render(<StreamCard row={row} />);
   });
   return (container.textContent ?? '').replace(/\s+/g, '');
 }

@@ -21,6 +21,11 @@ export const sessionSchemas = {
           duration_minutes: { type: 'string', description: 'Decimal string of duration in minutes' },
           last_activity_at: { type: 'string', format: 'date-time' },
           last_context_at: { type: 'string', format: 'date-time' },
+          last_heartbeat_at: { type: 'string', format: 'date-time', nullable: true, description: 'Owner proof-of-life (session heartbeat); null = never heartbeated. Not content activity.' },
+          last_explicit_heartbeat_at: { type: 'string', format: 'date-time', nullable: true, description: 'Latest EXPLICIT session heartbeat call (a daemon\'s promise). Connection-presence beats do not set it. null = never explicit; such a session is never LOST.' },
+          expect_next_within_sec: { type: 'integer', nullable: true, description: 'Cadence declared by the latest explicit heartbeat (seconds until the next beat is due). LOST fires only after this + grace; null = declared nothing (plain lostAfterSec rule).' },
+          creation_reason: { type: 'string', nullable: true, enum: ['explicit', 'automatic-write', 'reconnect', 'connect'], description: 'Why the session row exists. connect = minted when a client connected (MCP initialize with X-Actor-ID); null = not recorded' },
+          liveness: { type: 'string', enum: ['live', 'quiet', 'lost', 'dormant', 'ended'], description: 'Derived by config/sessionLiveness.ts from heartbeat + activity' },
           status: { type: 'string', description: 'Session status indicator' },
           session_type: { type: 'string' },
           agent_type: { type: 'string', description: 'Type of AI agent' },
@@ -32,6 +37,13 @@ export const sessionSchemas = {
               'The stable principal that owns the session — the "who" dimension ' +
               '(operator, coordinator, builder-<id8>, tick, deploy-smoke, anonymous…). ' +
               'Null for pre-actor / header-less sessions. Attribution, not an authz boundary.'
+          },
+          actor_declared: {
+            type: 'string',
+            nullable: true,
+            description:
+              'The actor as the client declared it (original case, migration 119) — display/link only; ' +
+              'identity is `actor`. Null = not recorded or identical to `actor`.'
           },
           lines_added: { type: 'integer' },
           lines_deleted: { type: 'integer' },
@@ -61,22 +73,6 @@ export const sessionSchemas = {
         }
       }
     ]
-  },
-
-  UpdateSession: {
-    type: 'object',
-    properties: {
-      title: {
-        type: 'string',
-        maxLength: 255,
-        description: 'Session title'
-      },
-      description: {
-        type: 'string',
-        maxLength: 2000,
-        description: 'Session description'
-      }
-    }
   },
 
   SessionStats: {

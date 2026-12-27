@@ -39,7 +39,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { mintEdge, findBackwardsEdges } from '../services/links.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
@@ -156,30 +156,28 @@ describe('edge chronology — a supersession may never point backwards in time',
   );
 
   /**
-   * THE ORIGINAL DEFECT'S OWN PATH. `decision_update` mirrors `superseded_by` into a
-   * `supersedes` edge. The mirror mints `thisDecision --supersedes--> target`, so naming an
-   * OLDER decision as the superseder of a NEWER one is the backwards case, and it is the
-   * shape of the one such row that exists on prod.
+   * THE ORIGINAL DEFECT'S OWN PATH. `decision_update(D, supersededBy: X)` says X replaces D,
+   * so the edge runs X -> D and X must be the LATER decision. Naming an OLDER decision as the
+   * replacement of a NEWER one is the backwards case: the whole call is refused, so no edge
+   * AND no pointer is written.
    */
-  test('the decision `superseded_by` mirror mints NO backwards supersedes edge', async () => {
+  test('decision_update supersededBy: a backwards replacement is refused whole, a forward one mints', async () => {
     const { projectId, conn } = await freshCase('decision-mirror');
     const older = await seedDecision(projectId, `chrono older decision ${STAMP}`, 10);
     const newer = await seedDecision(projectId, `chrono newer decision ${STAMP}`, 1);
 
-    // BACKWARDS: the OLDER decision claims to be superseded by... a record that predates it
-    // is impossible, so state it the wrong way round — older is updated to point at newer,
-    // which mints older --supersedes--> newer.
-    const bad = await viaTool('decision_update', { decisionId: id8(older), supersededBy: id8(newer) }, conn);
-    // The UPDATE itself still succeeds — the column write is the writer's stated intent and
-    // is not this guard's business. Only the derived EDGE is refused.
-    expect(bad.isError).not.toBe(true);
-    expect(await edgeCount(older, newer, 'supersedes'), 'no backwards mirror edge').toBe(0);
+    // BACKWARDS: the NEWER decision claims to be replaced by the OLDER one.
+    const bad = await viaTool('decision_update', { decisionId: id8(newer), supersededBy: id8(older) }, conn);
+    expect(bad.isError).toBe(true);
+    expect(await edgeCount(older, newer, 'supersedes'), 'no backwards edge').toBe(0);
+    const row = (await db.query('SELECT superseded_by, status FROM technical_decisions WHERE id = $1', [newer])).rows[0];
+    expect(row.superseded_by).toBeNull();
+    expect(row.status).toBe('active');
 
-    // FORWARD CONTROL on the same pair: the newer decision superseded by nothing newer, so
-    // instead assert the mirror DOES mint when the direction is right.
-    const good = await viaTool('decision_update', { decisionId: id8(newer), supersededBy: id8(older) }, conn);
+    // FORWARD: the OLDER decision replaced by the NEWER one.
+    const good = await viaTool('decision_update', { decisionId: id8(older), supersededBy: id8(newer) }, conn);
     expect(good.isError).not.toBe(true);
-    expect(await edgeCount(newer, older, 'supersedes'), 'the forward mirror edge mints').toBe(1);
+    expect(await edgeCount(newer, older, 'supersedes'), 'the forward edge mints').toBe(1);
   });
 
   /**

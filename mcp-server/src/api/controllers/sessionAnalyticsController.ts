@@ -7,10 +7,11 @@
 import { Request, Response } from 'express';
 import { SessionManagementHandler } from '../../handlers/sessionAnalytics.js';
 import { SessionTracker } from '../../services/session/SessionTracker.js';
-import { db } from '../../config/database.js';
+import { SessionSummaryRepo } from '../../services/session/infra/db/index.js';
 import { formatSessionsList, formatSessionStats, formatSessionComparison } from '../../utils/sessionFormatters.js';
 import { logger } from '../../utils/logger.js';
 import { isValidUuid } from '../../utils/uuid.js';
+import type { SessionActivity } from '../../types/session.js';
 
 /**
  * Format-check a session id at the REST boundary. Returns true and writes a
@@ -50,53 +51,23 @@ function asStr(value: unknown): string {
  * Session Analytics Controller
  * Provides REST API endpoints for session tracking and analytics
  */
+/** One activity row in the structured read model. Loop-written rows carry the link fields. */
+export function toActivityItem(row: SessionActivity) {
+  const d = (row.activity_data ?? {}) as Record<string, unknown>;
+  return {
+    id: row.id,
+    kind: row.activity_type,
+    occurredAt: new Date(row.occurred_at).toISOString(),
+    detail: typeof d.detail === 'string' ? d.detail : null,
+    taskId: typeof d.taskId === 'string' ? d.taskId : null,
+    onBehalfOf: typeof d.onBehalfOf === 'string' ? d.onBehalfOf : null,
+    recordedBy: typeof d.recordedBy === 'string' ? d.recordedBy : null,
+    toSessionId: row.to_session_id ?? null,
+    source: typeof d.source === 'string' ? d.source : null,
+  };
+}
+
 export class SessionAnalyticsController {
-  /**
-   * Record a session activity
-   * POST /api/v2/sessions/:sessionId/activities
-   */
-  async recordActivity(req: Request, res: Response): Promise<void> {
-    try {
-      const sessionId = asStr(req.params.sessionId);
-      if (rejectInvalidSessionId(res, sessionId)) return;
-      const { activityType, activityData } = req.body;
-
-      if (!sessionId || !activityType) {
-        res.status(400).json({
-          success: false,
-          error: 'sessionId and activityType are required'
-        });
-        return;
-      }
-
-      const result = await SessionManagementHandler.recordSessionActivity(
-        sessionId,
-        activityType,
-        activityData || {}
-      );
-
-      // Extract text from MCP response format
-      const textContent = result.content[0].text;
-
-      res.json({
-        success: true,
-        data: {
-          sessionId,
-          activityType,
-          activityData,
-          message: textContent
-        }
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to record activity', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
   /**
    * Get session activities
    * GET /api/v2/sessions/:sessionId/activities?type=&limit=
@@ -125,67 +96,24 @@ export class SessionAnalyticsController {
       // Extract text from MCP response format
       const textContent = result.content[0].text;
 
+      // Structured read model: the same rows, with the loop-written link fields
+      // (kind, detail, taskId, onBehalfOf, recordedBy, toSessionId) so the UI can render
+      // "<- assigned by picker" without parsing the text blob. ADDITIVE: `activities` (text) is
+      // unchanged for existing consumers.
+      const rows = await SessionTracker.getSessionActivities(sessionId, activityType, limit);
+      const items = rows.map(toActivityItem);
+
       res.json({
         success: true,
         data: {
           sessionId,
-          activities: textContent
+          activities: textContent,
+          items
         }
       });
     } catch (error) {
       const err = error as Error;
       logger.error('Failed to get activities', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
-  /**
-   * Record file edit
-   * POST /api/v2/sessions/:sessionId/files
-   */
-  async recordFileEdit(req: Request, res: Response): Promise<void> {
-    try {
-      const sessionId = asStr(req.params.sessionId);
-      if (rejectInvalidSessionId(res, sessionId)) return;
-      const { filePath, linesAdded, linesDeleted, source } = req.body;
-
-      if (!sessionId || !filePath || isNaN(Number(linesAdded)) || isNaN(Number(linesDeleted))) {
-        res.status(400).json({
-          success: false,
-          error: 'sessionId, filePath, linesAdded, and linesDeleted are required'
-        });
-        return;
-      }
-
-      const result = await SessionManagementHandler.recordFileEdit(
-        sessionId,
-        filePath,
-        Number(linesAdded),
-        Number(linesDeleted),
-        (source || 'tool') as 'tool' | 'git' | 'manual'
-      );
-
-      // Extract text from MCP response format
-      const textContent = result.content[0].text;
-
-      res.json({
-        success: true,
-        data: {
-          sessionId,
-          filePath,
-          linesAdded: Number(linesAdded),
-          linesDeleted: Number(linesDeleted),
-          netChange: Number(linesAdded) - Number(linesDeleted),
-          source: source || 'tool',
-          message: textContent
-        }
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to record file edit', err);
       res.status(500).json({
         success: false,
         error: err.message || 'Unknown error'
@@ -243,50 +171,6 @@ export class SessionAnalyticsController {
   }
 
   /**
-   * Calculate productivity score
-   * POST /api/v2/sessions/:sessionId/productivity
-   */
-  async calculateProductivity(req: Request, res: Response): Promise<void> {
-    try {
-      const sessionId = asStr(req.params.sessionId);
-      if (rejectInvalidSessionId(res, sessionId)) return;
-      const { configName } = req.body;
-
-      if (!sessionId) {
-        res.status(400).json({
-          success: false,
-          error: 'sessionId is required'
-        });
-        return;
-      }
-
-      const result = await SessionManagementHandler.calculateSessionProductivity(
-        sessionId,
-        configName || 'default'
-      );
-
-      // Extract text from MCP response format
-      const textContent = result.content[0].text;
-
-      res.json({
-        success: true,
-        data: {
-          sessionId,
-          configName: configName || 'default',
-          message: textContent
-        }
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to calculate productivity', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
-  /**
    * List sessions with filters
    * GET /api/v2/sessions?projectId=&dateFrom=&dateTo=...
    */
@@ -313,106 +197,25 @@ export class SessionAnalyticsController {
         parsedTags = typeof tags === 'string' ? tags.split(',') : (tags as string[]);
       }
 
-      // Build WHERE clauses dynamically
-      const whereConditions: string[] = [];
-      const queryParams: any[] = [];
-      let paramIndex = 1;
-
-      if (projectId) {
-        whereConditions.push(`s.project_id = $${paramIndex++}`);
-        queryParams.push(projectId);
-      }
-
-      if (dateFrom) {
-        whereConditions.push(`s.started_at >= $${paramIndex++}`);
-        queryParams.push(dateFrom);
-      }
-
-      if (dateTo) {
-        whereConditions.push(`s.started_at <= $${paramIndex++}`);
-        queryParams.push(dateTo);
-      }
-
-      if (parsedTags && parsedTags.length > 0) {
-        whereConditions.push(`s.tags && $${paramIndex++}::text[]`);
-        queryParams.push(parsedTags);
-      }
-
-      if (status && status !== 'all') {
-        whereConditions.push(`s.status = $${paramIndex++}`);
-        queryParams.push(status);
-      }
-
-      if (agentType) {
-        whereConditions.push(`s.agent_type = $${paramIndex++}`);
-        queryParams.push(agentType);
-      }
-
-      const hasGoalString = String(hasGoal);
-      if (hasGoalString === 'true' || hasGoalString === 'TRUE') {
-        whereConditions.push(`s.session_goal IS NOT NULL`);
-      } else if (hasGoalString === 'false' || hasGoalString === 'FALSE') {
-        whereConditions.push(`s.session_goal IS NULL`);
-      }
-
-      if (minProductivity !== undefined) {
-        whereConditions.push(`s.productivity_score >= $${paramIndex++}`);
-        queryParams.push(Number(minProductivity));
-      }
-
-      const whereClause = whereConditions.length > 0
-        ? 'WHERE ' + whereConditions.join(' AND ')
-        : '';
-
-      // Validate sortBy
-      const validSortFields = ['started_at', 'duration', 'productivity', 'loc'];
-      const safeSortBy = validSortFields.includes(sortBy as string) ? sortBy : 'started_at';
-      const safeSortOrder = sortOrder === 'asc' ? 'ASC' : 'DESC';
-
-      // Build ORDER BY clause.
-      //
-      // TOTAL ORDER: every key below is non-unique — duration, productivity
-      // and lines_net tie constantly (whole blocks of NULL/0), and this query is LIMIT/OFFSET
-      // paged just below, so a partial order lets a page boundary repeat one session and drop
-      // another. `s.id` is the PK: unique, stable under edits, already indexed. It is appended
-      // to every branch rather than to one, because a tiebreaker that covers some sort modes
-      // is a tiebreaker that fails on whichever mode the caller actually picked.
-      const TIEBREAK = 's.id DESC';
-      let orderByClause = '';
-      if (safeSortBy === 'started_at') {
-        orderByClause = `ORDER BY s.started_at ${safeSortOrder}, ${TIEBREAK}`;
-      } else if (safeSortBy === 'duration') {
-        orderByClause = `ORDER BY s.duration_minutes ${safeSortOrder}, ${TIEBREAK}`;
-      } else if (safeSortBy === 'productivity') {
-        orderByClause = `ORDER BY s.productivity_score ${safeSortOrder} NULLS LAST, ${TIEBREAK}`;
-      } else if (safeSortBy === 'loc') {
-        orderByClause = `ORDER BY s.lines_net ${safeSortOrder} NULLS LAST, ${TIEBREAK}`;
-      }
-
-      // Main query
-      const query = `
-        SELECT * FROM v_session_summaries s
-        ${whereClause}
-        ${orderByClause}
-        LIMIT $${paramIndex++} OFFSET $${paramIndex++}
-      `;
-
-      queryParams.push(Number(limit), Number(offset));
-
-      const result = await db.query(query, queryParams);
-
-      // Get total count
-      const countQuery = `
-        SELECT COUNT(*) as count FROM v_session_summaries s
-        ${whereClause}
-      `;
-
-      const countResult = await db.query(countQuery, queryParams.slice(0, -2));
-      const totalCount = parseInt(countResult.rows[0].count);
+      const { rows, totalCount: rawCount } = await SessionSummaryRepo.listSessionSummaries({
+        projectId,
+        dateFrom,
+        dateTo,
+        tags: parsedTags,
+        status,
+        agentType,
+        hasGoal,
+        minProductivity: minProductivity !== undefined ? Number(minProductivity) : undefined,
+        sortBy,
+        sortOrder,
+        limit: Number(limit),
+        offset: Number(offset)
+      });
+      const totalCount = parseInt(rawCount);
 
       // Format output
       const formattedOutput = formatSessionsList(
-        result.rows,
+        rows,
         totalCount,
         {
           projectId,
@@ -433,7 +236,7 @@ export class SessionAnalyticsController {
       res.json({
         success: true,
         data: {
-          sessions: result.rows,
+          sessions: rows,
           totalCount,
           limit: Number(limit),
           offset: Number(offset),
@@ -467,23 +270,15 @@ export class SessionAnalyticsController {
         return;
       }
 
-      // Query session from v_session_summaries view
-      const query = `
-        SELECT * FROM v_session_summaries
-        WHERE id = $1
-      `;
+      const session = await SessionSummaryRepo.readSessionSummary(sessionId);
 
-      const result = await db.query(query, [sessionId]);
-
-      if (result.rows.length === 0) {
+      if (!session) {
         res.status(404).json({
           success: false,
           error: 'Session not found'
         });
         return;
       }
-
-      const session = result.rows[0];
 
       res.json({
         success: true,
@@ -548,65 +343,6 @@ export class SessionAnalyticsController {
   }
 
   /**
-   * Sync files from git for a session (manual trigger)
-   * POST /api/v2/sessions/:sessionId/sync-files
-   */
-  async syncFiles(req: Request, res: Response): Promise<void> {
-    try {
-      const sessionId = asStr(req.params.sessionId);
-      if (rejectInvalidSessionId(res, sessionId)) return;
-
-      if (!sessionId) {
-        res.status(400).json({
-          success: false,
-          error: 'sessionId is required'
-        });
-        return;
-      }
-
-      logger.info('Manual file sync triggered', {
-        component: 'SessionAnalyticsController',
-        operation: 'syncFiles',
-        metadata: { sessionId }
-      });
-
-      const result = await SessionTracker.syncFilesFromGit(sessionId);
-
-      if (result.error) {
-        res.status(500).json({
-          success: false,
-          error: result.error,
-          data: {
-            filesProcessed: result.filesProcessed,
-            totalLinesAdded: result.totalLinesAdded,
-            totalLinesDeleted: result.totalLinesDeleted
-          }
-        });
-        return;
-      }
-
-      res.json({
-        success: true,
-        data: {
-          sessionId,
-          filesProcessed: result.filesProcessed,
-          totalLinesAdded: result.totalLinesAdded,
-          totalLinesDeleted: result.totalLinesDeleted,
-          netChange: result.totalLinesAdded - result.totalLinesDeleted,
-          message: `Synced ${result.filesProcessed} files from git (+${result.totalLinesAdded}/-${result.totalLinesDeleted} lines)`
-        }
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to sync files', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
-  /**
    * Compare two sessions
    * GET /api/v2/sessions/compare?sessionId1=&sessionId2=
    */
@@ -635,12 +371,9 @@ export class SessionAnalyticsController {
       }
 
       // Fetch both sessions
-      const result = await db.query(`
-        SELECT * FROM v_session_summaries
-        WHERE id IN ($1, $2)
-      `, [sessionId1, sessionId2]);
+      const rows = await SessionSummaryRepo.readSessionSummaryPair(sessionId1, sessionId2);
 
-      if (result.rows.length !== 2) {
+      if (rows.length !== 2) {
         res.status(404).json({
           success: false,
           error: `One or both sessions not found. Session 1: ${sessionId1}, Session 2: ${sessionId2}`
@@ -649,8 +382,8 @@ export class SessionAnalyticsController {
       }
 
       // Find which is which
-      const session1 = result.rows.find((r: any) => r.id === sessionId1);
-      const session2 = result.rows.find((r: any) => r.id === sessionId2);
+      const session1 = rows.find((r: any) => r.id === sessionId1);
+      const session2 = rows.find((r: any) => r.id === sessionId2);
 
       if (!session1 || !session2) {
         res.status(404).json({
@@ -674,115 +407,6 @@ export class SessionAnalyticsController {
     } catch (error) {
       const err = error as Error;
       logger.error('Failed to compare sessions', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
-  /**
-   * Start a new session
-   * POST /api/v2/sessions/start
-   */
-  async startSession(req: Request, res: Response): Promise<void> {
-    try {
-      const { projectId, title, description, sessionGoal, tags, aiModel, sessionType } = req.body;
-
-      logger.info(`Starting new session for project: ${projectId || 'auto-detect'}`);
-
-      // Normalize ai_model at the write boundary (the auditor review C4): trim/lowercase/
-      // hyphenate so 'amp smart' and 'amp-smart' can never diverge in the data again.
-      const { normalizeAiModel } = await import('../../config/aiModels.js');
-      const normalizedAiModel = normalizeAiModel(aiModel);
-
-      // Sessions Foundation Phase 1: derive the ACTOR to stamp. On an AUTHED surface the
-      // authenticated principal is authoritative and a client cannot REPLACE it — it may only
-      // REFINE it (by default the principal overrides the
-      // declared header; with composites enabled it SCOPES the declared handle into
-      // `<principal>/<handle>`). deriveActor owns that rule — do not restate it here. This
-      // mcp-server REST sessions mount is NOT currently fronted by
-      // auth, so `oauthSubject` is normally absent here and the declared X-Actor-ID header is
-      // used (attribution, not authz, on the single-tenant container); if this mount is later
-      // placed behind dualBearerAuth the auth-derive branch activates automatically. Absent
-      // both → the lifecycle service stamps the flagged `anonymous` actor + counter.
-      const { deriveActor } = await import('../../config/actorRegistry.js');
-      const authSub = (req as { oauthSubject?: { sub?: string } }).oauthSubject?.sub;
-      const actor = deriveActor(authSub, req.header('X-Actor-ID'));
-
-      const { SessionAnalyticsHandler } = await import('../../handlers/sessionAnalytics.js');
-      const result = await SessionAnalyticsHandler.startSession(
-        projectId,
-        title,
-        description,
-        sessionGoal,
-        tags,
-        normalizedAiModel ?? undefined,
-        sessionType,
-        actor
-      );
-
-      if (!result.success) {
-        res.status(500).json(result);
-        return;
-      }
-
-      logger.info(`Session started successfully: ${result.data?.session_id?.substring(0, 8)}...`);
-
-      res.status(201).json({
-        success: true,
-        data: result.data,
-        message: 'Session started successfully'
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to start session', err);
-      res.status(500).json({
-        success: false,
-        error: err.message || 'Unknown error'
-      });
-    }
-  }
-
-  /**
-   * End a session
-   * POST /api/v2/sessions/:sessionId/end
-   */
-  async endSession(req: Request, res: Response): Promise<void> {
-    try {
-      const sessionId = asStr(req.params.sessionId);
-      if (rejectInvalidSessionId(res, sessionId)) return;
-
-      if (!sessionId) {
-        res.status(400).json({
-          success: false,
-          error: 'sessionId is required'
-        });
-        return;
-      }
-
-      logger.info(`Ending session: ${sessionId.substring(0, 8)}...`);
-
-      const { SessionAnalyticsHandler } = await import('../../handlers/sessionAnalytics.js');
-      const result = await SessionAnalyticsHandler.endSession(sessionId);
-
-      if (!result.success) {
-        res.status(500).json(result);
-        return;
-      }
-
-      logger.info(`Session ended successfully: ${sessionId.substring(0, 8)}...`);
-      logger.info(`  Productivity score: ${result.data?.productivity_score}`);
-      logger.info(`  Contexts created: ${result.data?.contexts_created}`);
-
-      res.json({
-        success: true,
-        data: result.data,
-        message: 'Session ended successfully'
-      });
-    } catch (error) {
-      const err = error as Error;
-      logger.error('Failed to end session', err);
       res.status(500).json({
         success: false,
         error: err.message || 'Unknown error'

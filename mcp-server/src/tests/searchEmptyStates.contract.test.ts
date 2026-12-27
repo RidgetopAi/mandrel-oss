@@ -29,7 +29,6 @@ vi.mock('../handlers/smartSearch.js', () => ({
 }));
 vi.mock('../handlers/project.js', () => ({
   projectHandler: {
-    initializeSession: vi.fn(async () => {}),
     getCurrentProjectId: vi.fn(async () => 'proj-1'),
     getProject: vi.fn(async () => ({ id: 'proj-1' })),
   },

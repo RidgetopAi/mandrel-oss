@@ -13,7 +13,8 @@ import { declaredLimbsFlagSummary } from './config/declaredLimbsConfig.js';
 import { threadTerminalityFlagSummary } from './config/threadTerminalityConfig.js';
 import { taskEdgeMintFlagSummary } from './config/tagEdgeConfig.js';
 import { logBeliefStartupPosture } from './services/belief/beliefHook.js';
-import { processLock } from './utils/processLock.js';
+import { processLock, describeLockFailure } from './utils/processLock.js';
+import { assertContractsLinked } from './config/contractsLink.js';
 
 /**
  * Global shutdown handling
@@ -34,6 +35,7 @@ async function shutdown(signal: string): Promise<void> {
  */
 async function main() {
   try {
+    assertContractsLinked();
     logger.info('AIDIS MCP Server - Starting...');
 
     // ORACLE FIX #1: Enforce process singleton (CRITICAL)
@@ -44,7 +46,7 @@ async function main() {
         operation: 'singleton_lock'
       });
     } catch (error) {
-      logger.error('Cannot start: Another AIDIS instance is already running', error as Error, {
+      logger.error(describeLockFailure(error), error as Error, {
         component: 'STARTUP',
         operation: 'singleton_lock_failed'
       });

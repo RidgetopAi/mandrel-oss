@@ -896,6 +896,10 @@ describeContract('session count rule: the three copies agree', () => {
       { key: 'FROM contexts c WHERE c.session_id =', pathIds: ['sessionCounts.contextCountSql',
         'sessionAnalytics.getSessionTrends', 'sessionAnalytics.getSessionsList',
         'sessionAnalytics.getProductiveSessions', 'project.getAllSessions'] },
+      // The Sessions LIST's grouped-pass form: the same rule evaluated once per
+      // table over the page; executed through getSessionsList (and compared to the per-row
+      // builder above, row by row, in sessionListAggregate.contract.db.test.ts).
+      { key: 'FROM contexts c WHERE c.session_id IN (', pathIds: ['sessionAnalytics.getSessionsList'] },
     ],
     'services/sessionAnalytics.ts': [
       { key: 'WITH session_stats AS (', pathIds: ['sessionAnalytics.getSessionAnalytics'] },
@@ -930,8 +934,6 @@ describeContract('session count rule: the three copies agree', () => {
       { key: 'FROM contexts c LEFT JOIN projects p ON c.project_id = p.id WHERE c.id = $1',
         pathIds: [], outOfScope: 'getContextById — one row by primary key. No count, no ' +
           'session correlation; session_id is only in the projection.' },
-      { key: 'UPDATE contexts', pathIds: [],
-        outOfScope: 'updateContext — a WRITE. session_id is only in the RETURNING list.' },
       { key: 'JOIN contexts c2 ON c1.id != c2.id', pathIds: [],
         outOfScope: 'getRelatedContexts — vector-similarity neighbours of one context. No ' +
           'count and no session correlation; session_id is only in the projection.' },

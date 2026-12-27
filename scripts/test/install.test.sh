@@ -31,7 +31,7 @@ case "$1 $2" in
   "compose version") exit 0 ;;
   "compose up") echo "REV=${MANDREL_IMAGE_REVISION:-}" >>"$FAKE_LOG"; exit 0 ;;
   "compose config")
-    [[ "${3:-}" == "--services" ]] && { printf 'postgres\nredis\nmcp-server\n'; exit 0; }
+    [[ "${3:-}" == "--services" ]] && { printf 'postgres\nmcp-server\n'; exit 0; }
     # The real render, with the host ports this run asks for; FAKE_PORT_PG empty = no published line.
     if [[ -z "${FAKE_PORT_PG:-}" ]]; then pgsed='/published: "@PG@"/d'; else pgsed="s/@PG@/${FAKE_PORT_PG}/"; fi
     [[ -n "${FAKE_NO_FIXED:-}" ]] && pgsed='/published: /d'
@@ -55,7 +55,6 @@ case "$1 $2" in
     case "$1" in
       pg_isready) exit 0 ;;
       psql) echo 1; exit 0 ;;
-      redis-cli) echo PONG; exit 0 ;;
       wget) printf '{"status":"healthy","version":"1.0.0","embeddings":"%s"}\n' "${FAKE_EMBEDDINGS:-real}"; exit 0 ;;
     esac ;;
 esac
@@ -113,10 +112,10 @@ check "runtime absent: prints the install link" grep -q 'https://docs.docker.com
 check "runtime absent: prints the macOS Docker Desktop link" grep -q 'https://docs.docker.com/desktop/setup/install/mac-install/' <<<"$OUT"
 check "runtime absent: labels each link by OS" bash -c 'grep -q "Linux" <<<"$1" && grep -q "macOS" <<<"$1"' _ "$OUT"
 check "runtime absent: no .env side effects" test ! -e "$B/.env"
-C="$(fresh c)"; run "$C" "$BIN:$NODOCKER" FAKE_UNHEALTHY=redis
+C="$(fresh c)"; run "$C" "$BIN:$NODOCKER" FAKE_UNHEALTHY=postgres
 check "unhealthy service: exits non-zero" test "$RC" -ne 0
-check "unhealthy service: names the service" grep -q 'service "redis" is not healthy' <<<"$OUT"
-check "unhealthy service: names the logs command" grep -q 'docker compose logs redis' <<<"$OUT"
+check "unhealthy service: names the service" grep -q 'service "postgres" is not healthy' <<<"$OUT"
+check "unhealthy service: names the logs command" grep -q 'docker compose logs postgres' <<<"$OUT"
 check "unhealthy service: does not claim success" bash -c '! grep -q "Mandrel is running" <<<"$1"' _ "$OUT"
 
 # --- (3) success output + validator -----------------------------------------------------------------
@@ -149,6 +148,19 @@ check "every snippet with Authorization has X-Actor-ID ($SNIPPETS vs $ACTORS)" b
 run "$A" "$BIN:$NODOCKER" MANDREL_ACTOR_ID=alice
 check "MANDREL_ACTOR_ID overrides the default actor" grep -q '"X-Actor-ID": "alice"' <<<"$OUT"
 
+# --- (4b) SessionStart guidance hook: derived URL, non-blocking, tokenless ------------
+hook_block() { sed -n '/SessionStart hook/,/^X-Actor-ID attributes/p' <<<"$1"; }
+run "$A" "$BIN:$NODOCKER"; HOOK="$(hook_block "$OUT")"
+check "prints a SessionStart hook block" grep -q '"SessionStart"' <<<"$HOOK"
+HURL="$(grep -o "curl -fsS --max-time [0-9]* '[^']*'" <<<"$HOOK" | head -1 | sed "s/.*'\(.*\)'/\1/")"
+check "hook URL is MCP_URL minus /mcp + /api/v2/meta/guidance?format=text ($HURL)" test "$HURL" = "http://localhost:8080/api/v2/meta/guidance?format=text"
+check "hook command ends with '|| true'" grep -q "format=text' || true\"" <<<"$HOOK"
+check "hook block has no Authorization" bash -c '! grep -q Authorization <<<"$1"' _ "$HOOK"
+check "hook block carries no token" bash -c '! grep -q "$1" <<<"$2"' _ "$(getv "$A" MCP_AUTH_TOKEN)" "$HOOK"
+run "$A" "$BIN:$NODOCKER" MANDREL_MCP_URL=http://h:9999/mcp
+HURL="$(grep -o "curl -fsS --max-time [0-9]* '[^']*'" <<<"$(hook_block "$OUT")" | head -1 | sed "s/.*'\(.*\)'/\1/")"
+check "MANDREL_MCP_URL=http://h:9999/mcp -> http://h:9999/api/v2/meta/guidance?format=text" test "$HURL" = "http://h:9999/api/v2/meta/guidance?format=text"
+
 # --- (5) dashboard admin: generated once, printed, created via the backend ----------
 E="$(fresh e)"; run "$E" "$BIN:$NODOCKER"
 PW1="$(getv "$E" DASHBOARD_ADMIN_PASSWORD)"
@@ -179,7 +191,6 @@ check "no git checkout: revision left empty" grep -q '^REV=$' "$H/fake.log"
 check "compose passes MANDREL_IMAGE_REVISION to the mcp-server build" grep -q 'MANDREL_IMAGE_REVISION: "${MANDREL_IMAGE_REVISION:-}"' "$REPO_DIR/docker-compose.yml"
 check "compose has no top-level version key" bash -c '! grep -qE "^version:" "$1"' _ "$REPO_DIR/docker-compose.yml"
 check "compose: PostgreSQL has no fixed host port by default" grep -qF '"127.0.0.1:${MANDREL_POSTGRES_HOST_PORT:-${TENANT_PG_PORT:-}}:5432"' "$REPO_DIR/docker-compose.yml"
-check "compose: Redis has no fixed host port by default" grep -qF '"127.0.0.1:${MANDREL_REDIS_HOST_PORT:-${TENANT_REDIS_PORT:-}}:6379"' "$REPO_DIR/docker-compose.yml"
 check "compose defaults MANDREL_TOOL_SURFACE to gateway" grep -q 'MANDREL_TOOL_SURFACE:-gateway' "$REPO_DIR/docker-compose.yml"
 check ".env.example sets MANDREL_TOOL_SURFACE=gateway" grep -qx 'MANDREL_TOOL_SURFACE=gateway' "$REPO_DIR/.env.example"
 
@@ -243,7 +254,7 @@ check "MANDREL_SKIP_PORT_CHECK=1 skips the check and says so" bash -c '[[ "$2" -
 # Every knob install.sh names is a host-port variable docker-compose.yml reads and .env.example
 # documents — the two copies of the name cannot drift apart unnoticed.
 KNOBS="$(sed -n 's/^PORT_KNOBS="\(.*\)"$/\1/p' "$SRC_INSTALL")"
-check "install.sh declares five port knobs" test "$(wc -w <<<"$KNOBS")" -eq 5
+check "install.sh declares four port knobs" test "$(wc -w <<<"$KNOBS")" -eq 4
 for kv in $KNOBS; do
   check "docker-compose.yml reads ${kv#*=} (the ${kv%%=*} host port)" grep -qF "\${${kv#*=}:-" "$REPO_DIR/docker-compose.yml"
   check ".env.example documents ${kv#*=}" grep -qE "^#? ?${kv#*=}=" "$REPO_DIR/.env.example"

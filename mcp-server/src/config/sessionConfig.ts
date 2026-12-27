@@ -20,8 +20,10 @@
  *   single source SESSION_CONFIG.idleTimeoutSec below.
  */
 
+import { SESSION_LIVENESS_DEFAULTS } from '@mandrel/contracts';
+
 /** Read a positive-integer env var, falling back to `fallback` on missing/garbage. */
-function envInt(name: string, fallback: number): number {
+export function envInt(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
   if (raw === undefined || raw === '') return fallback;
   const v = Number(raw);
@@ -68,8 +70,37 @@ function envEnum<T extends string>(name: string, allowed: readonly T[], fallback
  *   'actor' — act on the new resolveSession(). Reserved for the Phase 2b cutover; NOT
  *       set anywhere in 2a.
  */
-export type ResolverMode = 'legacy' | 'shadow' | 'actor';
-export const RESOLVER_MODES: readonly ResolverMode[] = ['legacy', 'shadow', 'actor'] as const;
+export type ResolverMode = 'legacy' | 'shadow' | 'actor' | 'connection';
+export const RESOLVER_MODES: readonly ResolverMode[] = ['legacy', 'shadow', 'actor', 'connection'] as const;
+
+/**
+ * 'connection' — actor mode with a TIGHTER session key.
+ *   Everything 'actor' does (the one resolver, lifecycle sweeps, dormant/ended states, actor
+ *   attribution) PLUS: when a caller sends X-Connection-ID, the open session is keyed by
+ *   (actor, connection_id), not by actor alone — so two connections of one actor each own a
+ *   session, and start/resolve/end/heartbeat/activity from one can never touch the other's.
+ *   A caller with NO X-Connection-ID falls back to actor keying, exactly as in 'actor'.
+ *   An actor pin is deliberately ignored for a connection-keyed caller (it would cross
+ *   connections); an EXPLICIT session id still resolves (user intent).
+ *
+ *   THE KEY IS THE DECLARED HEADER, NEVER THE TRANSPORT'S CONNECTION ID (the streamable
+ *   transport fills in an Mcp-Session-Id, stdio 'stdio'): session keying reads only
+ *   `declaredConnectionId` — see services/session/domain/lifecycle/sessionConnectionKey.ts.
+ */
+
+/** True for the modes that act on the actor resolver and arm the actor-mode lifecycle sweeps. */
+export function isActorFamilyMode(mode: ResolverMode): boolean {
+  return mode === 'actor' || mode === 'connection';
+}
+
+/**
+ * The connection id a client DECLARED, from the raw X-Connection-ID header value: trimmed, and
+ * undefined when absent or blank. The ONE normalizer both HTTP transports call at the edge.
+ */
+export function declaredConnectionIdOf(rawHeader: string | null | undefined): string | undefined {
+  const c = rawHeader?.trim();
+  return c ? c : undefined;
+}
 
 export interface SessionConfig {
   /**
@@ -174,7 +205,7 @@ export interface SessionConfig {
    * resolverMode — Sessions Foundation Phase 2a: gates the shared resolveSession().
    * 'legacy' (DEFAULT) = new resolver not consulted, behavior unchanged; 'shadow' =
    * compute-both / act-legacy / log agree-disagree; 'actor' = act on new resolver (2b
-   * cutover only). Env: MANDREL_SESSION_RESOLVER_MODE. See the ResolverMode doc above.
+   * cutover only); 'connection' = actor mode keyed by (actor, connection) when the client declares X-Connection-ID. Env: MANDREL_SESSION_RESOLVER_MODE. See the ResolverMode doc above.
    */
   resolverMode: ResolverMode;
   /**
@@ -183,7 +214,7 @@ export interface SessionConfig {
    * has no derivable actor it falls to the flagged `anonymous` actor exactly as today. When
    * TRUE, the action gate REJECTS such a write with a clear error naming the missing
    * `X-Actor-ID` header (fail loud) instead of silently minting an anonymous
-   * session. This is the mechanism to deprecate `http-default`/anonymous once first-party
+   * session. This is the mechanism to deprecate the anonymous actor once first-party
    * callers all declare actors (watch sessions_created_anonymous_actor → ~0, then flip this
    * on PER ENVIRONMENT). Independent of resolverMode — it gates the incoming header, not
    * resolution. Env: MANDREL_SESSION_REQUIRE_ACTOR. Default false.
@@ -191,7 +222,10 @@ export interface SessionConfig {
   requireActor: boolean;
   /**
    * activityTouchOnRead — whether a READ tool call advances the caller's
-   * `sessions.last_activity_at` (bug 2). Default TRUE.
+   * `sessions.last_activity_at` (bug 2). Default FALSE since an earlier task:
+   * a read proves PRESENCE (the heartbeat's job), not content activity; with it ON an idle
+   * actor whose cron only reads showed Live forever. `SessionRepo.reactivate` likewise no
+   * longer bumps the column — only content writes do.
    *
    * WHY THIS EXISTS. Before this flag, `last_activity_at` moved ONLY on a write
    * (handlers/context.ts, handlers/tasks.ts, handlers/decisions.ts →
@@ -232,6 +266,86 @@ export interface SessionConfig {
    * reclamation. Default 10000. Env: MANDREL_SESSION_ACTIVITY_TOUCH_MAX_ENTRIES.
    */
   activityTouchThrottleMaxEntries: number;
+  /**
+   * LIVENESS — Sessions is a LIVE monitor, so a session is
+   * "Live" only while its owner PROVES it alive via session({action:'heartbeat'}). These three
+   * thresholds + liveActivityWithinSec are the ONLY numbers the liveness derivation
+   * (`deriveSessionLiveness` in @mandrel/contracts) reads; the defaults are
+   * `SESSION_LIVENESS_DEFAULTS` there, and the Command backend reads the same env names.
+   *
+   * heartbeatFreshSec — a heartbeat this young (<=) counts as "fresh": the owner is alive.
+   * Env: MANDREL_SESSION_HEARTBEAT_FRESH_SEC. Default 180 (3 min).
+   */
+  heartbeatFreshSec: number;
+  /**
+   * quietAfterSec — a session with a fresh heartbeat but NO content activity for >= this long
+   * is QUIET ("no writes for 18m — process alive"). Env: MANDREL_SESSION_QUIET_AFTER_SEC.
+   * Default 600 (10 min).
+   */
+  quietAfterSec: number;
+  /**
+   * lostAfterSec — an open session that HAS heartbeated before, whose last heartbeat is older
+   * than this, is LOST (its owner stopped proving life). Env: MANDREL_SESSION_LOST_AFTER_SEC.
+   * Default 600 (10 min).
+   */
+  lostAfterSec: number;
+  /**
+   * liveActivityWithinSec — the LEGACY rule, kept for sessions with no usable heartbeat: an
+   * open session whose last activity is within this window is Live, older is Dormant.
+   * Env: MANDREL_SESSION_LIVE_ACTIVITY_WITHIN_SEC. Default 1800 (30 min) — today's behavior.
+   */
+  liveActivityWithinSec: number;
+  /**
+   * expectNextMaxSec — the CAP on a heartbeat's declared `expectNextWithinSec` (cadence-aware
+   * LOST). A declaration above this is refused with the named
+   * code `expect_next_out_of_range`. Env: MANDREL_SESSION_EXPECT_NEXT_MAX_SEC. Default 86400 (24 h).
+   */
+  expectNextMaxSec: number;
+  /**
+   * cadenceGraceSec — slack added to a DECLARED cadence before LOST fires: a session whose latest
+   * explicit heartbeat declared expectNextWithinSec is LOST only when explicit age >
+   * expectNextWithinSec + cadenceGraceSec (sessions that declared nothing keep lostAfterSec).
+   * Env: MANDREL_SESSION_CADENCE_GRACE_SEC. Default 300 (5 min).
+   */
+  cadenceGraceSec: number;
+  /**
+   * CONNECTION PRESENCE — a client that CONNECTS shows up.
+   * The streamable /mcp transport opens/reattaches the actor's session on `initialize` and
+   * heartbeats it from every authenticated request, SERVER-side (an LLM agent has no timers).
+   *
+   * heartbeatMinIntervalSec — the THROTTLE: at most one `last_heartbeat_at` write per session
+   * per this many seconds, however many requests arrive (write volume bounded by wall clock,
+   * not traffic — same argument as activityTouchMinIntervalSec). Must stay well under
+   * heartbeatFreshSec (180) or a healthy connection would flicker out of Live.
+   * Env: MANDREL_SESSION_HEARTBEAT_MIN_INTERVAL_SEC. Default 30.
+   */
+  heartbeatMinIntervalSec: number;
+  /**
+   * connectedIdleEndSec — a session born of a CONNECT (creation_reason='connect') that has seen
+   * no content write (activity_count=0) and has had no heartbeat/activity for this long is ENDED
+   * by the sweep, so idle connections do not pile up. Keep it above lostAfterSec so the LOST
+   * state is visible before the row is closed. Env: MANDREL_SESSION_CONNECTED_IDLE_END_SEC.
+   * Default 1800 (30 min).
+   */
+  connectedIdleEndSec: number;
+  /**
+   * connectedIdleSweepIntervalSec — cadence of that sweep (any resolverMode).
+   * Env: MANDREL_SESSION_CONNECTED_IDLE_SWEEP_SEC. Default 300 (5 min).
+   */
+  connectedIdleSweepIntervalSec: number;
+  /**
+   * startProjectMismatchMaxEnds. `session_start {project: X}` in actor mode ENDS
+   * the actor's resolved open session when it lives in a project other than X (it never reuses
+   * it), then re-resolves. An actor can hold several such sessions; this bounds how many are
+   * ended in one call so a pathological pile cannot make one start unbounded.
+   * Env: MANDREL_SESSION_START_PROJECT_MISMATCH_MAX_ENDS. Default 20.
+   */
+  startProjectMismatchMaxEnds: number;
+  /**
+   * connectPresenceEnabled — kill switch for the whole connect-presence feature (open on
+   * initialize + per-request heartbeat). Env: MANDREL_SESSION_CONNECT_PRESENCE. Default true.
+   */
+  connectPresenceEnabled: boolean;
 }
 
 /**
@@ -261,12 +375,26 @@ export const SESSION_CONFIG: SessionConfig = {
   resolverMode: envEnum<ResolverMode>('MANDREL_SESSION_RESOLVER_MODE', RESOLVER_MODES, 'legacy'),
   // Phase 4: header-less tightening — DARK by default (anonymous behavior unchanged).
   requireActor: envBool('MANDREL_SESSION_REQUIRE_ACTOR', false),
-  // an earlier Task bug 2: reads advance last_activity_at, throttled to one UPDATE per
-  // session per minute. ON by default — the bug it closes is that liveness was a proxy
-  // for "did you write", not for "are you working".
-  activityTouchOnRead: envBool('MANDREL_SESSION_ACTIVITY_TOUCH_ON_READ', true),
+  // an earlier Task (supersedes bug 2's default): a READ proves presence, not content
+  // activity — presence is `last_heartbeat_at`'s job. OFF by default so an idle cron actor
+  // that only reads (merge sweep, nothing merged) does not read Live forever. Opt back in
+  // with MANDREL_SESSION_ACTIVITY_TOUCH_ON_READ=true (throttled: one UPDATE/session/minute).
+  activityTouchOnRead: envBool('MANDREL_SESSION_ACTIVITY_TOUCH_ON_READ', false),
   activityTouchMinIntervalSec: envInt('MANDREL_SESSION_ACTIVITY_TOUCH_MIN_INTERVAL_SEC', 60),
   activityTouchThrottleMaxEntries: envInt('MANDREL_SESSION_ACTIVITY_TOUCH_MAX_ENTRIES', 10000),
+  // Heartbeat-driven liveness thresholds; defaults are SESSION_LIVENESS_DEFAULTS (read by the Command backend too).
+  heartbeatFreshSec: envInt('MANDREL_SESSION_HEARTBEAT_FRESH_SEC', SESSION_LIVENESS_DEFAULTS.heartbeatFreshSec),
+  quietAfterSec: envInt('MANDREL_SESSION_QUIET_AFTER_SEC', SESSION_LIVENESS_DEFAULTS.quietAfterSec),
+  lostAfterSec: envInt('MANDREL_SESSION_LOST_AFTER_SEC', SESSION_LIVENESS_DEFAULTS.lostAfterSec),
+  liveActivityWithinSec: envInt('MANDREL_SESSION_LIVE_ACTIVITY_WITHIN_SEC', SESSION_LIVENESS_DEFAULTS.liveActivityWithinSec),
+  expectNextMaxSec: envInt('MANDREL_SESSION_EXPECT_NEXT_MAX_SEC', 86400),
+  cadenceGraceSec: envInt('MANDREL_SESSION_CADENCE_GRACE_SEC', SESSION_LIVENESS_DEFAULTS.cadenceGraceSec),
+  // server-side presence for connected clients.
+  heartbeatMinIntervalSec: envInt('MANDREL_SESSION_HEARTBEAT_MIN_INTERVAL_SEC', 30),
+  connectedIdleEndSec: envInt('MANDREL_SESSION_CONNECTED_IDLE_END_SEC', 1800),
+  connectedIdleSweepIntervalSec: envInt('MANDREL_SESSION_CONNECTED_IDLE_SWEEP_SEC', 300),
+  connectPresenceEnabled: envBool('MANDREL_SESSION_CONNECT_PRESENCE', true),
+  startProjectMismatchMaxEnds: envInt('MANDREL_SESSION_START_PROJECT_MISMATCH_MAX_ENDS', 20),
 };
 
 /** The idle/timeout window as a Postgres INTERVAL literal (e.g. '3600 seconds'). */
@@ -288,3 +416,11 @@ export function hardCapInterval(): string {
 export function absoluteCapInterval(): string {
   return `${SESSION_CONFIG.absoluteCapSec} seconds`;
 }
+
+/**
+ * Ops that must NEVER count as session activity, not even via the read-path touch that every
+ * other tool call gets. The heartbeat is proof-of-life, not content: if it
+ * bumped `last_activity_at`, a session that does nothing but heartbeat would look "active"
+ * forever and the QUIET state ("alive but no writes") could never be derived.
+ */
+export const ACTIVITY_TOUCH_EXEMPT_OPS: ReadonlySet<string> = new Set(['session_heartbeat']);

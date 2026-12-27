@@ -153,11 +153,18 @@ describeContract('getTokenUsagePatterns: timezone and window (contract)', () => 
   const WINDOW_DAYS = 7;
 
   /**
-   * A fixed instant chosen so UTC and New York disagree about the HOUR AND the DAY.
-   * 04:30 UTC is 00:30 the previous day in America/New_York (EDT, UTC-4). A test that
+   * A fixed UTC hour chosen so UTC and New York disagree about the HOUR AND the DAY.
+   * 04:30 UTC is 00:30 (EDT, UTC-4) or 23:30 (EST, UTC-5) the previous day in
+   * America/New_York — so the New York hour is DERIVED from each seeded instant below,
+   * never hard-coded (a hard-coded 0 went RED on 2026-11-01 when DST ended). A test that
    * used an instant where the two zones agree would pass with the fix reverted.
    */
   const CROSSING_HOUR_UTC = 4;
+  /** The New York local hour of an instant, from the platform's tz database (DST-correct). */
+  const nyHourOf = (d: Date) =>
+    Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' }).format(d));
+  /** New York hours of the in-window seeded sessions, filled in beforeAll. */
+  let nyHours: number[] = [];
 
   beforeAll(async () => {
     pool = new Pool(contractDbConfig);
@@ -184,6 +191,11 @@ describeContract('getTokenUsagePatterns: timezone and window (contract)', () => 
 
       await session({ daysAgo: 1, tokens: 1000 });
       await session({ daysAgo: 2, tokens: 2000 });
+      const seeded = await client.query<{ started_at: Date }>(
+        'SELECT started_at FROM sessions WHERE project_id = $1 AND total_tokens < 999000',
+        [project]
+      );
+      nyHours = seeded.rows.map((r) => nyHourOf(r.started_at));
       // OUTSIDE the 7-day window — the read had no window at all before this task.
       await session({ daysAgo: 60, tokens: 999_000 });
     } finally {
@@ -232,7 +244,11 @@ describeContract('getTokenUsagePatterns: timezone and window (contract)', () => 
     // the hour was extracted from the raw timestamp with the server running Etc/UTC.
     expect(bucket(utc, CROSSING_HOUR_UTC)!.session_count).toBeGreaterThan(0);
     expect(bucket(ny, CROSSING_HOUR_UTC)!.session_count).toBe(0);
-    expect(bucket(ny, 0)!.session_count).toBeGreaterThan(0);
+    expect(nyHours).toHaveLength(2);
+    for (const h of new Set(nyHours)) {
+      expect(h).not.toBe(CROSSING_HOUR_UTC);
+      expect(bucket(ny, h)!.session_count).toBe(nyHours.filter((x) => x === h).length);
+    }
   });
 
   it('honours the WINDOW: a 7-day read does not carry a 60-day-old session', async () => {

@@ -2,16 +2,19 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { initSentry } from './config/sentry';
+import { assertContractsLinked } from './config/contractsLink';
 import {
   installChunkErrorAutoReload,
   clearChunkReloadGuard,
 } from './utils/lazyWithRetry';
-import './api/client';
 // Canonical design-token layer (P0.2) — declared FIRST so every stylesheet +
 // primitive can read `var(--teal)` etc. This is the single source (generated
 // from src/styles/tokens.ts). index.css consumes it at the app root.
 import './styles/tokens.css';
 import './index.css';
+
+// Fail fast if the shared-contracts workspace link is broken (no logging, no UI).
+assertContractsLinked();
 
 // Initialize Sentry for error reporting and performance monitoring
 initSentry();

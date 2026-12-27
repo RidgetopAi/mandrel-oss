@@ -26,6 +26,7 @@ import {
   RECORD_TABLE,
   REPROJECT_RECORD_TYPES,
   followersFor,
+  followersThatAreAppendOnly,
 } from '../config/reprojectConfig.js';
 
 /** Every BASE TABLE in this database that carries a `project_id` column. */
@@ -39,6 +40,34 @@ async function liveProjectScopedTables(): Promise<string[]> {
                       AND c.column_name = 'project_id')
      ORDER BY 1`);
   return r.rows.map((row: any) => row.name);
+}
+
+/**
+ * Every table in the live catalog whose rows cannot be UPDATEd: a row-level BEFORE/INSTEAD OF
+ * UPDATE trigger whose function raises and never returns NEW (unconditional refusal), or a
+ * DO INSTEAD rule on UPDATE with no action. Read from pg_trigger / pg_rewrite, not remembered.
+ */
+async function liveUpdateRefusingTables(): Promise<string[]> {
+  const t = await db.query(`
+    SELECT DISTINCT c.relname AS name
+      FROM pg_trigger tg
+      JOIN pg_class c ON c.oid = tg.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+      JOIN pg_proc p ON p.oid = tg.tgfoid
+     WHERE NOT tg.tgisinternal
+       AND (tg.tgtype & 1) = 1        -- FOR EACH ROW
+       AND (tg.tgtype & 16) = 16      -- UPDATE
+       AND (tg.tgtype & 2) = 2        -- BEFORE
+       AND p.prosrc ~* 'raise\\s+exception'
+       AND p.prosrc !~* 'return\\s+new'`);
+  const r = await db.query(`
+    SELECT DISTINCT c.relname AS name
+      FROM pg_rewrite rw
+      JOIN pg_class c ON c.oid = rw.ev_class
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+     WHERE rw.ev_type = '2' AND rw.is_instead AND rw.rulename <> '_RETURN'
+       AND pg_get_ruledef(rw.oid) ~* 'DO INSTEAD\\s+NOTHING'`);
+  return [...t.rows, ...r.rows].map((x: any) => x.name);
 }
 
 describe('reproject satellite registry covers the live schema', () => {
@@ -118,5 +147,37 @@ describe('reproject satellite registry covers the live schema', () => {
       // A record table is never also a follower of itself.
       expect(followersFor(type).map((f) => f.table)).not.toContain(table);
     }
+  });
+
+  test('G7: no UPDATE-refusing (append-only) table is classified "follows"', async () => {
+    const refusing = await liveUpdateRefusingTables();
+    expect(refusing, 'sanity: the catalog probe finds task_claim_events (migration 067)')
+      .toContain('task_claim_events');
+    const bad = followersThatAreAppendOnly(REPROJECT_SATELLITES, refusing);
+    expect(
+      bad,
+      'these tables are classified "follows" (restamped with an UPDATE on every move) but the ' +
+        'database REFUSES updates to them, so any move of a record with rows here aborts with ' +
+        'DATASTORE_ERROR. Classify them "append-only" and read them by record id.',
+    ).toEqual([]);
+  });
+
+  test('G8: every project-scoped append-only table is classified "append-only" or "unrelated"', async () => {
+    const live = new Set(await liveProjectScopedTables());
+    const refusing = (await liveUpdateRefusingTables()).filter((t) => live.has(t));
+    const wrong = refusing.filter((t) => {
+      const k = SATELLITE_BY_TABLE.get(t)?.kind;
+      return k !== 'append-only' && k !== 'unrelated' && k !== 'endpoints' && k !== 'caller-slot';
+    });
+    expect(wrong, 'append-only tables must be explicitly classified, never record/follows').toEqual([]);
+  });
+
+  test('G9: the guard itself catches a fixture append-only table listed as "follows"', () => {
+    const fixture = [
+      { table: 'fixture_audit_log', kind: 'follows' as const, match: { columns: ['task_id'], types: ['task' as const] } },
+      { table: 'fixture_plain', kind: 'follows' as const, match: { columns: ['task_id'], types: ['task' as const] } },
+    ];
+    expect(followersThatAreAppendOnly(fixture, ['fixture_audit_log'])).toEqual(['fixture_audit_log']);
+    expect(followersThatAreAppendOnly(fixture, [])).toEqual([]);
   });
 });

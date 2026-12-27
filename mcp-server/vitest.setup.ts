@@ -257,7 +257,10 @@ const procSeed = (((workerIndex << FILE_INDEX_BITS) | fileIndex) & 0xffff)
 // process-monotonic. procSeed is likewise recomputed per file — that is what makes it
 // a per-FILE token, and the block above is what makes each one distinct.
 let monoCounter = 0;
-vi.mock('crypto', () => ({
+// Pass the REAL module through and override only randomUUID: product code that hashes (e.g.
+// services/contextEmbedHash.ts, createHash) must keep working under this global mock.
+vi.mock('crypto', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('crypto')>()),
   randomUUID: vi.fn(() => {
     monoCounter += 1;
     // High 8 hex: the per-file token + the monotonic counter. THIS SEGMENT MUST BE

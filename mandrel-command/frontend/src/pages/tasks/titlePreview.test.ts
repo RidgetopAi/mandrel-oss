@@ -30,8 +30,8 @@
  * `character varying(500)` — the data is already bounded — so the column IS the bound.
  * `TASKS_TITLE` is a `varcharColumn`, so `max === length`, and that length is pinned to
  * the live `information_schema` by `backend/__tests__/assignedToFieldLimit.db.test.ts`
- * (which iterates `COLUMN_BACKED_LIMITS`) and mirrored in both directions by
- * `config/fieldLimits.drift.test.ts`. No rung of that chain holds a free number.
+ * (which iterates `COLUMN_BACKED_LIMITS`, declared once in `@mandrel/contracts`). No rung
+ * of that chain holds a free number.
  *
  * SCOPE, STATED (C3): this guard's population is the tasks page's three `taskTitle()`
  * render sites and the stylesheet they are drawn by. It makes no claim about other pages,

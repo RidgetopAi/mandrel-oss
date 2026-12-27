@@ -88,7 +88,9 @@ async function withGatewayFixture(fixture: SurfaceFixture) {
   // Reach the catalog through the REAL routed entry point a gateway `tools/call` takes
   // (executeMcpTool → dispatchGateway → dispatchDiscover), not just the leaf handler — the
   // header has to be right on the path an agent actually hits.
-  const { dispatchGateway } = await import('../routes/gateway.js');
+  const { dispatchGateway: dispatchGatewayBare } = await import('../routes/gateway.js');
+  const { bindTestCall } = await import('./helpers/gatewayDispatch.js');
+  const dispatchGateway = bindTestCall(dispatchGatewayBare);
   return {
     help: await navigationHandler.getHelp(),
     catalog: await dispatchGateway('discover', { action: 'catalog' }),
@@ -220,7 +222,9 @@ describe('advertised-surface counts are MEASURED, never stated', () => {
     vi.stubEnv('MANDREL_TOOL_SURFACE', 'gateway');
     vi.resetModules();
     const { countAdvertisedSurface } = await import('../config/advertisedSurface.js');
-    const { dispatchGateway } = await import('../routes/gateway.js');
+    const { dispatchGateway: dispatchGatewayBare } = await import('../routes/gateway.js');
+  const { bindTestCall } = await import('./helpers/gatewayDispatch.js');
+  const dispatchGateway = bindTestCall(dispatchGatewayBare);
 
     const { describeAdvertisedSurface } = await import('../config/advertisedSurface.js');
     const counts = countAdvertisedSurface();

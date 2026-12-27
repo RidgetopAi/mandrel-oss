@@ -38,7 +38,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { RECALL_CONCISE_MAXLEN, recallSnippetBudget } from '../config/recallConfig.js';
 import { clipBody } from '../services/altitudeProjection.js';
 import { mergeMetadata } from '../utils/metadataMerge.js';

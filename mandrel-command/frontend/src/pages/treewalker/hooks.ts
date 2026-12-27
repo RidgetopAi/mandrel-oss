@@ -8,7 +8,8 @@
  * anchor's thread. A genuinely-empty thread comes back as an honest empty graph — never
  * fabricated. While backendReady is false the query stays disabled and `unavailable` is true.
  */
-import { useQuery } from '@tanstack/react-query';
+import { queryKeys } from '../../lib/queryKeys';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { UsePageProject } from '../../hooks/usePageProject';
 import type { BranchListResult, BranchSummary, ThreadGraph, TrunkTimeline, UnbranchedShare, WhyResult } from '../../api/domains/treewalker';
@@ -55,11 +56,17 @@ export interface TreeWalkerBranchesState {
 export function useTreeWalkerBranches(
   projectId: string | undefined,
   scope: UsePageProject['scope'],
+  /** `q` asks the server across all time (no range); `sinceDays` is the ranged list's window. */
+  opts: { q?: string; sinceDays?: number } = {},
 ): TreeWalkerBranchesState {
+  const q = opts.q?.trim() || undefined;
+  // Search ALWAYS covers all time: the range is dropped whenever q is present.
+  const sinceDays = q ? undefined : opts.sinceDays;
   const enabled = TREEWALKER_CONFIG.backendReady && Boolean(projectId);
   const query = useQuery<BranchListResult>({
-    queryKey: ['treewalker', 'branches', projectId ?? null],
-    queryFn: () => api.treewalker.getBranches(scope()),
+    queryKey: queryKeys.treewalker.branches(projectId ?? null, q ?? null, sinceDays ?? null),
+    queryFn: () => api.treewalker.getBranches(scope(), { q, sinceDays }),
+    placeholderData: keepPreviousData,
     enabled,
     staleTime: TREEWALKER_CONFIG.staleTimeMs,
   });
@@ -71,6 +78,23 @@ export function useTreeWalkerBranches(
     unbranched: query.data?.unbranched,
     isLoading: enabled && query.isLoading,
   };
+}
+
+/** Branches by id, regardless of the served window (the list's `ids` param) — the Map's off-list chosen branches. */
+export function useTreeWalkerBranchesByIds(
+  ids: readonly string[],
+  projectId: string | undefined,
+  scope: UsePageProject['scope'],
+): { branches: BranchSummary[]; isLoading: boolean } {
+  const key = [...ids].sort().join(',');
+  const enabled = TREEWALKER_CONFIG.backendReady && Boolean(projectId) && ids.length > 0;
+  const query = useQuery<BranchListResult>({
+    queryKey: queryKeys.treewalker.branchesByIds(projectId ?? null, key),
+    queryFn: () => api.treewalker.getBranches(scope(), { ids: [...ids] }),
+    enabled,
+    staleTime: TREEWALKER_CONFIG.staleTimeMs,
+  });
+  return { branches: query.data?.branches ?? [], isLoading: enabled && query.isLoading };
 }
 
 export interface TreeWalkerTrunkState {
@@ -86,7 +110,7 @@ export function useTreeWalkerTrunk(
 ): TreeWalkerTrunkState {
   const enabled = active && TREEWALKER_CONFIG.backendReady && Boolean(projectId);
   const query = useQuery<TrunkTimeline>({
-    queryKey: ['treewalker', 'trunk', projectId ?? null],
+    queryKey: queryKeys.treewalker.trunk(projectId ?? null),
     queryFn: () => api.treewalker.getTrunk(scope()),
     enabled,
     staleTime: TREEWALKER_CONFIG.staleTimeMs,
@@ -111,7 +135,7 @@ export function useTreeWalkerThread(
   const query = useQuery<ThreadGraph>({
     // projectId is part of the key so changing the page's project refetches that
     // project's thread rather than serving the previous one's cache entry.
-    queryKey: ['treewalker', 'thread', anchorId, projectId ?? null],
+    queryKey: queryKeys.treewalker.thread(anchorId, projectId ?? null),
     queryFn: () =>
       anchorId
         ? api.treewalker.getThread(anchorId, scope())
@@ -146,7 +170,7 @@ export function useTreeWalkerWhy(
 ): TreeWalkerWhyState {
   const enabled = TREEWALKER_CONFIG.backendReady && Boolean(projectId) && Boolean(recordId);
   const query = useQuery<WhyResult>({
-    queryKey: ['treewalker', 'why', recordId, projectId ?? null],
+    queryKey: queryKeys.treewalker.why(recordId, projectId ?? null),
     queryFn: () => api.treewalker.getWhy(recordId as string, scope()),
     enabled,
     staleTime: TREEWALKER_CONFIG.staleTimeMs,

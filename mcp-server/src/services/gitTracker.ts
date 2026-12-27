@@ -16,6 +16,11 @@ import { join } from 'path';
 import { GitCorrelationService } from './gitCorrelation.js';
 import { getCurrentSession } from './session/SessionTracker.js';
 import { db } from '../config/database.js';
+import {
+  readSessionProjectRows,
+  readSessionProjectAndStartRows,
+  readSessionProjectRootRows,
+} from '../repos/gitSessionReadsRepo.js';
 import { logEvent } from '../middleware/eventLogger.js';
 import { logger } from '../utils/logger.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
@@ -68,7 +73,7 @@ export async function resolveSessionForGitTracker(): Promise<string | null> {
     return legacy; // act on legacy in shadow mode
   }
 
-  // mode === 'actor' (2b end state): never cross-actor — attribute to nothing.
+  // mode === 'actor' | 'connection' (2b end state): never cross-actor — attribute to nothing.
   return actorSafe;
 }
 
@@ -254,12 +259,9 @@ export class GitTracker {
       }
 
       // Get session project (single consolidated `sessions` table)
-      const sessionQuery = `
-        SELECT project_id FROM sessions WHERE id = $1
-      `;
-      const sessionResult = await db.query(sessionQuery, [sessionId]);
+      const sessionRows = await readSessionProjectRows(db, sessionId);
       
-      if (sessionResult.rows.length === 0 || !sessionResult.rows[0].project_id) {
+      if (sessionRows.length === 0 || !sessionRows[0].project_id) {
         return {
           hasActivity: false,
           newCommits: 0,
@@ -330,13 +332,9 @@ export class GitTracker {
       }
 
       // Get session project (single consolidated `sessions` table)
-      const sessionQuery = `
-        SELECT project_id, started_at
-        FROM sessions WHERE id = $1
-      `;
-      const sessionResult = await db.query(sessionQuery, [sessionId]);
+      const sessionRows = await readSessionProjectAndStartRows(db, sessionId);
 
-      if (sessionResult.rows.length === 0 || !sessionResult.rows[0].project_id) {
+      if (sessionRows.length === 0 || !sessionRows[0].project_id) {
         return {
           success: true,
           sessionId,
@@ -346,7 +344,7 @@ export class GitTracker {
         };
       }
 
-      const session = sessionResult.rows[0];
+      const session = sessionRows[0];
 
       // Check for commits in the last 5 minutes
       const recentCommitsResult = await GitCorrelationService.getRecentCommits({
@@ -399,20 +397,13 @@ export class GitTracker {
       }
 
       // Get project root directory (single consolidated `sessions` table)
-      const sessionQuery = `
-        SELECT p.root_directory, p.metadata->>'git_repo_path' as git_path
-        FROM sessions s
-        JOIN projects p ON s.project_id = p.id
-        WHERE s.id = $1
-      `;
-      
-      const result = await db.query(sessionQuery, [sessionId]);
-      if (result.rows.length === 0) {
+      const rootRows = await readSessionProjectRootRows(db, sessionId);
+      if (rootRows.length === 0) {
         logger.info('📁 Session not assigned to project - skipping file watching');
         return;
       }
 
-      const projectData = result.rows[0];
+      const projectData = rootRows[0];
       const projectPath = projectData.git_path || projectData.root_directory;
       
       if (!projectPath) {

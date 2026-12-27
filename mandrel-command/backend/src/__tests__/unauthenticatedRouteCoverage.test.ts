@@ -6,7 +6,7 @@
  * ## What was actually wrong
  *
  * Seven routes were 200-with-no-credential on prod and all seven tenants —
- * `POST /api/git/push-stats` (a state-changing WRITE), `/api/db-status` (postgres version
+ * a state-changing git-stats WRITE (since retired), `/api/db-status` (postgres version
  * + live pool internals), `/api/version` (node version + NODE_ENV), `/api/health`
  * (`process.memoryUsage()` + NODE_ENV), `/api/healthz` (pool internals + heap figures),
  * and the whole `/api/openapi/*` family (the complete API map). Two more,
@@ -147,17 +147,6 @@ describe('every served route is credential-gated or declared public', () => {
       'GET /api/readyz',          // readiness prober, reduced to ready/not-ready
       'POST /api/auth/login',     // you cannot authenticate to the authentication endpoint
     ]);
-  });
-
-  it('ANCHOR — POST /api/git/push-stats is no longer an unauthenticated WRITE', () => {
-    // The specific hole an earlier task was filed for: the only state-changing route on the
-    // whole surface anyone on the internet could call. Asserted on kind === 'authenticated'
-    // rather than "has a classification", so swapping the middleware back for a declare*
-    // marker is RED too.
-    const route = allRoutes.find((r) => label(r) === 'POST /api/git/push-stats');
-    expect(route).toBeDefined();
-    expect(route!.enforcedBy?.kind).toBe('authenticated');
-    expect(route!.classification?.kind).not.toBe('unauthenticated');
   });
 
   it('ANCHOR — the infra-metadata routes from an earlier change all require a credential', () => {

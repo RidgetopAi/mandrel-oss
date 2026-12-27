@@ -37,8 +37,11 @@ vi.unmock('crypto');
 vi.unmock('node:crypto');
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutorInProject } from './helpers/routeExecutorInProject.js';
 import { recordUrl, recordId8 } from '../config/commandUrlConfig.js';
+
+// The fixture project is each call's current project (see routeExecutorInProject).
+const routeExecutor = routeExecutorInProject(() => projectId);
 
 const STAMP = Date.now();
 const PROJ_NAME = `permalink-render-${STAMP}`;

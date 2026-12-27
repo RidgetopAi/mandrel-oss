@@ -96,7 +96,10 @@ import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { routeExecutor } from '../routes/index.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
+import { principalCtx } from './helpers/principalCtx.js';
 import { OP_REGISTRY } from '../config/opRegistry.js';
 // Derived, never hardcoded (C4): the embedded-context aggregate reads the ACTIVE embedder's
 // column, so the seeding below must write that same column at that same width. A literal
@@ -184,7 +187,7 @@ type Pair = {
 
 async function viaPublicTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /** Both response channels are in play across these tools: `data` (legacy) and `structuredContent`. */
@@ -919,7 +922,7 @@ describe('stats surfaces reconcile with their search surfaces', () => {
   test('session_list reports the SAME counts as session_get (one read model, two surfaces)', async () => {
     // NAME THE PROJECT. `viaPublicTool` passes no connection, so an
     // unscoped session_list resolves through the SHARED default session slot →
-    // `initializeSession` Priority 4 → `projects[0]`, ordered by `updated_at DESC`. This
+    // the retired ambient fallback Priority 4 → `projects[0]`, ordered by `updated_at DESC`. This
     // assertion passed only because `sessionProjectId` is the LAST project this file's
     // beforeAll inserts and therefore happened to sort first. Measured with one decoy
     // project carrying a future `updated_at`: the fixture session vanished from the list and
@@ -943,8 +946,8 @@ describe('stats surfaces reconcile with their search surfaces', () => {
   test('gateway surface agrees with the flat surface — context_stats and project_insights too', async () => {
     const conn = `recon-x-${STAMP}`;
     // context.stats
-    const gwCtx = await dispatchGateway('context', { action: 'stats', projectId }, { connectionId: conn });
-    const gwCtxA = await dispatchGateway('context', { action: 'stats', projectId, includeArchived: true }, { connectionId: conn });
+    const gwCtx = await dispatchGateway('context', { action: 'stats', projectId }, principalCtx(conn));
+    const gwCtxA = await dispatchGateway('context', { action: 'stats', projectId, includeArchived: true }, principalCtx(conn));
     expect(structured(gwCtx).totalContexts).toBe(
       structured(await viaPublicTool('context_stats', { projectId })).totalContexts,
     );
@@ -952,8 +955,8 @@ describe('stats surfaces reconcile with their search surfaces', () => {
     expect(structured(gwCtxA).totalContexts).not.toBe(structured(gwCtx).totalContexts);
 
     // project.insights
-    const gwPi = await dispatchGateway('project', { action: 'insights', projectId }, { connectionId: conn });
-    const gwPiA = await dispatchGateway('project', { action: 'insights', projectId, includeArchived: true }, { connectionId: conn });
+    const gwPi = await dispatchGateway('project', { action: 'insights', projectId }, principalCtx(conn));
+    const gwPiA = await dispatchGateway('project', { action: 'insights', projectId, includeArchived: true }, principalCtx(conn));
     expect(structured(gwPi).decisionsTotal).toBe(
       structured(await viaPublicTool('project_insights', { projectId })).decisionsTotal,
     );

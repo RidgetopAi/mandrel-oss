@@ -113,6 +113,16 @@ describe('an earlier change bug 2: a READ advances session liveness', () => {
     await db.end();
   });
 
+  // read-touch is OPT-IN now (default off). This file tests the opt-in path, so
+  // it turns the flag on; sessionReadOnlyLiveness.contract.test.ts pins the default.
+  const savedOnRead = SESSION_CONFIG.activityTouchOnRead;
+  beforeAll(() => {
+    SESSION_CONFIG.activityTouchOnRead = true;
+  });
+  afterAll(() => {
+    SESSION_CONFIG.activityTouchOnRead = savedOnRead;
+  });
+
   beforeEach(() => {
     resetActivityTouchState();
     ActiveSessionStore.clearAll();

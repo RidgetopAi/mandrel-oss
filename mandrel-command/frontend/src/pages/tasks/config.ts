@@ -10,23 +10,27 @@
  */
 import type { BadgeVariant } from '../../components/ui';
 import type { TaskStatus } from '../../types/task';
+import { TASK_RANGE_DAYS, type TaskRangeValue } from '@mandrel/contracts';
 import { TASKS_TITLE } from '../../config/fieldLimits';
 
 export const TASKS_CONFIG = {
-  /** Max rows pulled per list read (the board loads the project's tasks). Passed as the
-   *  `limit` query param — the backend now HONOURS it (GET /api/tasks is paginated), so this
-   *  is a real server-side bound, not a client hint. Set to 2000 (== backend
-   *  `TASK_LIST_CONFIG.defaultLimit`, byte-identical) so a full realistic project loads —
-   *  the old 500 dropped the tail of a 590-task project (e.g. the 3rd in_progress task) from
-   *  the board. The authoritative counts come from `/api/tasks/stats` (a COUNT, uncapped), so
-   *  the progress bar never undercounts even beyond 2000; per-column pagination is the real
-   *  long-term answer, 2000 is a soft-launch ceiling. */
-  listLimit: 2000,
+  /** OpsBar "Building now": the page size of its server-side `status=in_progress` read
+   *  (card view). The panel renders the first few; the default selected task is its first. */
+  opsBarLimit: 8,
+  /** The List view's page size (card view); "Load more" grows it by this much. */
+  listPageSize: 60,
+  /** Analytics: the page size of EACH open-status read (todo / in_progress / blocked). */
+  analyticsOpenLimit: 500,
+  /** The List view's search box → server `search` param debounce, so typing does not
+   *  fire a read per keystroke. */
+  searchDebounceMs: 300,
+  /** The row projection every Tasks-page list read outside the Board asks for. */
+  cardView: 'card' as const,
   /**
    * The Board's PER-COLUMN page size (an earlier task — PER-COLUMN PAGING). Each column
    * fetches its OWN rows server-side (`useTaskColumnPage`, a `status`/`stage` filter +
    * this `limit`), so a column's volume can never spend another column's row budget —
-   * the failure mode the shared `listLimit` cap had once a project passed it (the
+   * the failure mode a shared whole-project cap had once a project passed it (the
    * terminal-order fix, an earlier change, sorts every completed-implying row after every open
    * one, so the shared cap starved EXCLUSIVELY the terminal columns: Done / Merged /
    * Deployed). The header count is the column's REAL total (`COUNT(*) OVER()`,
@@ -64,7 +68,7 @@ export const TASKS_CONFIG = {
    * is the column itself. At `TASKS_TITLE.max` the slice can never remove a character any
    * of the three sites could have shown, and it is still a hard ceiling. `varcharColumn()`
    * sets `max === length`, and that length is pinned to the live `information_schema` by
-   * the existing backend/frontend fieldLimits guards — so there is no free number here.
+   * the backend's DB-backed fieldLimits test — so there is no free number here.
    */
   titlePreviewChars: TASKS_TITLE.max,
 } as const;
@@ -119,11 +123,11 @@ export const ANALYTICS_CONFIG = {
  * aging) are point-in-time and read the current set regardless.
  */
 export const RANGE_OPTIONS = [
-  { value: '7d', label: '7d', days: 7 },
-  { value: '30d', label: '30d', days: 30 },
-  { value: '90d', label: '90d', days: 90 },
-  { value: 'all', label: 'All', days: null },
-] as const;
+  { value: '7d', label: '7d', days: TASK_RANGE_DAYS['7d'] },
+  { value: '30d', label: '30d', days: TASK_RANGE_DAYS['30d'] },
+  { value: '90d', label: '90d', days: TASK_RANGE_DAYS['90d'] },
+  { value: 'all', label: 'All', days: TASK_RANGE_DAYS.all },
+] as const satisfies ReadonlyArray<{ value: TaskRangeValue; label: string; days: number | null }>;
 
 export type RangeValue = (typeof RANGE_OPTIONS)[number]['value'];
 
@@ -255,10 +259,10 @@ export const DEFAULT_TASK_PRIORITY: TaskPriority = 'medium';
 /**
  * The task TYPE enum — the SINGLE runtime source for the type Select in the drawer. Kept
  * byte-identical to `CreateTaskRequest.type` and the backend zod `TaskTypeSchema`
- * (`general | feature | bug | refactor | test | docs | devops`). Same rationale as
+ * (`general | feature | bug | refactor | test | review | docs | devops`). Same rationale as
  * TASK_PRIORITIES: config home for an enum a generated type can't enumerate at runtime.
  */
-export const TASK_TYPES = ['general', 'feature', 'bug', 'refactor', 'test', 'docs', 'devops'] as const;
+export const TASK_TYPES = ['general', 'feature', 'bug', 'refactor', 'test', 'review', 'docs', 'devops'] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 /** type → {value,label} options for the drawer Select. */
@@ -271,7 +275,7 @@ export const DEFAULT_TASK_TYPE: TaskType = 'general';
 
 /**
  * task `type` → Badge tint (the mock's type badge). Keys are the real Mandrel task
- * types (`general | feature | bug | refactor | test | docs | devops`). Anything unmapped
+ * types (`general | feature | bug | refactor | test | review | docs | devops`). Anything unmapped
  * falls back to `neutral`.
  */
 export const TYPE_TINT: Record<string, BadgeVariant> = {
@@ -280,6 +284,7 @@ export const TYPE_TINT: Record<string, BadgeVariant> = {
   refactor: 'blue',
   docs: 'violet',
   test: 'amber',
+  review: 'violet',
   devops: 'blue',
   general: 'neutral',
 } as const;

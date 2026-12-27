@@ -43,7 +43,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { RECALL_CONCISE_MAXLEN, RECALL_DEFAULT_FORMAT } from '../config/recallConfig.js';
 import { explainTrust } from '../services/trustModel.js';
 import type { Trust } from '../services/trustModel.js';

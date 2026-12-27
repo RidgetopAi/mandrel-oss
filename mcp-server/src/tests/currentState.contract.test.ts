@@ -50,7 +50,8 @@ import {
   effectiveProviders,
   effectiveArtifactTypes,
 } from '../config/artifactRefConfig.js';
-import { validateArtifactRef } from '../services/artifactRef.js';
+import { validateArtifactRef } from '../config/artifactRef.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `current-state-conn-${STAMP}`;
@@ -66,7 +67,7 @@ function responseText(resp: any): string {
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function storeContext(content: string, type: string, metadata?: any): Promise<string> {
@@ -153,7 +154,7 @@ describe('recall_thread altitude:current — the deterministic current-state rea
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     // ── SHAPE 1 — completed AND released ────────────────────────────────────
     releasedRoot = await createTask('RELEASED root — ship the thing', 'completed', artifactMetadata());

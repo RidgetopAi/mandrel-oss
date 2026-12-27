@@ -21,8 +21,9 @@
  *      the silent default.
  *
  * WHAT THIS GUARD DOES **NOT** COVER, stated so nobody reads more into a green than is
- * there: the mandrel-command mirror is a different package and is pinned by its own guard,
- * `mandrel-command/backend/src/__tests__/recordHeadlineDrift.test.ts`. And the frontend
+ * there: the algorithm lives in `@mandrel/contracts`; the mandrel-command backend calls the
+ * same function and runs the same literal cases in
+ * `mandrel-command/backend/src/__tests__/recordTitleHeadline.test.ts`. And the frontend
  * (`mandrel-command/frontend/src/pages/contexts/parts.tsx`) has its own `contextTitle` off
  * `CONTEXTS_CONFIG.titlePreviewChars`; it is config-shaped already but is NOT pinned to this
  * budget, and no assertion here claims otherwise.
@@ -32,6 +33,7 @@ import { describe, it, expect } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RECORD_HEADLINE_DEFAULTS } from '@mandrel/contracts';
 import {
   RECORD_HEADLINE_CONFIG,
   deriveRecordHeadline,
@@ -162,7 +164,7 @@ describe('record headline — one config, every surface', () => {
     // The generic scan above already forbids `left(<expr>, <digits>)` anywhere in this file;
     // this pins the positive half — the context projection emits NO title expression at all
     // and the row mapper derives it from the shared config.
-    const sql = read(join('src', 'services', 'lexicalSearch.ts'));
+    const sql = read(join('src', 'repos', 'lexicalSearchRepo.ts'));
     expect(sql).toMatch(/titleExpr:\s*null/);
     expect(sql).toContain('deriveTypedRecordHeadline');
   });
@@ -254,5 +256,33 @@ describe('record headline — behaviour', () => {
     // The number that justifies the number (an earlier task's measurement + this file's own).
     expect(maxChars).toBeGreaterThanOrEqual(141);
     expect(maxChars).toBeGreaterThan(RECORD_HEADLINE_CONFIG.minChars);
+  });
+});
+
+describe('record headline — literal cases through the contracts rule (re-export path)', () => {
+  // The SAME literals run in the backend's recordTitleHeadline.test.ts through `contextTitle`.
+  it('the config is the contracts defaults (this package only overrides the env budget)', () => {
+    expect(RECORD_HEADLINE_DEFAULTS.maxChars).toBe(180);
+    expect(RECORD_HEADLINE_CONFIG).toMatchObject({ ...RECORD_HEADLINE_DEFAULTS });
+  });
+
+  it('a 300-character single sentence clips to 180 characters ending in the ellipsis', () => {
+    const out = deriveRecordHeadline('a'.repeat(300))!;
+    expect(out.length).toBe(180);
+    expect(out.endsWith('…')).toBe(true);
+    expect(out).toBe('a'.repeat(179) + '…');
+  });
+
+  it('a text whose first sentence ends inside the budget is cut at that sentence', () => {
+    const sentence =
+      'The guard went red because the mutation landed, the control stayed green, and the ' +
+      'unmutated run agreed with both.';
+    expect(deriveRecordHeadline(sentence + ' ' + 'trailing prose that will not fit '.repeat(20))).toBe(
+      sentence + '…',
+    );
+  });
+
+  it('empty content gives null here (the backend renders its own empty title)', () => {
+    expect(deriveRecordHeadline('')).toBeNull();
   });
 });

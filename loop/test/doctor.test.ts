@@ -42,11 +42,12 @@ async function exec(
     env,
     ...(cmd === 'doctor' ? { board: opts.board ?? (() => new FakeBoard()) } : {}),
     auth: { uid: () => opts.uid ?? 1000, ghAuthOk: () => opts.gh ?? false },
+    doctor: { binOnPath: () => true },
   });
   return { code, output: lines.join('\n') };
 }
 
-const allSet = { HOME: emptyHome, MANDREL_TOKEN: TOKEN, CLAUDE_CODE_OAUTH_TOKEN: TOKEN, ANTHROPIC_API_KEY: TOKEN, GH_TOKEN: TOKEN };
+const allSet = { HOME: emptyHome, GIT_CONFIG_NOSYSTEM: '1', MANDREL_TOKEN: TOKEN, CLAUDE_CODE_OAUTH_TOKEN: TOKEN, ANTHROPIC_API_KEY: TOKEN, GH_TOKEN: TOKEN };
 
 /** A board on `fake` built the way the CLI builds one, holding the fake's token (or `token`). */
 const mcpBoard = (fake: FakeMandrel, token: string = FAKE_TOKEN) => () =>
@@ -120,11 +121,16 @@ describe('childEnv', () => {
     const e = childEnv({ PATH: '/bin', HOME: '/h', LANG: 'C', ANTHROPIC_API_KEY: 'k', MANDREL_TOKEN: 'm', GH_TOKEN: 'g', FOO: 'x' });
     expect(Object.keys(e).sort()).toEqual(['ANTHROPIC_API_KEY', 'HOME', 'LANG', 'PATH']);
   });
+
+  it("passes git's config-location variables through", () => {
+    const e = childEnv({ GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: '/s', GIT_CONFIG_GLOBAL: '/g', FOO: 'x' });
+    expect(e).toEqual({ GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: '/s', GIT_CONFIG_GLOBAL: '/g' });
+  });
 });
 
 
 describe('doctor live checks', () => {
-  const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH!, HOME: emptyHome } });
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH!, HOME: emptyHome, GIT_CONFIG_NOSYSTEM: '1' } });
 
   function repo(name: string, identity = true): string {
     const dir = join(ROOT, name);
@@ -159,6 +165,12 @@ describe('doctor live checks', () => {
   it('exits 0 when every live check is healthy', async () => {
     const r = await exec('doctor', allSet, { config: cfg(withRemote(repo('ok'))) });
     expect(r.output).toContain('all checks passed');
+    expect(r.code).toBe(0);
+  });
+
+  it('reports the worker as off when worker.enabled is false', async () => {
+    const r = await exec('doctor', allSet, { config: configFile({ worker: { enabled: false }, repos: { 'repo:r': { path: withRemote(repo('byo-off')), gate: 'true' } } }) });
+    expect(r.output).toContain('doctor: worker: off (critic + merge only)');
     expect(r.code).toBe(0);
   });
 
@@ -271,11 +283,40 @@ describe('doctor live checks', () => {
     expect(r.output).toContain('git-ls-remote');
   });
 
+  it('passes a remote-less repo in direct mode, but not in pr mode', async () => {
+    const direct = configFile({ merge: { mode: 'direct' }, repos: { 'repo:r': { path: repo('norem'), gate: 'true' } } });
+    const d = await exec('doctor', allSet, { config: direct });
+    expect(d.output).not.toContain('git-ls-remote');
+    expect(d.code).toBe(0);
+    const pr = configFile({ merge: { mode: 'pr' }, repos: { 'repo:r': { path: repo('norem-pr'), gate: 'true' } } });
+    expect((await exec('doctor', { ...allSet }, { config: pr, gh: true })).output).toContain('git-ls-remote');
+  });
+
   it('exits 2 naming git-identity when git has no user.email', async () => {
     const r = await exec('doctor', allSet, { config: cfg(withRemote(repo('noid', false))) });
     expect(r.code).toBe(2);
     expect(r.output).toContain('git-identity');
     expect(r.output).toContain('user.email');
+  });
+
+  // Recreates the prod host on any box: a SYSTEM gitconfig carrying user.email.
+  describe('with a system gitconfig that sets user.email', () => {
+    const systemConfig = join(ROOT, 'system-gitconfig');
+    writeFileSync(systemConfig, '[user]\n\temail = leak@example.invalid\n\tname = Leak\n');
+
+    it('still exits 2 naming git-identity when GIT_CONFIG_NOSYSTEM is set', async () => {
+      const env = { ...allSet, GIT_CONFIG_SYSTEM: systemConfig };
+      const r = await exec('doctor', env, { config: cfg(withRemote(repo('noid-sys', false))) });
+      expect(r.code).toBe(2);
+      expect(r.output).toContain('git-identity');
+    });
+
+    it('exits 0 without GIT_CONFIG_NOSYSTEM: doctor reads the system config, as real git does', async () => {
+      const { GIT_CONFIG_NOSYSTEM: _omit, ...env } = { ...allSet, GIT_CONFIG_SYSTEM: systemConfig };
+      const r = await exec('doctor', env, { config: cfg(withRemote(repo('noid-sys2', false))) });
+      expect(r.output).not.toContain('git-identity');
+      expect(r.code).toBe(0);
+    });
   });
 });
 

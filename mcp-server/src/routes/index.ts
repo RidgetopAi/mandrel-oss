@@ -3,6 +3,7 @@
  * Dispatches tool calls to appropriate domain route handlers
  */
 
+import { ACTIVITY_TOUCH_EXEMPT_OPS } from '../config/sessionConfig.js';
 import { formatMcpError, isErrorResult } from '../utils/mcpFormatter.js';
 import { db } from '../config/database.js';
 import { attachArchiveDisclosure, ALL_PROJECTS } from '../services/archiveDisclosure.js';
@@ -11,37 +12,32 @@ import type { McpResponse } from '../utils/mcpFormatter.js';
 import { logger } from '../utils/logger.js';
 import { ensureActiveSession } from '../services/session/SessionTracker.js';
 import { shadowCompareResolution, SessionLifecycleService } from '../services/session/domain/lifecycle/index.js';
-import { SESSION_CONFIG } from '../config/sessionConfig.js';
+import { SESSION_CONFIG, isActorFamilyMode } from '../config/sessionConfig.js';
+import type { SessionCreationReason } from '../config/sessionIdentityConfig.js';
 import { normalizeActor } from '../config/actorRegistry.js';
 import { recordEnsureFailure } from '../utils/sessionObservability.js';
 import { projectHandler } from '../handlers/project.js';
-import {
-  resolveProjectBinding,
-  auditProjectResolution,
-  explicitProjectTargetParams,
-  scopeNarrowingNotice,
-  PROJECT_SCOPE_NARROWED_KEY,
-  PROJECT_SCOPE_NARROWED_LOG_PREFIX,
-  type ProjectBindingResolution,
-} from '../services/projectBinding.js';
+import { handleSessionGitPush } from '../handlers/sessionGitPush.js';
+import { handleBranchPin, handleFeedback } from '../handlers/sideDoorOps.js';
+import { resolveProjectBinding, auditProjectResolution, explicitProjectTargetParams, scopeNarrowingNotice, PROJECT_SCOPE_NARROWED_KEY, PROJECT_SCOPE_NARROWED_LOG_PREFIX, type ProjectBindingResolution } from '../services/projectBinding.js';
+import { assertCallGates, type CallerTokenRole } from '../services/callGates.js';
 import { runWithProjectScope } from '../services/effectiveProjectScope.js';
 import { enforceCallerIdentity } from '../services/callerIdentityGuard.js';
-import { opEffect } from '../config/opRegistry.js';
-import {
-  attributionNoticeKey,
-  markNoticed,
-  renderConfiguredAttributionNotice,
-  shouldNotice,
-  ATTRIBUTION_NOTICE_KEY,
-} from '../services/attributionNotice.js';
+import { isProjectScopeRefusal, projectScopeRefusal } from '../services/projectScopeRefusal.js';
+import { opEffect, OP_REGISTRY } from '../config/opRegistry.js';
+import { attributionNoticeKey, markNoticed, renderConfiguredAttributionNotice, shouldNotice, ATTRIBUTION_NOTICE_KEY } from '../services/attributionNotice.js';
 import { MandrelClassifiedError } from '../utils/mcpErrorStatus.js';
 
 // Import all route modules
+import type { CallContext } from '../identity/callContext.js';
+import { authorizeCall } from '../services/authorizeEnforce.js';
+import type { RouteContext } from '../types/routeContext.js';
 import { systemRoutes } from './system.routes.js';
 import { contextRoutes } from './context.routes.js';
 import { projectRoutes } from './project.routes.js';
 import { decisionsRoutes } from './decisions.routes.js';
 import { tasksRoutes } from './tasks.routes.js';
+import { taskAttachmentRoutes } from './taskAttachments.routes.js';
 import { searchRoutes } from './search.routes.js';
 import { linksRoutes } from './links.routes.js';
 import { recallRoutes } from './recall.routes.js';
@@ -50,82 +46,38 @@ import { branchRoutes } from './branch.routes.js';
 import { sessionRoutes } from './session.routes.js';
 import { artifactRoutes } from './artifact.routes.js';
 
-/**
- * Execution context passed through route handlers
- */
-export interface RouteContext {
-  connectionId?: string;
-  /**
-   * TRANSPORT IDENTITY MARKER. Did the caller PRESENT a connection
-   * identity, or did the transport substitute a shared literal for it?
-   *
-   * `false` is the whole point: `server/healthServer.ts` collapses an ABSENT
-   * `X-Connection-ID` into the literal `'http-default'` BEFORE dispatch, so by the time a
-   * call reaches here "absent" and "explicitly named http-default" are the same string and
-   * nothing downstream can tell them apart. Passing `undefined` instead does not recover it
-   * — 16 downstream sites substitute a SECOND shared literal, `'default-session'`. The only
-   * way the information survives to a guard is to carry it explicitly, which is this field.
-   *
-   * `undefined` means "not a transport that reads request identity" — an in-process caller,
-   * a test, a background job. Those never shared a slot with a customer. A TRANSPORT does
-   * not get to leave it undefined: see TransportRouteContext below, where it is REQUIRED.
-   *
-   * Consumed by services/callerIdentityGuard.ts. Nothing else branches on it — in
-   * particular `connectionId` is NOT rewritten, so the resolution of every call is
-   * byte-for-byte what it was (legacy == today for everything not rejected).
-   */
-  identified?: boolean;
-  /**
-   * Sessions Foundation Phase 1: the principal that owns this call, derived at the edge
-   * (HTTP bridge X-Actor-ID header / stdio MANDREL_ACTOR env / remote declared header /
-   * REST auth `sub`). Threaded ONLY into lazy session creation for attribution — never
-   * into resolution in Phase 1.
-   */
-  actor?: string;
-  /**
-   * PROJECT BINDING: the raw `X-Mandrel-Project` header this connection
-   * declared — an autonomous client stating, as configuration, which project it is scoped
-   * to. Undefined for every client that does not configure one (the default, and every
-   * human), in which case the process-wide `MANDREL_PROJECT_ID` env is consulted and, if
-   * that is unset too, there is NO binding and resolution is untouched.
-   * See services/projectBinding.ts for the precedence ladder.
-   */
-  projectBinding?: string;
-  /**
-   * THE AGENT LOOP THIS CALL BELONGS TO — the identity a branch POSITION is
-   * keyed on, when the caller declares one (`X-Loop-ID`).
-   *
-   * WHY IT IS NOT `connectionId`: measured 2026-08-27, one `claude` process hosts a
-   * coordinator and eight subagents and multiplexes all nine over THREE shared stdio bridge
-   * processes, every one of which declares the SAME `X-Connection-ID`. A connection is a
-   * TRANSPORT; a loop is an AGENT. Keying position on the transport made one
-   * `branch_positions` row the position of nine agents at once.
-   *
-   * Undefined for every caller that declares none — and then position keying falls back to
-   * the connection identity SCOPED BY ACTOR, exactly as `resolvePositionKeys` documents.
-   */
-  loopId?: string;
-}
+export type { RouteContext };
 
 /**
- * THE CONTEXT A **TRANSPORT** CONSTRUCTS — identical to RouteContext except
- * that `identified` is REQUIRED.
- *
- * This is the compiler doing the work a convention would otherwise have to do. Every surface
- * that turns an inbound request into a tool call — the flat HTTP bridge
- * (server/healthServer.ts), the streamable `/mcp` transport (server/remoteMcpTransport.ts),
- * the stdio server (server/MandrelMcpServer.ts) — types its executor context as this, so a
- * FOURTH transport added tomorrow does not compile until it has decided whether its callers
- * present an identity (TS2741, "Property 'identified' is missing"). A guard that depends on
- * a marker every transport must remember to set is a guard with a countdown on it; making
- * the omission a build error is the only version of that promise that cannot rot
- * (prefer the compiler so a second, weaker copy of the rule cannot exist).
- *
- * RouteContext itself keeps the field optional because its other callers — in-process code,
- * the tick, ~100 test call sites — are not transports and have no request identity to read.
+ * THE CONTEXT A **TRANSPORT** CONSTRUCTS — RouteContext with `identified`
+ * REQUIRED. Every surface that turns an inbound request into a tool call (the flat HTTP
+ * bridge, the streamable `/mcp` transport, the stdio server) types its executor context as
+ * this, so a FOURTH transport does not compile until it has decided whether its callers
+ * present an identity (TS2741). Making the omission a build error is the only version of that
+ * promise that cannot rot. RouteContext keeps the field optional because its
+ * other callers (in-process code, the tick, ~100 test call sites) have no request identity.
  */
 export interface TransportRouteContext extends RouteContext {
   identified: boolean;
+  /**
+   * EVERY per-request identity field a transport reads off the wire is REQUIRED here (the value
+   * may be `undefined` = "this request declared none", but the key must be written).
+   * `loopId` and `tokenRole` were optional, so MandrelMcpServer.executeMcpTool
+   * rebuilt the context from four named fields and silently dropped both — a scoped-token
+   * request reached the punch-write role checks with NO role (a role-forbidden write
+   * succeeded). Required keys make a future field a compile error at every producer, and
+   * executeMcpTool forwards the whole object rather than re-enumerating its fields.
+   */
+  actor: string | undefined;
+  projectBinding: string | undefined;
+  loopId: string | undefined;
+  tokenRole: CallerTokenRole | undefined;
+  /** the scoped token's own identity (undefined = not a scoped token). */
+  tokenPrincipal: string | undefined;
+  /** a transport must state what the client declared (undefined = nothing). */
+  declaredConnectionId: string | undefined;
+  /** W3.2 punch 8: the CallContext the transport built (undefined = none built). Carried, never read. */
+  call: CallContext | undefined;
 }
 
 /**
@@ -155,6 +107,19 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set<string>([
 ]);
 
 /**
+ * Every MUTATING task op (task_create/update/bulk_update/delete/restore/claim/renew/release),
+ * DERIVED from the op registry (category 'Task Management' + effect 'write') so a newly
+ * registered task write op is covered automatically — there is no second list to forget
+ *. Under requireActor these are refused without an actor exactly
+ * like an ACTION_TOOLS write; reads (task_list, task_details, task_progress_summary) are not.
+ * task_claim/renew/release are NOT in ACTION_TOOLS (they must not lazily mint a session), so
+ * before this set the actor requirement silently skipped them.
+ */
+export const ACTOR_REQUIRED_TASK_OPS: ReadonlySet<string> = new Set<string>(
+  OP_REGISTRY.filter((o) => o.category === 'Task Management' && o.effect === 'write').map((o) => o.opId)
+);
+
+/**
  * Lazily ensure a DB session exists for this connection BEFORE a content-
  * producing tool writes, so the write attaches to the correct per-connection
  * session. Inherits the connection's CURRENT project; a later project_switch
@@ -179,7 +144,7 @@ export class ActorRequirementError extends MandrelClassifiedError {
   /**
    * WAS a bare `new Error(...)`. A bare Error carries no code at all, so the
    * transport had nothing to classify it by: it fell to the unclassified default, and — since
-   * routeExecutorInner returns it IN BAND rather than throwing it to the express catch — the
+   * routeExecutorInner returns it inline rather than throwing it to the express catch — the
    * caller was told **200 OK** for a write that was refused. Measured at the real HTTP
    * surface before this change.
    *
@@ -220,66 +185,7 @@ export async function ensureSessionForAction(toolName: string, connectionId?: st
   }
 
   try {
-    const connId = connectionId ?? 'stdio';
-
-    // SHADOW WIRING (Phase 2a, INERT at the default). Only when resolverMode === 'shadow':
-    // compute the legacy resolution AND the new resolveSession() READ-ONLY, log agree/disagree,
-    // and bump the shadow counters — BEFORE the (unchanged) legacy ensure below runs, so both
-    // observe the same pre-action state. In 'legacy' mode this block is skipped entirely and the
-    // code path from here down is byte-identical to before Phase 2a. resolverMode never reaches
-    // 'actor' in 2a (that's the 2b cutover), but if it did we still fall through to legacy here —
-    // acting on the new resolver is deliberately NOT wired in this phase.
-    if (SESSION_CONFIG.resolverMode === 'shadow') {
-      await shadowCompareResolution({ connectionId: connId, actor });
-    }
-
-    // Resolve the connection's current project (same key the route layer uses).
-    let projectId: string | undefined;
-    try {
-      await projectHandler.initializeSession(connId);
-      // PROJECT-SCOPE: effective — the session row this gate creates must be pinned to the
-      // project the call's writes will actually land in; for a bound client that is the binding.
-      projectId = (await projectHandler.getCurrentProjectId(connId)) ?? undefined;
-    } catch {
-      projectId = undefined;
-    }
-
-    // ACTOR MODE (Phase 2b cutover, INERT unless resolverMode === 'actor'): the action gate
-    // resolves/creates the session by ACTOR (explicit → pin → newest-open → advisory-locked
-    // create with connection_id NULL), reactivating a resumed session and caching it per
-    // connection. legacy/shadow fall through to the byte-identical connection-keyed path below.
-    if (SESSION_CONFIG.resolverMode === 'actor') {
-      const sessionId = await SessionLifecycleService.ensureSessionForActor({
-        actor,
-        connectionId: connId,
-        projectId,
-        // W3: a session minted HERE exists because a content-producing tool
-        // needed one. Declared explicitly at the call site (not inherited from a default) so
-        // the recorded reason is the one THIS path actually knows.
-        creationReason: 'automatic-write',
-      });
-      logger.info(
-        `📋 Lazy session ready for action '${toolName}' (actor mode): ${sessionId.substring(0, 8)}... (connection: ${connId})`
-      );
-      return;
-    }
-
-    const sessionId = await ensureActiveSession(
-      projectId,
-      undefined, // title
-      undefined, // description
-      undefined, // sessionGoal
-      undefined, // tags
-      undefined, // aiModel
-      connId,    // connectionId — isolates this session to this connection
-      actor,     // Phase 1: stamp the derived actor on a newly-created session (attribution)
-      // W3: the legacy-mode twin of the actor-mode branch above — a session
-      // minted here exists because a content-producing tool needed one. Declared explicitly.
-      'automatic-write'
-    );
-    logger.info(
-      `📋 Lazy session ready for action '${toolName}': ${sessionId.substring(0, 8)}... (connection: ${connId})`
-    );
+    await resolveOrCreateSession(toolName, connectionId, actor, 'automatic-write');
   } catch (error) {
     // Never block the user action on a session-tracking failure. Emit a VISIBLE counter so this
     // fail-open path (attribution silently lost — F3) is observable, not just logged.
@@ -288,6 +194,83 @@ export async function ensureSessionForAction(toolName: string, connectionId?: st
       metadata: { error: (error as Error)?.message }
     });
   }
+}
+
+/**
+ * THE ONE session resolve-or-create for a (connection, actor) — shared by the lazy action gate
+ * above (reason 'automatic-write') and the streamable /mcp CONNECT path (reason 'connect').
+ * Sharing it is the point: a client that connects and a client that writes resolve
+ * the session THE SAME WAY (legacy: connection-keyed; actor mode: explicit → pin → newest-open →
+ * create), so the first write after `initialize` lands in the SAME session and never mints a
+ * duplicate. Throws on failure; the action gate swallows (fail-open), the connect path logs.
+ */
+export async function resolveOrCreateSession(
+  label: string,
+  connectionId: string | undefined,
+  actor: string | undefined,
+  creationReason: SessionCreationReason
+): Promise<string> {
+  const connId = connectionId ?? 'stdio';
+  // SHADOW WIRING (Phase 2a, INERT at the default). Only when resolverMode === 'shadow':
+  // compute the legacy resolution AND the new resolveSession() READ-ONLY, log agree/disagree,
+  // and bump the shadow counters — BEFORE the (unchanged) legacy ensure below runs, so both
+  // observe the same pre-action state. In 'legacy' mode this block is skipped entirely and the
+  // code path from here down is byte-identical to before Phase 2a. resolverMode never reaches
+  // 'actor' in 2a (that's the 2b cutover), but if it did we still fall through to legacy here —
+  // acting on the new resolver is deliberately NOT wired in this phase.
+  if (SESSION_CONFIG.resolverMode === 'shadow') {
+    await shadowCompareResolution({ connectionId: connId, actor });
+  }
+
+  // Resolve the connection's current project (same key the route layer uses).
+  let projectId: string | undefined;
+  try {
+    // PROJECT-SCOPE: effective — the session row this gate creates must be pinned to the
+    // project the call's writes will actually land in; for a bound client that is the binding.
+    projectId = (await projectHandler.getCurrentProjectId()) ?? undefined;
+  } catch {
+    projectId = undefined;
+  }
+
+  // ACTOR MODE (Phase 2b cutover, INERT unless resolverMode === 'actor'): the action gate
+  // resolves/creates the session by ACTOR (explicit → pin → newest-open → advisory-locked
+  // create with connection_id NULL), reactivating a resumed session and caching it per
+  // connection. legacy/shadow fall through to the byte-identical connection-keyed path below.
+  if (isActorFamilyMode(SESSION_CONFIG.resolverMode)) {
+    // Mode 'connection' keys by the call's DECLARED X-Connection-ID (ambient scope), never by
+    // connId — see services/session/domain/lifecycle/sessionConnectionKey.ts.
+    const sessionId = await SessionLifecycleService.ensureSessionForActor({
+      actor,
+      connectionId,
+      projectId,
+      // W3: a session minted HERE exists because a content-producing tool
+      // needed one. Declared explicitly at the call site (not inherited from a default) so
+      // the recorded reason is the one THIS path actually knows.
+      creationReason,
+    });
+    logger.info(
+      `📋 Lazy session ready for action '${label}' (actor mode): ${sessionId.substring(0, 8)}... (connection: ${connId})`
+    );
+    return sessionId;
+  }
+
+  const sessionId = await ensureActiveSession(
+    projectId,
+    undefined, // title
+    undefined, // description
+    undefined, // sessionGoal
+    undefined, // tags
+    undefined, // aiModel
+    connId,    // connectionId — isolates this session to this connection
+    actor,     // Phase 1: stamp the derived actor on a newly-created session (attribution)
+    // W3: the legacy-mode twin of the actor-mode branch above — a session
+    // minted here exists for the reason the CALLER declared (write gate / connect).
+    creationReason
+  );
+  logger.info(
+    `📋 Lazy session ready for action '${label}': ${sessionId.substring(0, 8)}... (connection: ${connId})`
+  );
+  return sessionId;
 }
 
 /**
@@ -311,6 +294,7 @@ export async function ensureSessionForAction(toolName: string, connectionId?: st
  * canonical machine channel mirroring it.
  */
 function ensureStructuredContent(resp: McpResponse): McpResponse {
+  if (isProjectScopeRefusal(resp)) return resp; // W3.2 punch 14: the refusal envelope keeps its shape
   const ok = !isErrorResult(resp);
   let structured: Record<string, any>;
 
@@ -424,9 +408,8 @@ function annotateScopeNarrowing(
  *
  * For a BOUND client the resolution is already known (the gate above computed it). For an
  * UNBOUND client the project comes from rung 3, so we read it exactly the way the route
- * about to run will — `projectHandler.getCurrentProjectId(connectionId)` — and this is a
- * pure READ: `ensureSessionForAction` has just run `initializeSession` for the same
- * connection in the same tick, so no state is created or mutated here.
+ * about to run will — `projectHandler.getCurrentProjectId()` — a pure READ: no state is
+ * created or mutated here.
  *
  * Never throws: a failure to read the current project degrades to an audit line with
  * `projectId=none`, which is itself the visible signal (a past incident — no silent degrade).
@@ -440,13 +423,12 @@ async function auditWrite(
   let projectName = binding.projectName;
   if (!projectId) {
     try {
-      const connId = context?.connectionId ?? 'default-session';
       // PROJECT-SCOPE: effective — the audit line records WHERE the write landed, so it must
       // read the same effective scope the route about to run reads. (Reached only when the
       // binding produced no id, i.e. the unbound path, where effective == rung 3.)
-      projectId = (await projectHandler.getCurrentProjectId(connId)) ?? undefined;
+      projectId = (await projectHandler.getCurrentProjectId()) ?? undefined;
       if (projectId) {
-        projectName = (await projectHandler.getProject(projectId))?.name;
+        projectName = (await projectHandler.resolveProject(projectId))?.name;
       }
     } catch {
       projectId = undefined;
@@ -489,7 +471,7 @@ async function applyArchiveDisclosure(
   resp: McpResponse,
   toolName: string,
   args: any,
-  context?: RouteContext
+  _context?: RouteContext
 ): Promise<McpResponse> {
   const decl = ARCHIVE_DISCLOSURE_OPS[toolName];
   if (!decl) return resp;
@@ -515,13 +497,11 @@ async function applyArchiveDisclosure(
     args?.projectId ?? (typeof args?.project === 'string' ? args.project : undefined);
   if (!projectId) {
     try {
-      const sessionId = context?.connectionId || 'default-session';
-      await projectHandler.initializeSession(sessionId);
       // PROJECT-SCOPE: effective — the same resolution the routes themselves perform (arg
       // first, else the connection's current project). Under a binding this is the bound
       // project; unbound it is rung 3. The disclosure must describe the SAME population the
       // op just read, so it must resolve the project the same way the op did.
-      projectId = (await projectHandler.getCurrentProjectId(sessionId)) || undefined;
+      projectId = (await projectHandler.getCurrentProjectId()) || undefined;
     } catch {
       // No project in scope is not an error here — it means there is no population to
       // describe, so the block is omitted rather than fabricated.
@@ -539,7 +519,7 @@ async function applyArchiveDisclosure(
 }
 
 /**
- * WHAT `routeExecutorInner` HANDS BACK OUT OF BAND (see THE RESOLUTION SINK below).
+ * WHAT `routeExecutorInner` HANDS BACK by side channel (see THE RESOLUTION SINK below).
  * Both members exist for the same structural reason: the decision is made deep inside the
  * inner executor, and the response it shaped only exists outside it.
  */
@@ -631,6 +611,14 @@ export async function routeExecutor(toolName: string, args: any, context?: Route
       actor: context?.actor,
       // the declared agent-loop identity, read back by position keying.
       loopId: context?.loopId,
+      // Migration 114 / D6: the credential's scoped role, enforced on punch writes.
+      tokenRole: context?.tokenRole === 'read' ? undefined : context?.tokenRole,
+      tokenPrincipal: context?.tokenRole === 'read' ? undefined : context?.tokenPrincipal,
+      // the client-DECLARED X-Connection-ID, read back by session keying.
+      declaredConnectionId: context?.declaredConnectionId,
+      call: context?.call,
+      // a heartbeat is proof-of-life, never content activity.
+      suppressActivityTouch: ACTIVITY_TOUCH_EXEMPT_OPS.has(toolName),
     },
     async () => {
       // THE RESOLUTION SINK. `routeExecutorInner` owns the switch and returns from ~70 places,
@@ -665,12 +653,10 @@ async function routeExecutorInner(
   resolved?: RouteResolution
 ): Promise<McpResponse> {
   try {
+    assertCallGates(toolName, context); // first gates: an unhonourable delegation header or a read token's write touches nothing
     // Log deprecation warning for old tool names
     const deprecatedTools = ['aidis_ping', 'aidis_status', 'aidis_help', 'aidis_explain', 'aidis_examples'];
-    if (deprecatedTools.includes(toolName)) {
-      const newName = toolName.replace('aidis_', 'mandrel_');
-      logger.warn(`⚠️  Tool '${toolName}' is deprecated. Use '${newName}' instead.`);
-    }
+    if (deprecatedTools.includes(toolName)) logger.warn(`⚠️  Tool '${toolName}' is deprecated. Use '${toolName.replace('aidis_', 'mandrel_')}' instead.`);
 
     // PROJECT BINDING GATE (an earlier task — Amp-orb eval W5, client half). THE choke point:
     // every tool call on BOTH surfaces reaches here (the flat /mcp/tools/* dispatcher and the
@@ -718,7 +704,6 @@ async function routeExecutorInner(
     //   * BEFORE the action gate, so a rejected call creates NO session row and re-pins
     //     nothing. Same ordering rationale as the binding gate above it: a contradiction
     //     must fail before state moves, not after.
-    //
     // Every tool call on BOTH surfaces reaches this line (the gateway dispatcher delegates
     // to routeExecutor(opId, …)), so the rule has exactly one home.
     //
@@ -733,16 +718,26 @@ async function routeExecutorInner(
       const v = (args ?? {})[p];
       return typeof v === 'string' && v.trim() !== '';
     });
-    enforceCallerIdentity({
-      toolName,
-      identified: context?.identified,
-      hasExplicitProject: binding.projectId !== undefined || namesExplicitTarget,
-    });
+    const hasExplicitProject = binding.projectId !== undefined || namesExplicitTarget;
+    enforceCallerIdentity({ toolName, identified: context?.identified, hasExplicitProject });
+    const unresolved = await projectScopeRefusal({ toolName, hasExplicitProject }); // W3.2 punch 14 (principal mode only)
+    if (unresolved) return unresolved;
+    await authorizeCall({ toolName, binding, call: context?.call, args }); // a denied call is refused 403, one that could not be checked 503
 
     // P-B ACTION GATE: lazily create this connection's DB session ONLY when a
     // content-producing tool runs. Passive/read tools fall straight through and
     // never create a session row. Centralised here so the create-timing decision
     // lives in exactly one place (see ACTION_TOOLS above).
+    // REQUIRE-ACTOR for mutating task ops that are NOT session-creating (claim/renew/release/
+    // update/…): refuse BEFORE any state moves. Resolver-mode independent — the guard reads
+    // only SESSION_CONFIG.requireActor + the derived actor, so actor AND connection modes agree.
+    if (ACTOR_REQUIRED_TASK_OPS.has(toolName) && !ACTION_TOOLS.has(toolName)) {
+      const rejection = actorRequirementError(toolName, context?.actor);
+      if (rejection) {
+        logger.warn(`🚫 Task op '${toolName}' rejected — requireActor is ON and no actor was present`);
+        throw rejection;
+      }
+    }
     if (ACTION_TOOLS.has(toolName)) {
       await ensureSessionForAction(toolName, context?.connectionId, context?.actor);
       // WRITE AUDIT (report acceptance line 520): every content-producing call records the
@@ -827,6 +822,7 @@ async function routeExecutorInner(
       // THE AGENT CAPTURE CONTRACT (P4 L1) — gateway discover.contract.
       case 'mandrel_contract':
         return await systemRoutes.handleCaptureContract();
+      case 'mandrel_feedback': return await handleFeedback(args, context);
 
       // Context Management (4 tools) - pass context for session isolation
       case 'context_store':
@@ -847,14 +843,16 @@ async function routeExecutorInner(
         return await contextRoutes.handleDelete(args, context);
       case 'context_restore':
         return await contextRoutes.handleRestore(args, context);
+      case 'context_bulk_delete':
+        return await contextRoutes.handleBulkDelete(args, context);
 
       // Project Management (8 tools) - pass context for session isolation
       case 'project_list':
         return await projectRoutes.handleList(args, context);
       case 'project_create':
-        return await projectRoutes.handleCreate(args);
+        return await projectRoutes.handleCreate(args, context);
       case 'project_update':
-        return await projectRoutes.handleUpdate(args);
+        return await projectRoutes.handleUpdate(args, context);
       case 'project_delete':
         return await projectRoutes.handleDelete(args, context);
       case 'project_switch':
@@ -867,9 +865,9 @@ async function routeExecutorInner(
       case 'project_briefing':
         return await projectRoutes.handleBriefing(args, context);
       // REPROJECT: move a record between projects, preserving
-      // its id, timestamps and typed edges. No `context` needed — both ends are explicit.
+      // its id, timestamps and typed edges. Both ends are explicit; `context` puts it on the unit of work.
       case 'project_move_record':
-        return await projectRoutes.handleMoveRecord(args);
+        return await projectRoutes.handleMoveRecord(args, context);
 
       // Technical Decisions (4 tools) - pass context for session isolation
       case 'decision_record':
@@ -911,6 +909,10 @@ async function routeExecutorInner(
         return await tasksRoutes.handleRestore(args, context);
       case 'cancel_task':
         return await tasksRoutes.handleCancel(args, context);
+      case 'attachment_put':
+      case 'attachment_get':
+      case 'attachment_delete':
+        return await taskAttachmentRoutes.handle(toolName, args, context);
       // ATOMIC TASK CLAIM — the claim lifecycle.
       // PASSIVE w.r.t. the lazy-session gate: a claim mutates an EXISTING row, it does not
       // author content, so it must not spawn a session (ACTION_TOOLS stays the tight 3).
@@ -936,15 +938,18 @@ async function routeExecutorInner(
         return await sessionRoutes.handleEnd(args, context);
       case 'session_status':
         return await sessionRoutes.handleStatus(args, context);
-      // Sessions Foundation Phase 2a — DB-persisted PIN, actor-scoped.
-      // PASSIVE (not in ACTION_TOOLS): pinning is targeting metadata, not content, and must
-      // not lazily spawn a session.
+      // Sessions Foundation Phase 2a — DB-persisted PIN, actor-scoped. PASSIVE (not in ACTION_TOOLS):
+      // pinning is targeting metadata, not content, and must not lazily spawn a session.
+      case 'session_heartbeat':
+        return await sessionRoutes.handleHeartbeat(args, context);
+      case 'session_activity':
+        return await sessionRoutes.handleActivity(args, context);
+      case 'session_git_push':
+        return await handleSessionGitPush(args, context);
       case 'session_pin':
         return await sessionRoutes.handlePin(args, context);
-      // SESSION IDENTITY read model (Amp-orb eval W3) — READ-ONLY, and PASSIVE
-      // w.r.t. the action gate (not in ACTION_TOOLS): asking "which session am I / who owns
-      // this one" must never itself mint a session, or the answer would be an artifact of the
-      // question.
+      // SESSION IDENTITY read model (Amp-orb eval W3) — READ-ONLY, and PASSIVE w.r.t. the action gate (not in
+      // ACTION_TOOLS): asking "which session am I / who owns this one" must never itself mint a session.
       case 'session_list':
         return await sessionRoutes.handleList(args, context);
       case 'session_get':
@@ -972,27 +977,25 @@ async function routeExecutorInner(
       case 'recall_thread':
         return await recallRoutes.handleRecallThread(args, context);
 
-      // Branch position (PHASE 1 positional membership)
-      // — stand on / read / step off the session's current branch (PASSIVE: no session
-      // spawn — position is targeting metadata, not content).
+      // Branch position (PHASE 1 positional membership) — stand on / read / step off the session's current
+      // branch (PASSIVE: no session spawn — position is targeting metadata, not content).
       case 'branch_open':
         return await branchRoutes.handleOpen(args, context);
       case 'branch_current':
         return await branchRoutes.handleCurrent(args, context);
       case 'branch_close':
         return await branchRoutes.handleClose(args, context);
-      // branch_history (SK2) — READ, and the only branch tool that needs no
-      // position: it reads the durable membership edges, not the live pointer, so a CLOSED
-      // branch still answers.
+      // branch_history (SK2) — READ, and the only branch tool that needs no position: it reads the durable
+      // membership edges, not the live pointer, so a CLOSED branch still answers.
       case 'branch_history':
         return await branchRoutes.handleHistory(args, context);
-      // Mutable branch membership (P3) — DECLARE a
-      // record's branch after the fact, or REMOVE it. Both WRITE, both append to the
-      // branch_membership_moves audit log.
+      // Mutable branch membership (P3) — DECLARE a record's branch after the fact, or REMOVE it. Both WRITE,
+      // both append to the branch_membership_moves audit log.
       case 'branch_assign':
         return await branchRoutes.handleAssign(args, context);
       case 'branch_unassign':
         return await branchRoutes.handleUnassign(args, context);
+      case 'branch_pin': return await handleBranchPin(args, context);
 
       // DEPRECATED anchor aliases (retired by PHASE 1) — WARN and delegate to the branch
       // position tools above. Kept one phase so existing habits/scripts don't break cold.

@@ -1,3 +1,4 @@
+import { queryKeys } from '../lib/queryKeys';
 import React from 'react';
 import { useMutation, useQuery, useQueryClient, QueryClient } from '@tanstack/react-query';
 import { authApi } from '../api/domains/auth';
@@ -12,23 +13,21 @@ import { resetProjectSelection } from '../stores/projectSelectionStore';
 import { logger } from '../utils/logger';
 
 // SINGLE SOURCE OF TRUTH for the auth token: localStorage 'aidis_token', read
-// FRESH on every request by the function-based OpenAPI.TOKEN resolver installed
-// in api/client.ts (imported at app startup in index.tsx). We deliberately do
-// NOT also pin a STATIC token/headers onto the global OpenAPI config here.
+// FRESH on every request by the axios request interceptor in services/api.ts.
+// We deliberately do NOT also pin a STATIC token/headers anywhere else.
 //
 // THE BUG THIS REMOVES (stale-token logout loop):
 //   This module used to call setAuthToken() at module-load and on every login,
-//   which set `OpenAPI.TOKEN = <captured string>` and
-//   `OpenAPI.HEADERS = { Authorization: 'Bearer <captured string>' }`.
-//   Those STATIC values raced with — and clobbered — client.ts's fresh
-//   function resolver. After a stale token had been captured (e.g. an old
+//   which pinned a captured token string onto a global config.
+//   Those STATIC values raced with — and clobbered — the fresh per-request
+//   resolver. After a stale token had been captured (e.g. an old
 //   value left in localStorage, or login firing while module-load already
 //   captured the previous token), some parallel authed calls would send the
 //   STALE token (→ 401) while siblings sent the fresh one. A single such 401
 //   then tripped the global axios interceptor's force-logout → logout loop.
 //
 // The fix: writing localStorage is the ONLY thing that updates the token; every
-// reader (client.ts resolver, services/api.ts, sessionsClient, etc.) reads that
+// reader (services/api.ts, etc.) reads that
 // same key fresh, so it is impossible for one call to carry a stale token while
 // a sibling carries the fresh one.
 // Exported so the regression test can exercise the REAL writer (both branches),
@@ -92,7 +91,7 @@ export const setStoredToken = (token: string | null) => {
  * — module-scope `let`/`var` (2), static
  * mutable class properties (0), const-bound mutable containers (120), and const-bound
  * `create(...)`/`new X()` singletons (71) — then each candidate read for whether it holds
- * per-user state. `apiClient`, `mandrelApi` and `errorReporter` are config only (the
+ * per-user state. `apiClient` and `errorReporter` are config only (the
  * bearer token is read fresh from localStorage per request, never held on the instance).
  * NOT enumerated by grepping for a shape: the `^let` sweep that preceded this found the
  * two `let`s and missed every singleton — right answer, wrong instrument, and the same
@@ -131,9 +130,8 @@ export const useLogin = () => {
     },
     onSuccess: (data) => {
       // Store the fresh token in the single source of truth (localStorage).
-      // The function-based OpenAPI.TOKEN resolver (api/client.ts) and every
-      // other reader pick it up fresh on their next request — no static copy
-      // is pinned onto the OpenAPI config, so no stale token can race.
+      // The axios request interceptor and every other reader pick it up fresh
+      // on their next request — no static copy is pinned, so no stale token can race.
       setStoredToken(data.token);
 
       // A FRESH LOGIN OPENS ON THE SETTINGS DEFAULT. Logout already
@@ -147,8 +145,8 @@ export const useLogin = () => {
       useAuthStore.setState({ isAuthenticated: true });
 
       // Invalidate and refetch user profile
-      queryClient.invalidateQueries({ queryKey: ['auth', 'profile'] });
-      queryClient.setQueryData(['auth', 'profile'], data.user);
+      queryClient.invalidateQueries({ queryKey: queryKeys.auth.profile() });
+      queryClient.setQueryData(queryKeys.auth.profile(), data.user);
     },
     onError: (error: any) => {
       logger.error('Login failed:', error);
@@ -235,14 +233,14 @@ export const useAuthCheck = () => {
   // `isAuthenticated` can never ride a stale success from before the token died.
   React.useEffect(() => {
     if (!hasValidToken) {
-      queryClient.removeQueries({ queryKey: ['auth', 'profile'] });
+      queryClient.removeQueries({ queryKey: queryKeys.auth.profile() });
     }
   }, [hasValidToken, queryClient]);
 
   const isEnabled = hasValidToken;
 
   const { data: profile, isLoading, error } = useQuery({
-    queryKey: ['auth', 'profile'],
+    queryKey: queryKeys.auth.profile(),
     queryFn: async () => {
       try {
         // Unified client: GET /api/auth/profile, already unwrapped to the User.

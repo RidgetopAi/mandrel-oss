@@ -41,6 +41,8 @@ import { db } from '../config/database.js';
 import { embedDim, activeEmbeddingColumn } from './helpers/embedGeometry.js';
 import { degeneracyOf, degenerateEmbeddingSql } from '../services/embedding/degenerate.js';
 import { inferAndMintRelatedTo } from '../services/threadInference.js';
+import { buildContextEmbeddingText } from '../handlers/context.js';
+import { hashEmbedText } from '../services/contextEmbedHash.js';
 import { backfillContexts } from '../services/reembedBackfill.js';
 import { backfillOrphanThreads, unrescuableBreakdown } from '../services/orphanBackfill.js';
 import { mintEdge } from '../services/links.js';
@@ -74,10 +76,13 @@ async function freshProject(label: string): Promise<string> {
 }
 
 async function insertContext(projectId: string, content: string, embedding: number[] | null): Promise<string> {
+  // A row that "is embedded" carries a matching hash pair, as the write path stamps it (W1.6: a
+  // vector with NO hashes is UNKNOWN and is deliberately in the heal set).
+  const hash = hashEmbedText(buildContextEmbeddingText('discussion', [], content));
   return (await db.query(
-    `INSERT INTO contexts (project_id, context_type, content, ${activeEmbeddingColumn()})
-     VALUES ($1, 'discussion', $2, $3::vector) RETURNING id::text AS id`,
-    [projectId, content, embedding === null ? null : literal(embedding)],
+    `INSERT INTO contexts (project_id, context_type, content, ${activeEmbeddingColumn()}, content_hash, embedded_hash)
+     VALUES ($1, 'discussion', $2, $3::vector, $4, $4) RETURNING id::text AS id`,
+    [projectId, content, embedding === null ? null : literal(embedding), hash],
   )).rows[0].id;
 }
 

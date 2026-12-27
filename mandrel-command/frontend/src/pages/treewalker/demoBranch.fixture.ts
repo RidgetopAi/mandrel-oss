@@ -78,4 +78,5 @@ export const DEMO_THREAD: ThreadGraph = {
   trunkAnchorId: null,
   memberTotal: NODES.length - 1,
   truncated: false,
+  workedHere: [],
 };

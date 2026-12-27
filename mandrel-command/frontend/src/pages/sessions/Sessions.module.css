@@ -117,6 +117,28 @@
   box-shadow: 0 0 0 1px var(--teal-glow);
 }
 
+/* LOST: the owner heartbeated before and stopped. Warning style, in the
+   Live section — never silently under Dormant. */
+.streamLost {
+  border-color: var(--rose);
+  box-shadow: 0 0 0 1px var(--rose);
+}
+.lostWarn {
+  font-family: var(--mono);
+  font-size: var(--fs-data);
+  font-weight: 600;
+  color: var(--rose);
+}
+.heartbeat {
+  font-family: var(--mono);
+  font-size: var(--fs-data);
+  color: var(--green);
+  white-space: nowrap;
+}
+.quietBadge {
+  white-space: nowrap;
+}
+
 /* header row (a full-width button) */
 .stHead {
   display: flex;
@@ -194,6 +216,33 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 320px;
+}
+.stTitleBlock {
+  display: inline-flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.stTitlePrimary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+  font-weight: 600;
+}
+.actorChipSecondary {
+  align-self: flex-start;
+  font-size: var(--fs-label);
+  padding: 0 var(--sp-1);
+  background: transparent;
+  border-color: transparent;
+}
+.actorChipLink {
+  text-decoration: none;
+}
+.actorChipLink:hover {
+  text-decoration: underline;
 }
 .stRight {
   margin-left: auto;
@@ -392,3 +441,116 @@
     display: none;
   }
 }
+
+/* ============ LOOP ACTIVITY ============ */
+.loopLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: 0 var(--sp-4) var(--sp-3) calc(var(--sp-4) + 15px + var(--sp-2));
+  font-size: var(--fs-data);
+  color: var(--tx-3);
+}
+.punchChip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.punchTitle {
+  color: var(--tx-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 48ch;
+}
+.latestActivity {
+  font-family: var(--mono);
+  color: var(--tx-2);
+}
+.handoffLink {
+  color: var(--teal);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.handoffLink:hover,
+.handoffLink:focus-visible {
+  text-decoration: underline;
+}
+.behalf {
+  color: var(--tx-4);
+  font-style: italic;
+}
+.cloudBadge {
+  flex: none;
+  color: var(--blue);
+  font-size: var(--fs-body);
+  line-height: 1;
+}
+.loopPanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.loopList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.loopItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-data);
+}
+.evidenceHead {
+  font-size: var(--fs-data);
+  color: var(--tx-3);
+  margin-bottom: var(--sp-2);
+}
+.evidenceGrid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+}
+.evidenceItem {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  width: 160px;
+}
+.evidenceImg {
+  width: 160px;
+  height: 100px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  cursor: zoom-in;
+}
+.evidenceName {
+  font-size: var(--fs-data);
+  color: var(--tx-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Leading status dot on a Live-section card: colour follows the derived state. A LOST card
+   is NEVER green. */
+.statusDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.statusDotLive { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.statusDotQuiet { background: var(--warn); }
+.statusDotLost { background: var(--crit); box-shadow: 0 0 6px var(--crit); }

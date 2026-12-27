@@ -31,6 +31,7 @@ import { formatMcpError } from '../utils/mcpFormatter.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import type { RouteContext } from './index.js';
 import { db } from '../config/database.js';
+import { findArtifactRecordRows } from '../repos/artifactRecordRepo.js';
 import { isFullUuid, normalizeShortId } from '../utils/idResolver.js';
 import { formatRecordRef } from '../config/commandUrlConfig.js';
 import {
@@ -39,7 +40,7 @@ import {
   validateArtifactRef,
   type ArtifactObserved,
   type ResolvedArtifact,
-} from '../services/artifactRef.js';
+} from '../config/artifactRef.js';
 import { ARTIFACT_REF_CONFIG } from '../config/artifactRefConfig.js';
 
 type RecordType = 'context' | 'task' | 'decision';
@@ -60,15 +61,11 @@ interface FoundRecord {
 class ArtifactRoutes {
   /** Resolve the active project id (connection-scoped) — same idiom as the other routes. */
   private async resolveProjectId(
-    argsProjectId: string | undefined,
-    context?: RouteContext,
-  ): Promise<string | undefined> {
+    argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
 
@@ -91,19 +88,8 @@ class ArtifactRoutes {
     const found: FoundRecord[] = [];
 
     for (const { type, table } of tables) {
-      // Parameterized; the table name is from the closed literal list above, never from input.
-      const where = exact
-        ? 'id = $1'
-        : "replace(id::text, '-', '') LIKE $1 || '%'";
-      const params: unknown[] = [needle];
-      let sql = `SELECT id, metadata FROM ${table} WHERE ${where}`;
-      if (projectId) {
-        params.push(projectId);
-        sql += ` AND project_id = $${params.length}`;
-      }
-      sql += ' LIMIT 5';
-      const result = await db.query(sql, params);
-      for (const row of result.rows) {
+      const rows = await findArtifactRecordRows(db, table, exact, needle, projectId);
+      for (const row of rows) {
         const metadata =
           typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? {});
         found.push({ id: row.id, type, metadata });
@@ -177,9 +163,9 @@ class ArtifactRoutes {
     return response;
   }
 
-  private async resolveInner(args: any, context?: RouteContext): Promise<McpResponse> {
+  private async resolveInner(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args?.projectId, context);
+      const projectId = await this.resolveProjectId(args?.projectId);
       const matches = await this.findRecord(args.id, args.recordType, projectId);
 
       if (matches.length === 0) {

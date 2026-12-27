@@ -128,20 +128,18 @@ that lets an orchestrator VERIFY attribution instead of assuming it:
   unresolved naming the offending value; an unknown session id is an explicit not-found, never
   an empty record. All three are mutation-probed.
 
-**REST API (13 endpoints at `/api/v2/sessions/*` - for Mandrel Command UI):**
+**REST API (7 read-only endpoints at `/api/v2/sessions/*` - for Mandrel Command UI):**
 
-- `POST /api/v2/sessions/start` - Start a new session
+Sessions are created automatically: when a client connects, on its first content write
+(`context_store` / `task_create` / `decision_record`), or through the `session_start` tool.
+There are no manual REST write endpoints for sessions.
+
 - `GET /api/v2/sessions/active` - Get the active session
 - `GET /api/v2/sessions/stats` - Aggregate statistics
 - `GET /api/v2/sessions/compare` - Compare two sessions
 - `GET /api/v2/sessions` - List sessions (with filters/pagination)
-- `POST /api/v2/sessions/:id/activities` - Record session activity
 - `GET /api/v2/sessions/:id/activities` - Get activity timeline
-- `POST /api/v2/sessions/:id/files` - Record file modifications
 - `GET /api/v2/sessions/:id/files` - Get modified files
-- `POST /api/v2/sessions/:id/sync-files` - Sync file changes from git
-- `POST /api/v2/sessions/:id/productivity` - Calculate productivity score
-- `POST /api/v2/sessions/:id/end` - End a session
 - `GET /api/v2/sessions/:id` - Get a single session's detail
 
 **Automation:** Session activities auto-tracked when using context_store, task_create, decision_record
@@ -315,6 +313,6 @@ project_list(includeStats?: boolean)
 
 **Last Updated**: 2025-11-30
 **Tools**: 27 active MCP tools
-**REST API**: 13 session analytics endpoints at /api/v2/sessions/* (for Mandrel Command UI)
+**REST API**: 7 session analytics endpoints at /api/v2/sessions/* (for Mandrel Command UI)
 **Token Usage**: ~8,100 tokens (70% reduction from original 27,500)
 **Status**: Beta release - cross-platform install fixes complete

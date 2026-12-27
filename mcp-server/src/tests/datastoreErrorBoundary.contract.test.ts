@@ -101,9 +101,7 @@ import {
 } from '../utils/datastoreError.js';
 import { Pool } from 'pg'; // value import: test files are excluded from the §4 value-import scan
 import { db } from '../config/database.js';
-import { dbPool } from '../services/databasePool.js';
 import MandrelMcpServer from '../server/MandrelMcpServer.js';
-import { bindConnectionToProject } from './helpers/projectBinding.js';
 
 const STAMP = Date.now();
 const CONN = `dserr-conn-${STAMP}`;
@@ -153,15 +151,6 @@ async function expectRedacted(run: () => Promise<unknown>, leaks: RegExp, label:
 }
 
 describe('datastore error boundary', () => {
-  // CONNECTION BUDGET (measured, not assumed). Touching `dbPool` initialises the SECOND pool
-  // — min 5 / max 30 idle connections that it then holds for the remainder of the run. Added
-  // to the shared `db` pool's 20, that exceeds the throwaway CI role's CONNECTION LIMIT (40,
-  // scripts/provision-test-db.sh TEST_DB_CONN_LIMIT) and detonated 70 unrelated test FILES
-  // with `too many connections for role`. Close it as soon as this file is done with it.
-  afterAll(async () => {
-    await dbPool.close().catch(() => {});
-  });
-
   // ===================================================================================
   // §1 THE CHOKE POINT — every doorway, every fault shape, allowlist assertion.
   // ===================================================================================
@@ -232,22 +221,6 @@ describe('datastore error boundary', () => {
         );
       });
       expect(res.rows[0].n).toBe(1);
-    });
-
-    test('dbPool.query (the SECOND pool) is guarded too', async () => {
-      await expectRedacted(
-        () => dbPool.query(`SELECT no_such_column_2d383cc2 FROM projects`),
-        /does not exist/i,
-        'dbPool.query',
-      );
-    });
-
-    test('dbPool.transaction rolls back AND redacts', async () => {
-      await expectRedacted(
-        () => dbPool.transaction(async (c) => c.query(`SELEKT 1`)),
-        /syntax error at or near/i,
-        'dbPool.transaction',
-      );
     });
 
     test("a client handed to a pool 'connect' LISTENER is guarded too (the second doorway)", async () => {
@@ -364,8 +337,7 @@ describe('datastore error boundary', () => {
   //     So the guarantee is a CHAIN of two links, and both are executed here:
   //       (a) every production pool passes through `guardPool()`   — the textual scans below;
   //       (b) a pool that passed through `guardPool()` SURVIVES a connection-level fault
-  //           — the behavioural tests immediately following, driven on the real `db` and
-  //           `dbPool` objects.
+  //           — the behavioural tests immediately following, driven on the real `db` object.
   //     Link (b) is asserted here against a SYNTHETIC emit, which is the strongest thing an
   //     in-process test can do. The end-to-end version — real Postgres backends terminated
   //     underneath the production pool, with the process's exit code as the oracle — is
@@ -403,8 +375,7 @@ describe('datastore error boundary', () => {
     // falsifiable: before the fix they threw, exactly as prod did.
     // Two members on purpose: the REAL production pool (the instance the incident hit), and a
     // freshly-guarded arbitrary pool (the CLASS — which, combined with link (a), is what
-    // extends the guarantee to every other construction site, `dbPool` included, without this
-    // file having to reach into that service's private pool).
+    // extends the guarantee to every other construction site).
     for (const [name, makePool] of [
       ['the production `db` pool from config/database.ts', () => db],
       ['any pool guardPool() has touched', () => guardPool(new Pool({}))],
@@ -519,7 +490,6 @@ describe('datastore error boundary', () => {
       // anything outside mcp-server/src.
       const ALLOWED = new Set([
         'config/database.ts',
-        'services/databasePool.ts',
         'server/auth.ts',
         'scripts/seed-first-oauth-user.ts',
         // operator CLI, same shape as the seeder (sign-up S5); guardPool-wrapped
@@ -616,7 +586,11 @@ describe('caller-facing surface', () => {
     // [DATASTORE_ERROR]. Which project is irrelevant to both §5 and §6;
     // that it is DECIDED, rather than being whichever row `ORDER BY updated_at DESC` put
     // first, is the point.
-    await bindConnectionToProject(CONN, OTHER_PROJECT);
+    // Bound over the SAME HTTP surface §6 calls through, so the switch is persisted under the
+    // principal and keys that call resolves (a routeExecutor bind with no CallContext is not).
+    const bound = await post('project_switch', { project: OTHER_PROJECT });
+    expect(bound.status, bound.text).toBe(200);
+    expect(bound.body.result?.isError, bound.text).not.toBe(true);
     projectNames = (await db.query(`SELECT name FROM projects`)).rows.map((r: { name: string }) => r.name);
   }, 60000);
 

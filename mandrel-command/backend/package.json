@@ -1,6 +1,6 @@
 {
   "name": "mandrel-command-backend",
-  "version": "0.74.0",
+  "version": "0.83.62",
   "description": "Mandrel Command Backend - REST API server",
   "scripts": {
     "start": "node scripts/preflight-dist.cjs && node dist/server.js",
@@ -20,6 +20,7 @@
     "openapi:export": "ts-node scripts/export-openapi.ts"
   },
   "dependencies": {
+    "@mandrel/contracts": "*",
     "@types/bcrypt": "^6.0.0",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/multer": "^2.2.0",
@@ -40,7 +41,6 @@
     "ml-pca": "^4.1.1",
     "morgan": "^1.10.0",
     "multer": "^2.3.0",
-    "node-fetch": "^3.3.2",
     "pg": "^8.11.0",
     "simple-git": "^3.28.0",
     "supertest": "^7.1.4",
@@ -49,7 +49,7 @@
     "uuid": "^11.1.0",
     "winston": "^3.11.0",
     "winston-daily-rotate-file": "^5.0.0",
-    "zod": "^3.25.76"
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/cors": "^2.8.0",

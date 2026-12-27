@@ -60,7 +60,7 @@ const PROJECT = {
   name: 'mandrel',
   description: 'The Mandrel dev tree — MCP server, the moat, and the Command UI.',
   status: 'active',
-  metadata: { is_primary: true },
+  metadata: {},
   context_count: 1054,
   session_count: 3,
   last_activity: NOW_ISO,
@@ -349,5 +349,39 @@ describe('ProjectDetail — per-section sessions error is isolated', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('mandrel'); // page intact
     expect(text).toContain("Couldn't load sessions");
+  });
+});
+
+describe('ProjectDetail — project id', () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  beforeEach(() => {
+    writeText.mockClear();
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  });
+
+  it('shows the FULL UUID from the API response with its purpose label and a named copy button', async () => {
+    mockApi.projects.get.mockResolvedValue({ ...PROJECT, id: 'f0f0f0f0-9999-8888-7777-666655554444' });
+    await mount();
+    await settle();
+    const id = container.querySelector('[data-testid="project-id"]');
+    expect(id?.textContent).toBe('f0f0f0f0-9999-8888-7777-666655554444');
+    expect(container.textContent).toContain('Project ID');
+    expect(container.textContent).toContain('X-Mandrel-Project');
+    expect(
+      container.querySelector('button[aria-label="Copy project ID of mandrel"]'),
+    ).not.toBeNull();
+  });
+
+  it('copy puts the FULL UUID on the clipboard and shows Copied', async () => {
+    await mount();
+    await settle();
+    const btn = container.querySelector(
+      'button[aria-label="Copy project ID of mandrel"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(writeText).toHaveBeenCalledWith(PROJECT.id);
+    expect(btn.textContent).toBe('Copied');
   });
 });

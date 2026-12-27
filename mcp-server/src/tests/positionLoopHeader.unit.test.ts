@@ -20,6 +20,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import * as http from 'node:http';
 
 import type { McpExecutorContext } from '@/server/healthServer';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry.js';
+
+const LOOP_ID = `${ACTOR_PREFIX_RULES[0].prefix}lane-foxtrot`;
 
 const TEST_ENV: Record<string, string> = {
   DATABASE_NAME: process.env.DATABASE_NAME || 'aidis_loopheader_test',
@@ -75,9 +78,9 @@ describe('POST /mcp/tools/:toolName carries the declared agent loop id', () => {
 
   it('a declared X-Loop-ID arrives on the executor context verbatim', async () => {
     process.env.MCP_BRIDGE_AUTH_ENABLED = 'false';
-    const res = await postTool({ 'X-Connection-ID': 'shared-bridge', 'X-Loop-ID': 'builder-04a4f00d' });
+    const res = await postTool({ 'X-Connection-ID': 'shared-bridge', 'X-Loop-ID': LOOP_ID });
     expect(res.status).toBe(200);
-    expect(capturedContext?.loopId).toBe('builder-04a4f00d');
+    expect(capturedContext?.loopId).toBe(LOOP_ID);
     // …and it does NOT quietly rewrite the connection identity, which stays the transport's.
     expect(capturedContext?.connectionId).toBe('shared-bridge');
   });

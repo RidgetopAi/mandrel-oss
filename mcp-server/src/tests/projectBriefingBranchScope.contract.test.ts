@@ -54,6 +54,7 @@ import { NO_CARRIED_FIELDS } from '../services/handoffCarriedFields.js';
 import { censusFor, censusOf } from './helpers/briefingCensus.js';
 import { MEMBERSHIP_SOURCE, type MembershipSource } from '../config/membershipSourceConfig.js';
 import { resolvedHead } from './helpers/handoffHeadFixture.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 /**
  * The fabricated corpus's ONE handoff id. Named so `handoffHead` can be DERIVED from it
@@ -86,7 +87,7 @@ function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 }
 async function viaTool(tool: string, args: any): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: CONN });
+  return routeExecutor(tool, args, principalCtx(CONN));
 }
 const short = (id: string): string => id.slice(0, 8);
 
@@ -128,7 +129,7 @@ describe('SK5 — PART A: the reader\'s branch selects, on the real wire', () =>
         [PROJ_NAME],
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     await viaTool('context_store', { content: HANDOFF_BODY, type: 'handoff' });
 

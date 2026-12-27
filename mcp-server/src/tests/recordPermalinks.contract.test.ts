@@ -53,6 +53,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { recordUrl, COMMAND_BASE_URL } from '../config/commandUrlConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `record-permalinks-conn-${STAMP}`;
@@ -65,7 +66,7 @@ function responseText(resp: any): string {
 }
 
 async function viaTool(tool: string, args: any): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: CONN });
+  return routeExecutor(tool, args, principalCtx(CONN));
 }
 
 /** The canonical TEXT permalink assertion: text carries recordUrl(id) AND it points at /r/<id8>. */
@@ -104,7 +105,7 @@ describe('record permalinks in tool output (real DB)', () => {
       `INSERT INTO projects (name, description) VALUES ($1, 'record-permalinks contract') RETURNING id`,
       [PROJ_NAME]
     )).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
 
   afterAll(async () => {

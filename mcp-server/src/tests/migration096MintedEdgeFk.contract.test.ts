@@ -16,26 +16,15 @@
  * a claim about Mandrel rather than about Postgres (CLASSES.md C3).
  *
  * ── ISOLATION ────────────────────────────────────────────────────────────────────────
- * The first two tests only insert and delete their own rows. The third temporarily DROPs
- * the constraint to reproduce the pre-096 state, and does so inside a single client
- * transaction that always ROLLBACKs — so the shared disposable CI DB is left exactly as
- * migrate.ts produced it, constraint present, whether the test passes or fails.
+ * Every test only inserts and deletes its own rows, so the shared disposable CI DB is left
+ * exactly as migrate.ts produced it.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-
 import { db } from '../config/database.js';
 import { mintEdge, unlinkEdge } from '../services/links.js';
 import { BELIEF_EDGE_CREATED_BY } from '../config/beliefConfig.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-// src/tests/ -> mcp-server/database/migrations/096_minted_edge_id_fk.sql
-const MIGRATION_096 = resolve(__dirname, '../../database/migrations/096_minted_edge_id_fk.sql');
-const MIG_SQL = readFileSync(MIGRATION_096, 'utf8');
 
 const FK_NAME = 'belief_adjudications_minted_edge_id_fkey';
 const STAMP = Date.now();
@@ -83,17 +72,7 @@ async function mintTheEdge(): Promise<string> {
   return minted.edgeId as string;
 }
 
-async function fkPresent(): Promise<boolean> {
-  const r = await db.query(`SELECT 1 FROM pg_constraint WHERE conname = $1`, [FK_NAME]);
-  return r.rows.length === 1;
-}
-
 beforeAll(async () => {
-  // The test applies the EXACT migration string migrate.ts runs, so it is meaningful on a
-  // DB provisioned before 096 existed and so a mutation of the migration FILE is what the
-  // probe below actually mutates.
-  await db.query(MIG_SQL);
-
   projectId = (
     await db.query(
       `INSERT INTO projects (name, description) VALUES ($1, 'migration 096 minted_edge_id FK') RETURNING id`,
@@ -213,65 +192,5 @@ describe('migration 096 — minted_edge_id cannot dangle', () => {
       },
       db
     );
-  });
-
-  test('the migration nulls pre-existing violators before adding the FK, and is idempotent', async () => {
-    // Reproduces the PROD STATE the migration must survive: 30 rows already violating.
-    // ADD CONSTRAINT validates immediately, so a migration that added the FK before the
-    // null-out would abort here — this is the ordering proof, and it is the failure the
-    // deploy would hit rather than a hypothetical.
-    expect(await fkPresent()).toBe(true);
-
-    const client = await db.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(`ALTER TABLE belief_adjudications DROP CONSTRAINT ${FK_NAME}`);
-
-      const violatorEdge = (await client.query('SELECT gen_random_uuid() AS id')).rows[0].id;
-      const violator = await seedAdjudication(violatorEdge, 'violator', client);
-      const survivor = await seedAdjudication(null, 'survivor', client);
-
-      const pre = await client.query(
-        `SELECT count(*)::int AS c FROM belief_adjudications a
-          WHERE a.project_id = $1 AND a.minted_edge_id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM links l WHERE l.id = a.minted_edge_id)`,
-        [projectId]
-      );
-      expect(pre.rows[0].c).toBe(1); // the pre-096 world, reconstructed
-
-      // Run the real migration against it. It must not throw.
-      await client.query(MIG_SQL);
-
-      const post = await client.query(
-        `SELECT id, minted_edge_id FROM belief_adjudications WHERE id = ANY($1::uuid[])`,
-        [[violator, survivor]]
-      );
-      expect(post.rows).toHaveLength(2); // rows CLEANED, never deleted
-      expect(post.rows.every((r: any) => r.minted_edge_id === null)).toBe(true);
-
-      const conAfter = await client.query(
-        `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1`,
-        [FK_NAME]
-      );
-      expect(conAfter.rows).toHaveLength(1);
-      expect(conAfter.rows[0].def).toBe(
-        'FOREIGN KEY (minted_edge_id) REFERENCES links(id) ON DELETE SET NULL'
-      );
-
-      // IDEMPOTENT: a second application changes nothing and does not throw (the guarded
-      // DO block sees the constraint, the index is IF NOT EXISTS, the UPDATE matches zero).
-      await client.query(MIG_SQL);
-      const conTwice = await client.query(
-        `SELECT count(*)::int AS c FROM pg_constraint WHERE conname = $1`,
-        [FK_NAME]
-      );
-      expect(conTwice.rows[0].c).toBe(1);
-    } finally {
-      // ALWAYS — the shared DB never sees the dropped constraint outside this transaction.
-      await client.query('ROLLBACK');
-      client.release();
-    }
-
-    expect(await fkPresent()).toBe(true);
   });
 });

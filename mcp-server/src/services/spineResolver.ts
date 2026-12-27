@@ -33,6 +33,8 @@ import {
   IdNotFoundError,
   ambiguousIdMessage,
 } from '../utils/idResolver.js';
+import { readSpineLivenessRow } from '../repos/spineLivenessRepo.js';
+import { checkIdHint } from './positionHintText.js';
 import { SPINE_TYPES, type SpineType } from './branchPosition.js';
 
 /** Why a spine id could not be turned into exactly one record. */
@@ -128,7 +130,7 @@ export function spineResolutionError(
       text:
         `❌ ${toolName}: '${refusal.rawId}' resolves to no context, decision, or task in this ` +
         `project — a branch must have a REAL spine record.\n\n` +
-        `💡 Check the id (task_list / decision_search / context_search), or store the ` +
+        `💡 ${checkIdHint()}, or store the ` +
         `spine record first and open the branch on the id the write returns.`,
     }],
     isError: true,
@@ -193,12 +195,9 @@ export async function spineLiveness(
   spineType: SpineType,
   pool: Pool = db,
 ): Promise<{ exists: boolean; archived: boolean }> {
-  const r = await pool.query(
-    `SELECT archived_at IS NOT NULL AS archived FROM ${SPINE_TABLES[spineType]} WHERE id = $1 LIMIT 1`,
-    [spineId],
-  );
-  if (r.rows.length === 0) return { exists: false, archived: false };
-  return { exists: true, archived: Boolean(r.rows[0].archived) };
+  const row = await readSpineLivenessRow(pool, SPINE_TABLES[spineType], spineId);
+  if (!row) return { exists: false, archived: false };
+  return { exists: true, archived: Boolean(row.archived) };
 }
 
 /** Existence alone, for the write path — which cares only whether there is a record to be a member OF. */

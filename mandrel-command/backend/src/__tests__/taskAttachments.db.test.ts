@@ -108,12 +108,12 @@ describeDb('Task attachments (Lane B)', () => {
     userId = uuidv4();
     username = `laneattach_${userId.slice(0, 8)}`;
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'user', true, false)`,
       [userId, username, `${username}@example.com`, await AuthService.hashPassword(password)]
     );
     // Granted on A only — projectB stays a "someone else's project" for the cross-project test.
-    await db.query('INSERT INTO user_project_access (user_id, project_id) VALUES ($1, $2)', [userId, projectA]);
+    await db.query('INSERT INTO project_members (user_id, project_id) VALUES ($1, $2)', [userId, projectA]);
 
     const login = await request(app).post('/api/auth/login').send({ username, password });
     expect(login.status).toBe(200);
@@ -123,9 +123,9 @@ describeDb('Task attachments (Lane B)', () => {
   afterAll(async () => {
     if (attachmentIds.length) await db.query('DELETE FROM task_attachments WHERE id = ANY($1::uuid[])', [attachmentIds]);
     if (taskIds.length) await db.query('DELETE FROM tasks WHERE id = ANY($1::uuid[])', [taskIds]);
-    await db.query('DELETE FROM user_project_access WHERE user_id = $1', [userId]);
+    await db.query('DELETE FROM project_members WHERE user_id = $1', [userId]);
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [userId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [userId]);
     await db.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[projectA, projectB]]);
     await db.end();
   });
@@ -180,7 +180,7 @@ describeDb('Task attachments (Lane B)', () => {
     const adminId = uuidv4();
     const adminUsername = `laneattach_admin_${adminId.slice(0, 8)}`;
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'admin', true, false)`,
       [adminId, adminUsername, `${adminUsername}@example.com`, await AuthService.hashPassword(password)]
     );
@@ -195,7 +195,7 @@ describeDb('Task attachments (Lane B)', () => {
     expect(res.status).toBe(404);
 
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [adminId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [adminId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [adminId]);
   });
 
   it('5 MiB + 1 byte -> 413 ATTACHMENT_TOO_LARGE (mutation-probe control)', async () => {

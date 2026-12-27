@@ -13,6 +13,30 @@ export interface McpResult {
   success: boolean;
   data?: any;
   error?: string;
+  /**
+   * Set ONLY when the mcp-server answered the call with an in-band tool refusal
+   * (`result.isError === true`). `status` is the HTTP status the server answered with and
+   * `message` is the result's text without its `❌ Error: ` prefix. `data` is unaffected, so a
+   * caller that never reads `refusal` behaves exactly as before.
+   */
+  refusal?: McpRefusal;
+}
+
+export interface McpRefusal {
+  status: number;
+  message: string;
+}
+
+/** Prefix the mcp-server's formatMcpError puts on a refusal's prose. */
+/** Request header naming the principals id a delegated tool call acts for (mcp-server: static credential only). */
+export const DELEGATED_BY_HEADER = 'X-Mandrel-Delegated-By';
+
+const MCP_ERROR_PREFIX = '❌ Error: ';
+
+/** The tool answer `makeRequest` resolved, plus the refusal read off the same envelope. */
+interface McpAnswer {
+  value: any;
+  refusal?: McpRefusal;
 }
 
 export class McpService {
@@ -77,21 +101,30 @@ export class McpService {
    * `actor` (Sessions Foundation — human attribution) is the logged-in
    * principal (`req.user.username`) forwarded as the `X-Actor-ID` header so the session
    * the mcp-server lazily creates for this connection is attributed to the human who
-   * clicked, instead of the flagged `anonymous`. It MIRRORS the already-wired seam at
-   * routes/index.ts:157 (POST /api/v2/sessions/start). Since callTool is a stateless
+   * clicked, instead of the flagged `anonymous`. Since callTool is a stateless
    * static seam with no request, the actor is threaded in by each authenticated caller.
    * Omitted/blank actor → no header → byte-identical to the pre-attribution behavior
    * (a pure agent / no-logged-in-user call through the proxy still works).
+   *
+   * `delegatedUser` (required — state `undefined` explicitly for a call with no user) is an principals id sent as {@link DELEGATED_BY_HEADER}: the
+   * user the call acts on behalf of (project_create grants its creator grant to that user).
+   * Omitted/blank → no header → every other request is unchanged.
    */
-  static async callTool(toolName: string, params: any, actor?: string): Promise<McpResult> {
+  static async callTool(
+    toolName: string,
+    params: any,
+    actor: string | undefined,
+    delegatedUser: string | undefined
+  ): Promise<McpResult> {
     logger.info(`[MCP] Calling ${toolName} with params`, { params });
 
     try {
-      const result = await this.makeRequest(toolName, params, actor);
+      const { value: result, refusal } = await this.makeRequest(toolName, params, actor, delegatedUser);
       logger.info(`[MCP] ${toolName} result`, { result });
       return {
         success: true,
-        data: result
+        data: result,
+        ...(refusal ? { refusal } : {})
       };
     } catch (error) {
       logger.error(`[MCP] ${toolName} failed`, { error });
@@ -105,7 +138,12 @@ export class McpService {
   /**
    * Make HTTP request to AIDIS MCP server
    */
-  private static async makeRequest(toolName: string, params: any, actor?: string): Promise<any> {
+  private static async makeRequest(
+    toolName: string,
+    params: any,
+    actor?: string,
+    delegatedUser?: string
+  ): Promise<McpAnswer> {
     return new Promise((resolve, reject) => {
       const postData = JSON.stringify({ arguments: params });
 
@@ -127,6 +165,13 @@ export class McpService {
       // actor leaves the request byte-identical to before (unattributed → anonymous).
       if (actor && actor.trim() !== '') {
         headers['X-Actor-ID'] = actor.trim();
+      }
+
+      // Delegation: name the principals row a tool should act for (the mcp-server honours it
+      // for the static credential this seam authenticates with). Set ONLY when given, so an
+      // absent delegated user leaves the request byte-identical to before.
+      if (delegatedUser && delegatedUser.trim() !== '') {
+        headers[DELEGATED_BY_HEADER] = delegatedUser.trim();
       }
 
       const options = {
@@ -189,10 +234,23 @@ export class McpService {
             // Extract the actual result from AIDIS response
             let result = parsed.result;
 
+            // An in-band refusal (isError true): record the status the server answered with and
+            // its message, alongside — never instead of — the value resolved below.
+            let refusal: McpRefusal | undefined;
+            if (result && typeof result === 'object' && result.isError === true) {
+              const text = result.content?.[0]?.text; // mcp-text-passthrough-allowed: the refusal message is relayed verbatim to the operator; nothing is parsed out of it
+              if (typeof text === 'string') {
+                refusal = {
+                  status: res.statusCode ?? 0,
+                  message: text.startsWith(MCP_ERROR_PREFIX) ? text.slice(MCP_ERROR_PREFIX.length) : text
+                };
+              }
+            }
+
             // Legacy `data` sibling (write tools: context_store, decision_record,
-            // naming_register, …). Preserved as-is — those callers read result.data.
+            // …). Preserved as-is — those callers read result.data.
             if (result && result.data) {
-              resolve(result.data);
+              resolve({ value: result.data, refusal });
               return;
             }
 
@@ -204,14 +262,14 @@ export class McpService {
             // DELETED: every field they scraped either already rides
             // the `data` sibling above (decision_search / decision_stats), exists in
             // structuredContent (project_insights), or belongs to a tool the server
-            // no longer ships (naming_*, which now fail validation before any
-            // response body exists — the parsers were unreachable dead code).
+            // no longer ships (those tools fail validation before any response
+            // body exists — the parsers were unreachable dead code).
             if (
               result &&
               typeof result === 'object' &&
               result.structuredContent !== undefined
             ) {
-              resolve(result.structuredContent);
+              resolve({ value: result.structuredContent, refusal });
               return;
             }
 
@@ -223,7 +281,7 @@ export class McpService {
               result = result.content[0].text; // mcp-text-passthrough-allowed: verbatim passthrough of the prose as an opaque string; no field is parsed out of it
             }
 
-            resolve(result);
+            resolve({ value: result, refusal });
           } catch (parseError) {
             // A body we could not parse tells us nothing about the tool's answer, so the
             // status is again all we have: a non-200 reports the transport failure rather
@@ -259,85 +317,6 @@ export class McpService {
     });
   }
 
-
-  /**
-   * Call an arbitrary MCP server endpoint (not a tool endpoint)
-   * Used for REST API calls like /api/v2/projects/:id/set-primary
-   */
-  static async callMcpEndpoint(path: string, method: string = 'GET', body?: any, actor?: string): Promise<any> {
-    return new Promise((resolve, reject) => {
-      const postData = body ? JSON.stringify(body) : '';
-
-      // Resolve MCP target (prefers MANDREL_MCP_URL service name in containers,
-      // falls back to localhost:MANDREL_MCP_PORT for dev).
-      const { hostname, port: mcpPort } = McpService.resolveMcpTarget();
-
-      const headers: Record<string, string | number> = {
-        'Content-Type': 'application/json',
-        ...(postData ? { 'Content-Length': Buffer.byteLength(postData) } : {}),
-        ...McpService.authHeader()
-      };
-      // Forward the authenticated principal as X-Actor-ID — the SAME guard as callTool /
-      // makeRequest (only when non-blank) — so a logged-in user's endpoint call (e.g.
-      // surveyor_scan) attributes to them instead of `anonymous`. Absent/blank → omitted →
-      // request identical to before (finishes the attribution class).
-      if (actor && actor.trim() !== '') headers['X-Actor-ID'] = actor.trim();
-
-      const options = {
-        hostname,
-        port: mcpPort,
-        path: path,
-        method: method,
-        headers
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-
-        res.on('data', (chunk) => {
-          data += chunk;
-        });
-
-        res.on('end', () => {
-          try {
-            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-              const parsed = JSON.parse(data);
-              resolve(parsed);
-            } else {
-              reject(new Error(`HTTP ${res.statusCode}: ${data}`));
-            }
-          } catch (parseError) {
-            reject(new Error(`Failed to parse response: ${parseError}`));
-          }
-        });
-      });
-
-      req.on('error', (error: NodeJS.ErrnoException) => {
-        const errorDetails = error.code ? `${error.code}: ${error.message}` : error.message || 'Unknown socket error';
-        logger.error(`[MCP] REST API connection error to ${hostname}:${mcpPort}${path}`, {
-          code: error.code,
-          message: error.message,
-          syscall: error.syscall,
-          errno: error.errno
-        });
-        reject(new Error(`Request failed: ${errorDetails}`));
-      });
-
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('Request timeout'));
-      });
-
-      req.setTimeout(this.REQUEST_TIMEOUT);
-
-      if (postData) {
-        req.write(postData);
-      }
-
-      req.end();
-    });
-  }
-
   /**
    * Test AIDIS server connectivity
    */
@@ -345,7 +324,7 @@ export class McpService {
     try {
       // mcp-write-scope: read — a connectivity probe; aidis_ping is the deprecated alias of
       // mandrel_ping and is classified 'read' explicitly in opRegistry's alias table.
-      await this.callTool('aidis_ping', { message: 'Connection test' });
+      await this.callTool('aidis_ping', { message: 'Connection test' }, undefined, undefined);
       return true;
     } catch (error) {
       logger.error('[MCP] Connection test failed', { error });

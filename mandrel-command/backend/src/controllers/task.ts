@@ -1,11 +1,13 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../types/auth';
 import { resolveListScope, resolveCallerScope } from '../services/projectListScope';
-import { TaskService, CreateTaskRequest, UpdateTaskRequest, TaskFilter, PunchIncompleteRequestError } from '../services/task';
+import { TaskService, CreateTaskRequest, UpdateTaskRequest, TaskFilter, PunchIncompleteRequestError, TaskClaimHeldError } from '../services/task';
 import { sseService } from '../services/sse';
 import { AidisDbEvent } from '../types/events';
 import { logger } from '../config/logger';
 import { clampListLimit, parseOffset, parseRangeDays } from '../config/taskAnalytics';
+import { parseNeedsAttention } from '../config/taskAttention';
+import { applyTaskView } from '../config/taskCardView';
 import { resolveAggTimeZone } from '../config/analyticsTime';
 import { normalizeActor } from '../config/sessionActor';
 
@@ -72,6 +74,7 @@ export class TaskController {
           ? req.query.tags as string[]
           : [req.query.tags as string];
       }
+      if (parseNeedsAttention(req.query.needs_attention)) filter.needsAttention = true;
       if (req.query.search) filter.search = req.query.search as string;
 
       // ARCHIVE SCOPE — `?archived=only` is the Archived view,
@@ -96,16 +99,15 @@ export class TaskController {
       filter.limit = clampListLimit(req.query.limit);
       filter.offset = parseOffset(req.query.offset);
 
-      // `total` is the TRUE count matching every filter above (a `COUNT(*) OVER()` in the
-      // same query) — was `tasks.length` (the CAPPED page length), which a
-      // per-column "N of TOTAL" / load-more affordance cannot tell apart from "there are no
-      // more rows". A column header must never claim a count it cannot reach.
+      // `total` is the TRUE count matching every filter above (`COUNT(*) OVER()`), not
+      // the CAPPED page length — a column header must never claim a count it
+      // cannot reach.
       const { tasks, total } = await TaskService.getTasks(filter);
 
       res.json({
         success: true,
         data: {
-          tasks,
+          tasks: applyTaskView(tasks, req.query.view), // `?view=card` → config/taskCardView.ts
           total
         }
       });
@@ -179,7 +181,7 @@ export class TaskController {
       // Forward the logged-in principal as the actor (X-Actor-ID) so the delegated
       // task_create attributes the task to the human who clicked — same pattern as the
       // naming controller (req.user?.username).
-      const task = await TaskService.createTask(taskData, req.user?.username);
+      const task = await TaskService.createTask(taskData, req.user?.username, req.user?.id);
 
       // Broadcast task creation via SSE
       const taskCreatedEvent: AidisDbEvent = {
@@ -224,7 +226,7 @@ export class TaskController {
       const { id } = req.params;
       const updates: UpdateTaskRequest = req.body;
 
-      const task = await TaskService.updateTask(id, updates, TaskController.stampActor(req));
+      const task = await TaskService.updateTask(id, updates, TaskController.stampActor(req), req.user?.id);
 
       if (!task) {
         res.status(404).json({
@@ -272,29 +274,24 @@ export class TaskController {
    *
    * The row is NOT destroyed: `archived_at` is set, matching MCP `task_delete` on the
    * same table. It leaves the default list/board/counts and is recoverable via
-   * POST /tasks/:id/restore. Idempotent — a repeat delete is 200, not an error.
+   * POST /tasks/:id/restore. Idempotent — a repeat delete is 200, not an error. CLAIM-FENCED:
+   * a task held by a live claim answers 409 and stays live.
    */
   static async deleteTask(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const result = await TaskService.deleteTask(id);
+      const result = await TaskService.deleteTask(id, TaskController.stampActor(req), req.user?.id);
 
       if (!result.found) {
-        res.status(404).json({
-          success: false,
-          error: 'Task not found'
-        });
+        res.status(404).json({ success: false, error: 'Task not found' });
         return;
       }
 
-      // Broadcast via SSE. The action stays `delete` — from every listener's point of
-      // view the task has left the board, which is exactly what a soft delete means to a
-      // reader; renaming it would break existing SSE consumers for no gain.
+      // SSE: the action stays `delete` (the task left the board) so existing consumers keep working.
       const taskDeletedEvent: AidisDbEvent = {
         entity: 'tasks',
         action: 'delete',
         id: id,
-        // Note: We don't have project_id for deleted tasks, so no projectId filter
         at: new Date().toISOString()
       };
       sseService.broadcastDbEvent(taskDeletedEvent);
@@ -311,6 +308,15 @@ export class TaskController {
         }
       });
     } catch (error) {
+      if (error instanceof TaskClaimHeldError) {
+        // Claim fence: a live lease holds this task — refused, task stays live.
+        res.status(409).json({
+          success: false,
+          error: error.message, code: error.code,
+          claim_actor: error.claimActor, claim_expires_at: error.claimExpiresAt
+        });
+        return;
+      }
       logger.error('Delete task error', { error });
       res.status(500).json({
         success: false,
@@ -329,20 +335,16 @@ export class TaskController {
   static async restoreTask(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const result = await TaskService.restoreTask(id);
+      const result = await TaskService.restoreTask(id, TaskController.stampActor(req), req.user?.id);
 
       if (!result.found) {
-        res.status(404).json({
-          success: false,
-          error: 'Task not found'
-        });
+        res.status(404).json({ success: false, error: 'Task not found' });
         return;
       }
 
       const task = await TaskService.getTaskById(id);
 
-      // `update` (not a new action) so existing SSE consumers put the row back on the
-      // board without needing to learn a verb — a restore IS the task changing state.
+      // `update` (not a new verb): a restore IS the task changing state.
       const taskRestoredEvent: AidisDbEvent = {
         entity: 'tasks',
         action: 'update',
@@ -585,7 +587,7 @@ export class TaskController {
       const { tasks: updatedTasks, skipped } = await TaskService.bulkUpdateStatus(
         updates,
         await resolveListScope(req),
-        TaskController.stampActor(req)
+        TaskController.stampActor(req), req.user?.id
       );
 
       // Broadcast individual task updates via SSE
@@ -636,7 +638,7 @@ export class TaskController {
         return;
       }
 
-      const task = await TaskService.updateTask(id, { assigned_to }, TaskController.stampActor(req));
+      const task = await TaskService.updateTask(id, { assigned_to }, TaskController.stampActor(req), req.user?.id);
 
       if (!task) {
         res.status(404).json({
@@ -711,7 +713,7 @@ export class TaskController {
         }
       }
 
-      const task = await TaskService.updateTask(id, updates, TaskController.stampActor(req));
+      const task = await TaskService.updateTask(id, updates, TaskController.stampActor(req), req.user?.id);
 
       if (!task) {
         res.status(404).json({
@@ -787,7 +789,7 @@ export class TaskController {
         ids,
         project_id,
         await resolveCallerScope(req),
-        TaskController.stampActor(req)
+        TaskController.stampActor(req), req.user?.id
       );
 
       // Broadcast task update events via SSE for each task that actually MOVED — not the

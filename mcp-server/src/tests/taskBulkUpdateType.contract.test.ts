@@ -36,7 +36,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
 
 const EMBED_COL = activeEmbeddingColumn();

@@ -20,7 +20,9 @@
  * cannot tell a working echo from one hard-coded to the caller's hopes.
  */
 import { describe, test, expect } from 'vitest';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { systemRoutes } from '../routes/system.routes.js';
 
 const textOf = (r: any): string =>

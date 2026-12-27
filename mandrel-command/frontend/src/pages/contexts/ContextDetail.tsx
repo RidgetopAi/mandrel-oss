@@ -123,8 +123,12 @@ export const ContextDetail: React.FC<ContextDetailProps> = ({ id, fallback, onDe
     setTags((record.tags ?? []).join(', '));
     updateMutation.reset();
     setMode('edit');
+    // Depend on the fields the form is seeded FROM, not just the id: after a save the id is
+    // unchanged but content/tags are new, and an id-only list kept the first render's
+    // `record` — re-opening Edit showed the PRE-edit text (data loss).
+    // `updateMutation.reset` is a stable function reference from react-query.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [record?.id]);
+  }, [record?.id, record?.content, record?.tags]);
 
   const save = (e?: React.FormEvent) => {
     e?.preventDefault();

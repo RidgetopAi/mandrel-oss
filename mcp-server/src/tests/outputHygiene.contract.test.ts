@@ -27,6 +27,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { routeExecutor } from '../routes/index.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 
@@ -47,7 +48,7 @@ function textOf(resp: any): string {
 
 async function viaPublicTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return (await routeExecutor(toolName, validated)) as any;
+  return (await routeExecutor(toolName, validated, principalCtx(`hygiene-${STAMP}`))) as any;
 }
 
 describe('output hygiene — text-channel value-cleaning + project_list pagination', () => {

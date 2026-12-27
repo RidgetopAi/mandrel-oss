@@ -22,11 +22,8 @@ import { ActivityHandler } from './sessionAnalytics/tracking/index.js';
 // Extend SessionManagementHandler with ActivityHandler methods for backward compatibility
 export class SessionManagementHandler extends _SessionManagementHandler {
   // Phase 2D/2E methods - delegate to ActivityHandler
-  static recordSessionActivity = ActivityHandler.recordSessionActivity;
   static getSessionActivitiesHandler = ActivityHandler.getSessionActivitiesHandler;
-  static recordFileEdit = ActivityHandler.recordFileEdit;
   static getSessionFilesHandler = ActivityHandler.getSessionFilesHandler;
-  static calculateSessionProductivity = ActivityHandler.calculateSessionProductivity;
 }
 
 // Re-export types that were defined in original file

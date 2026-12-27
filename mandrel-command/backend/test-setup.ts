@@ -41,3 +41,22 @@ if (process.env.MANDREL_SKIP_DB_TESTS === 'true') {
       'because of this flag. To skip DB suites locally: MANDREL_DB_CONTRACTS_OPTIONAL=true.',
   );
 }
+
+// Suites whose routes delegate to a mcp-server op get the REAL mcp-server for the length of
+// the file (helpers/liveMcpServer.ts). The service token is minted per file and set here, at
+// setup time, because the backend config reads MCP_AUTH_TOKEN when it is first imported —
+// which is after this file and before the suite's own beforeAll.
+import { needsLiveMcp, startLiveMcp, LIVE_MCP_READY_TIMEOUT_MS, LiveMcp } from './src/__tests__/helpers/liveMcpServer';
+import { randomBytes } from 'crypto';
+
+if (needsLiveMcp(expect.getState().testPath)) {
+  const token = randomBytes(24).toString('hex');
+  process.env.MCP_AUTH_TOKEN = token;
+  let live: LiveMcp | undefined;
+  beforeAll(async () => {
+    live = await startLiveMcp(token);
+  }, LIVE_MCP_READY_TIMEOUT_MS + 10_000);
+  afterAll(async () => {
+    await live?.stop();
+  });
+}

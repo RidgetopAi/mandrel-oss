@@ -162,7 +162,11 @@ const LEAD_TIME = {
 };
 
 function setHappy() {
-  mockApi.tasks.list.mockResolvedValue({ tasks: ALL_TASKS, total: ALL_TASKS.length });
+  // A server-side read honours its `status` filter (the OpsBar's in_progress read is one).
+  mockApi.tasks.list.mockImplementation((params?: Record<string, unknown>) => {
+    const rows = params?.status ? ALL_TASKS.filter((t) => t.status === params.status) : ALL_TASKS;
+    return Promise.resolve({ tasks: rows, total: rows.length });
+  });
   mockApi.tasks.stats.mockResolvedValue(STATS);
   mockApi.tasks.get.mockResolvedValue(TASK_INPROG);
   mockApi.tasks.links.mockResolvedValue(LINKS);

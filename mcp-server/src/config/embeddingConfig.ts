@@ -22,6 +22,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { EMBEDDER_DEFAULTS, EMBEDDER_GEOMETRY, EMBEDDER_KEYS, isEmbedderKey } from '@mandrel/contracts';
 
 /** Read a non-empty string env var, else `fallback`. */
 function envStr(name: string, fallback: string): string {
@@ -210,8 +211,8 @@ export function embedders(): Record<string, EmbedderSpec> {
     label: 'all-MiniLM-L6-v2 (incumbent)',
     backend: 'xenova',
     modelId: envStr('MANDREL_MINILM_MODEL_ID', 'Xenova/all-MiniLM-L6-v2'),
-    dimensions: 1536,
-    column: envStr('MANDREL_MINILM_COLUMN', 'embedding'),
+    dimensions: EMBEDDER_GEOMETRY.minilm.dimensions,
+    column: envStr('MANDREL_MINILM_COLUMN', EMBEDDER_GEOMETRY.minilm.column),
     queryPrefix: '',
     docPrefix: '',
     padToDimensions: true,
@@ -224,8 +225,8 @@ export function embedders(): Record<string, EmbedderSpec> {
     label: 'embeddinggemma-300m (D1)',
     backend: 'ollama',
     modelId: envStr('MANDREL_GEMMA_MODEL_ID', 'embeddinggemma'),
-    dimensions: 768,
-    column: envStr('MANDREL_GEMMA_COLUMN', 'embedding_gemma'),
+    dimensions: EMBEDDER_GEOMETRY.gemma.dimensions,
+    column: envStr('MANDREL_GEMMA_COLUMN', EMBEDDER_GEOMETRY.gemma.column),
     // Documented EmbeddingGemma prompt templates (model card / bake-off config):
     queryPrefix: envStr('MANDREL_GEMMA_QUERY_PREFIX', 'task: search result | query: '),
     docPrefix: envStr('MANDREL_GEMMA_DOC_PREFIX', 'title: none | text: '),
@@ -255,13 +256,12 @@ export function embedders(): Record<string, EmbedderSpec> {
  *     export const ACTIVE_EMBEDDER     = EMBEDDERS[ACTIVE_EMBEDDER_KEY];
  *     export const EMBEDDING_COLUMN    = ACTIVE_EMBEDDER.column;
  *
- * (The default literal is deliberately written as `<default>` above and NOT as a real
- * quoted value: guards such as scripts/test/compose-code-default-agreement.test.sh extract this file's code default
- * with the regex `envStr\('MANDREL_EMBEDDER', *'([^']*)'\)`, and a SECOND quoted literal
- * anywhere in this file makes that extraction ambiguous. Both guards then fail closed
- * ("matched CONFLICTING defaults"), which turns a live fleet-drift detector off. Measured
- * on this branch before the flip: the historical snippet here matched alongside the real
- * one and only agreed by accident, because both said minilm.)
+ * (The default is `EMBEDDER_DEFAULTS.key` from @mandrel/contracts, and the historical
+ * snippet above writes it as `<default>`. Guards such as
+ * scripts/test/compose-code-default-agreement.test.sh extract the default from the
+ * contracts declaration `EMBEDDER_DEFAULTS = Object.freeze({ key: '...' }`; a SECOND
+ * quoted default literal in that file makes the extraction ambiguous and both guards fail
+ * closed ("matched CONFLICTING defaults"), which turns a live fleet-drift detector off.)
  *
  * That made the value a function of WHEN this module was first evaluated rather than of
  * the environment — a snapshot that any later change to `MANDREL_EMBEDDER` could not
@@ -295,26 +295,27 @@ export function embedders(): Record<string, EmbedderSpec> {
 /**
  * THE ACTIVE EMBEDDER KEY — selected by `MANDREL_EMBEDDER`, read at EVERY call.
  *
- * DEFAULT: `minilm` — built in and offline, so a self-hoster needs no
- * Ollama daemon. Fleet instances that run gemma MUST set `MANDREL_EMBEDDER=gemma`
- * (docker-compose.yml declares it per service). `gemma` stays SELECTABLE and its
- * `embedding_gemma` column is untouched. The default must agree with the compose default,
- * the Command backend default and the fleet REQUIRED posture
- * (embedderCodeDefaultAgreement.unit.test.ts).
+ * DEFAULT: `gemma` — embeddinggemma served by Ollama, the embedder the whole fleet runs
+ * (it replaces the earlier minilm default). A default
+ * install therefore needs an Ollama daemon with `embeddinggemma` pulled. `minilm` stays a
+ * supported opt-in (`MANDREL_EMBEDDER=minilm`: in-process, no service, the 1536-d
+ * `embedding` column); an existing `.env` that already says minilm keeps MiniLM. The
+ * default must agree with the compose default, the Command backend default, the root
+ * .env.example and the fleet REQUIRED posture (embedderCodeDefaultAgreement.unit.test.ts).
  *
  * AN UNRECOGNIZED VALUE THROWS. It used to fall back to minilm, which is the same silent
  * mis-column bug wearing a typo instead of a missing line. `MANDREL_EMBEDDER` does not
  * change within a process, so this surfaces at the first embed / SQL-build call — loudly,
  * naming the bad value and the valid keys — instead of quietly querying the wrong column
- * forever. ABSENT is NOT an error: absent means minilm.
+ * forever. ABSENT is NOT an error: absent means gemma.
  */
 export function activeEmbedderKey(): string {
-  const k = envStr('MANDREL_EMBEDDER', 'minilm');
-  if (!embedders()[k]) {
+  const k = envStr('MANDREL_EMBEDDER', EMBEDDER_DEFAULTS.key);
+  if (!isEmbedderKey(k)) {
     throw new Error(
       `MANDREL_EMBEDDER=${JSON.stringify(k)} is not a known embedder. ` +
-        `Valid values: ${Object.keys(embedders()).sort().join(', ')}. ` +
-        `Unset it to get the default (minilm). Refusing to guess a vector column: ` +
+        `Valid values: ${EMBEDDER_KEYS.join(', ')}. ` +
+        `Unset it to get the default (gemma). Refusing to guess a vector column: ` +
         `guessing wrong makes every search silently return nothing.`,
     );
   }
@@ -379,6 +380,28 @@ export function activeSimilarity(): SimilarityThresholds {
 
 /** Ollama daemon endpoint (used only by the ollama backend). */
 export const OLLAMA_ENDPOINT: string = envStr('MANDREL_OLLAMA_ENDPOINT', 'http://127.0.0.1:11434');
+
+/** Default per-request timeout (ms) for one Ollama embed call, response body included. */
+export const OLLAMA_REQUEST_TIMEOUT_MS_DEFAULT = 15000;
+/** Default keep_alive sent on every embed request so the model stays loaded between calls. */
+export const OLLAMA_KEEP_ALIVE_DEFAULT = '30m';
+/** Default per-process cap on concurrent Ollama embed requests (one Ollama serves every instance). */
+export const OLLAMA_MAX_CONCURRENT_DEFAULT = 4;
+
+/** Per-request timeout (ms) for an Ollama embed; on expiry the embed fails with a TIMEOUT EmbeddingError. */
+export function ollamaRequestTimeoutMs(): number {
+  return envInt('MANDREL_OLLAMA_REQUEST_TIMEOUT_MS', OLLAMA_REQUEST_TIMEOUT_MS_DEFAULT);
+}
+
+/** keep_alive value (Ollama duration string, e.g. "30m", or seconds) sent with every embed request. */
+export function ollamaKeepAlive(): string {
+  return envStr('MANDREL_OLLAMA_KEEP_ALIVE', OLLAMA_KEEP_ALIVE_DEFAULT);
+}
+
+/** Max Ollama embed requests this process keeps in flight at once; a burst beyond it queues. */
+export function ollamaMaxConcurrent(): number {
+  return envInt('MANDREL_OLLAMA_MAX_CONCURRENT', OLLAMA_MAX_CONCURRENT_DEFAULT);
+}
 
 /**
  * Max input length (characters) the embedder will accept before it REJECTS the text.

@@ -47,7 +47,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { ActivityCountStore } from '../services/session/state/ActivityCountStore.js';
 

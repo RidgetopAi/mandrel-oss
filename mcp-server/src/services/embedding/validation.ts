@@ -5,6 +5,7 @@
  */
 
 import { EmbeddingError, EmbeddingErrorType } from './types.js';
+import { EMBEDDER_REJECTED_CONTROL_CHARS } from './sanitize.js';
 
 /**
  * Validates input text before processing
@@ -32,9 +33,9 @@ export function validateInput(text: string, maxTextLength: number): void {
     );
   }
 
-  // Check for potentially problematic characters
-  const controlCharsRegex = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
-  if (controlCharsRegex.test(trimmed)) {
+  // Check for potentially problematic characters. EmbeddingService.generateEmbedding runs
+  // sanitizeForEmbedding first, so on that path this is the post-condition, not a rejection.
+  if (EMBEDDER_REJECTED_CONTROL_CHARS.test(trimmed)) {
     throw new EmbeddingError(
       'Input text contains control characters that may cause processing issues',
       EmbeddingErrorType.INPUT_VALIDATION

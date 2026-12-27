@@ -5,9 +5,8 @@
  * THE FAILURE THIS EXISTS TO PREVENT
  * ---------------------------------
  * Every fresh autonomous orb auto-selected the WRONG project (`daily log`) even while
- * running in `amp-exp-1`, because a connection with no switched project falls through
- * `projectHandler.initializeSession()` to "Priority 4: first available project" — which
- * is ORDER-DEPENDENT (`projects ORDER BY updated_at DESC`). Every worker had to inspect,
+ * running in `amp-exp-1`, because a connection with no switched project fell through
+ * to "first available project" — which was ORDER-DEPENDENT (`projects ORDER BY updated_at DESC`). Every worker had to inspect,
  * switch and re-confirm before writing. It worked; ONE missed step writes durable data
  * into the wrong project, permanently and silently.
  *

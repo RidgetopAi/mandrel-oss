@@ -44,6 +44,14 @@ import {
   readTaskBlockedOnCapability,
   type TaskBlockedOnCapability,
 } from './taskBlockedOnCapability.js';
+import {
+  countBlockedOnPopulated,
+  countFallbackPrecision,
+  listBlockedOnTasks,
+  listFallbackTasks,
+  listLiveTags,
+  type WaitingTaskRow,
+} from '../repos/waitingOnHumanRepo.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Data shapes
@@ -214,16 +222,7 @@ function cmpId(a: WaitingTask, b: WaitingTask): number {
 // GATHER — the queries
 // ─────────────────────────────────────────────────────────────────────────────
 
-interface TaskRow {
-  id: string;
-  title: string;
-  description: string | null;
-  status: string;
-  priority: string;
-  created_at: Date;
-  blocked_on?: string | null;
-  due_at?: Date | null;
-}
+type TaskRow = WaitingTaskRow;
 
 function toWaitingTask(r: TaskRow): WaitingTask {
   return {
@@ -270,19 +269,14 @@ export async function gatherWaitingOnHuman(
     // practice they are present together — but the probe reports them separately and this
     // path honors that rather than inferring one from the other. Inferring would be the
     // cheaper code and a claim the instrument did not make.
-    const dueCol = capability.dueAt === 'present' ? ', due_at' : '';
-    const rows: TaskRow[] = (
-      await pool.query(
-        `SELECT id, title, description, status, priority, created_at, blocked_on${dueCol}
-           FROM tasks
-          WHERE project_id = $1 AND archived_at IS NULL
-            AND status = ANY($2)
-            AND blocked_on = $3
-          ORDER BY created_at DESC, id DESC
-          LIMIT $4`,
-        [projectId, openTaskStatuses as string[], BLOCKED_ON_HUMAN, max],
-      )
-    ).rows;
+    const rows: TaskRow[] = await listBlockedOnTasks(
+      pool,
+      projectId,
+      openTaskStatuses,
+      BLOCKED_ON_HUMAN,
+      max,
+      capability.dueAt === 'present',
+    );
 
     if (rows.length > 0) {
       // No precision measurement on this path: the section is selecting EXACTLY, so how
@@ -306,14 +300,7 @@ export async function gatherWaitingOnHuman(
     //     never answered by anyone, and rendering `none` would manufacture "there is no
     //     waiting work" out of "nobody has told us".
     // These must not share a branch, so they are separated by a COUNT rather than assumed.
-    const populated: number = (
-      await pool.query(
-        `SELECT count(*)::int AS n
-           FROM tasks
-          WHERE project_id = $1 AND archived_at IS NULL AND blocked_on IS NOT NULL`,
-        [projectId],
-      )
-    ).rows[0].n;
+    const populated: number = await countBlockedOnPopulated(pool, projectId);
 
     if (populated > 0) {
       return {
@@ -354,17 +341,7 @@ export async function gatherWaitingOnHuman(
     // NO `blocked_on` AND NO `due_at` IN THIS STATEMENT. On the absent/unknown paths those
     // identifiers must not reach Postgres at all — a probe that decided which SQL to build
     // and then built SQL naming the column anyway would be theatre.
-    const rows: TaskRow[] = (
-      await pool.query(
-        `SELECT id, title, description, status, priority, created_at
-           FROM tasks
-          WHERE project_id = $1 AND archived_at IS NULL
-            AND status = ANY($2)
-          ORDER BY created_at DESC, id DESC
-          LIMIT $3`,
-        [projectId, fallbackStatuses as string[], max],
-      )
-    ).rows;
+    const rows: TaskRow[] = await listFallbackTasks(pool, projectId, fallbackStatuses, max);
     return {
       source,
       capability: cap,
@@ -387,17 +364,16 @@ async function measureFallbackPrecision(
   fallbackStatuses: readonly string[],
   pool: Pool,
 ): Promise<WaitingFallbackPrecision> {
-  const { rows } = await pool.query(
-    `SELECT count(*)::int AS fallback_population,
-            count(*) FILTER (WHERE blocked_on = $4)::int AS truly_human
-       FROM tasks
-      WHERE project_id = $1 AND archived_at IS NULL
-        AND status = ANY($2) AND status = ANY($3)`,
-    [projectId, openTaskStatuses as string[], fallbackStatuses as string[], BLOCKED_ON_HUMAN],
+  const row = await countFallbackPrecision(
+    pool,
+    projectId,
+    openTaskStatuses,
+    fallbackStatuses,
+    BLOCKED_ON_HUMAN,
   );
   return {
-    fallbackPopulation: rows[0].fallback_population,
-    trulyHuman: rows[0].truly_human,
+    fallbackPopulation: row.fallback_population,
+    trulyHuman: row.truly_human,
   };
 }
 
@@ -412,17 +388,8 @@ async function gatherTagFindings(projectId: string, pool: Pool): Promise<Waiting
   if (!READ_TAG_COLLISION_FINDING_ENABLED()) {
     return { collisions: [], collisionGroupsTotal: 0, scannedPopulation: null };
   }
-  const { rows } = await pool.query(
-    `SELECT DISTINCT tag FROM (
-        SELECT unnest(tags) AS tag FROM tasks
-         WHERE project_id = $1 AND archived_at IS NULL
-        UNION ALL
-        SELECT unnest(tags) AS tag FROM technical_decisions
-         WHERE project_id = $1 AND archived_at IS NULL
-     ) t`,
-    [projectId],
-  );
-  const all = findTagSpellingCollisions(rows.map((r: { tag: string }) => r.tag));
+  const tags = await listLiveTags(pool, projectId);
+  const all = findTagSpellingCollisions(tags);
   return {
     collisions: all.slice(0, READ_TAG_COLLISION_MAX_GROUPS()),
     collisionGroupsTotal: all.length,

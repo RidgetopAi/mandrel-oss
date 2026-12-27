@@ -107,20 +107,43 @@ export function positionKeyActorScoped(): boolean {
 }
 
 /**
+ * W3.2 punch 16: a position key is prefixed with the
+ * caller's principal id, so two principals that declare the same connection id and the same
+ * actor never share a slot. The key is PREFIX + principal id + SEPARATOR + today's composition.
+ */
+export const POSITION_KEY_PRINCIPAL_PREFIX = 'principal:';
+
+/** Between the principal id and today's composition in a principal-keyed position key. */
+export const POSITION_KEY_PRINCIPAL_SEPARATOR = '|';
+
+/**
  * Compose the ONE session key for a position, given what this call declared about itself.
  * The whole ladder above, in one function, so a reader never has to reconstruct it from
  * call sites — and so a test can exercise the composition without a transport.
+ *
+ * `connectionId` is absent for a header-less caller; `principalId` (W3.2 punch 16) is passed for a call whose principal is resolved; without
+ * it the output is byte-identical to the composition above for every input.
  */
 export function composePositionKey(input: {
-  connectionId: string;
+  connectionId?: string;
   actor?: string;
   loopId?: string;
+  principalId?: string;
 }): string {
+  const base = composeBaseKey(input);
+  const principalId = input.principalId?.trim();
+  if (!principalId) return base;
+  return `${POSITION_KEY_PRINCIPAL_PREFIX}${principalId}${POSITION_KEY_PRINCIPAL_SEPARATOR}${base}`;
+}
+
+function composeBaseKey(input: { connectionId?: string; actor?: string; loopId?: string }): string {
   const loopId = input.loopId?.trim();
   if (loopId) return `${POSITION_KEY_LOOP_PREFIX}${loopId}`;
+  // A header-less caller has no connection part: its key is its principal id (and actor), never a shared string.
+  const connectionId = input.connectionId ?? '';
   const actor = input.actor?.trim();
   if (positionKeyActorScoped() && actor) {
-    return `${input.connectionId}${POSITION_KEY_ACTOR_SEPARATOR}${actor}`;
+    return `${connectionId}${POSITION_KEY_ACTOR_SEPARATOR}${actor}`;
   }
-  return input.connectionId;
+  return connectionId;
 }

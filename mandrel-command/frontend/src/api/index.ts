@@ -6,7 +6,7 @@
  * Command backend (`/api/*`) vs mcp-server (`/api/v2/*`) split is an internal
  * ownership boundary hidden inside each domain method (see `domains/sessions.ts`
  * for the canonical example — `api.sessions.list()` hits `/api/sessions` while
- * `api.sessions.start()` hits `/api/v2/sessions/start`, and the caller can't tell).
+ * `api.sessions.active()` hits `/api/v2/sessions/active`, and the caller can't tell).
  *
  * Everything rides ONE axios instance (services/api `apiClient`) via the typed
  * `http` layer (src/api/request.ts): bearer token, X-Project-ID self-heal, the
@@ -38,6 +38,7 @@ import { treewalkerApi } from './domains/treewalker';
 import { metaApi } from './domains/meta';
 import { daySummaryApi } from './domains/daySummary';
 import { momentumSeriesApi } from './domains/momentumSeries';
+import { mcpToolsApi } from './domains/mcpTools';
 
 export const api = {
   auth: authApi,
@@ -58,6 +59,7 @@ export const api = {
   meta: metaApi,
   daySummary: daySummaryApi,
   momentumSeries: momentumSeriesApi,
+  mcpTools: mcpToolsApi,
 } as const;
 
 export type Api = typeof api;

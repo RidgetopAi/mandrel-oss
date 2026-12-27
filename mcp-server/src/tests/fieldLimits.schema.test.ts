@@ -35,7 +35,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -190,7 +190,13 @@ describe('field limits — 3. NO LITERALS (a re-drifted cap cannot be hand-typed
    */
   test('validation.ts contains no raw field-size literal on a z.string() field', () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
-    const src = readFileSync(path.join(here, '..', 'middleware', 'validation.ts'), 'utf8');
+    // The schemas live in config/inputSchemas/*.ts (below the middleware); validation.ts keeps the
+    // validator. Scan all of them as one corpus, exactly as the single file was scanned.
+    const schemaDir = path.join(here, '..', 'config', 'inputSchemas');
+    const src = [
+      path.join(here, '..', 'middleware', 'validation.ts'),
+      ...readdirSync(schemaDir).sort().filter((f) => f.endsWith('.ts')).map((f) => path.join(schemaDir, f)),
+    ].map((f) => readFileSync(f, 'utf8')).join('\n');
 
     // Guard the guard: if the file moves/renames, fail loudly rather than scan nothing.
     expect(src.length, 'validation.ts source not found / empty — this scan would be a no-op').toBeGreaterThan(1000);

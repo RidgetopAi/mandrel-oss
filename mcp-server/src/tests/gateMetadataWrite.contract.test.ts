@@ -28,7 +28,7 @@
  * discovered by walking the schema, never by a list in this file. The choke point every
  * instance of the defect must pass through is the SCHEMA a caller's metadata is parsed by —
  * a boundary cannot accept metadata without one. If someone later hand-rolls a
- * `z.record(z.any())` for one boundary instead of reusing baseMetadata, that boundary appears
+ * `z.record(z.string(), z.any())` for one boundary instead of reusing baseMetadata, that boundary appears
  * here and goes RED.
  *
  * NOT ENUMERATED, so the bound is honest: any writer that does not cross the MCP tool schemas
@@ -87,11 +87,11 @@ function metadataSchemaFor(opId: string): z.ZodTypeAny | undefined {
 
 const METADATA_OPS: string[] = ALL_OP_IDS.filter((opId) => metadataSchemaFor(opId) !== undefined);
 
-function parseMetadata(opId: string, metadata: unknown): z.SafeParseReturnType<any, any> {
+function parseMetadata(opId: string, metadata: unknown): z.ZodSafeParseResult<any> {
   return metadataSchemaFor(opId)!.safeParse(metadata);
 }
 
-function issueText(result: z.SafeParseReturnType<any, any>): string {
+function issueText(result: z.ZodSafeParseResult<any>): string {
   return result.success ? '' : result.error.issues.map((i) => i.message).join(' | ');
 }
 

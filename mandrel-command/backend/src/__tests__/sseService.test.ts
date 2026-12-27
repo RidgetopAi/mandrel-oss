@@ -177,7 +177,7 @@ describe('SseService', () => {
 
       jest.advanceTimersByTime(15000);
 
-      expect(mockWrite).toHaveBeenCalledWith(': keep-alive\n\n');
+      expect(mockWrite).toHaveBeenCalledWith('event: heartbeat\ndata: {}\n\n');
     });
 
     it('should stop heartbeat when connection ends', () => {

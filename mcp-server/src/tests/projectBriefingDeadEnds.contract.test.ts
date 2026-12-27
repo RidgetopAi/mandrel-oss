@@ -49,6 +49,7 @@ import { NO_CARRIED_FIELDS } from '../services/handoffCarriedFields.js';
 
 import { censusFor } from './helpers/briefingCensus.js';
 import { resolvedHead } from './helpers/handoffHeadFixture.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 /**
  * The fabricated corpus's ONE handoff id. Named so `handoffHead` can be DERIVED from it
@@ -304,10 +305,10 @@ describe('briefing dead-ends — C: tag intake, no supersession anywhere', () =>
     projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'sk6') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     const store = (content: string, tags: string[], type = 'discussion') =>
-      routeExecutor('context_store', { content, type, tags }, { connectionId: CONN });
+      routeExecutor('context_store', { content, type, tags }, principalCtx(CONN));
 
     // The canonical dead end: a plain discussion context, tagged. NO supersedes edge.
     await store(`${TAGGED_HEAD}\nfull body detail that must not render as a dead-end line`, [

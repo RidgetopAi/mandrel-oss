@@ -38,8 +38,8 @@
  * See `ACTOR_ACTIVITY.minShareOfLargest` in config.ts for the measurement that retired
  * the top-N cut. The roll-up runs PER GROUP against that group's own largest bar, so a
  * quiet human actor is never rolled up for being small next to an alert sink. Actor slugs
- * are rendered VERBATIM — `builder-<id>` is its own actor, and folding it into
- * `builder` would be a claim about identity, not formatting.
+ * are rendered VERBATIM — an agent family prefix plus an 8-character id is its own actor, and folding it into
+ * the bare family prefix would be a claim about identity, not formatting.
  */
 import React from 'react';
 import { BarChartCard, useChartTheme } from '../../components/charts';

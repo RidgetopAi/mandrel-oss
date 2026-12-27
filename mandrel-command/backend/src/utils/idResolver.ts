@@ -57,25 +57,27 @@
  */
 
 import type { Pool } from 'pg';
+import {
+  RESOLVABLE_RECORD_TYPES,
+  shortIdShapeRejection,
+  type ResolvableRecordType,
+  type ShortIdShapeRejection,
+} from '@mandrel/contracts';
 import { db } from '../database/connection';
-import { isFullUuid, normalizeShortId } from './searchPredicates';
+import { normalizeShortId } from './searchPredicates';
 import { resolveConfig } from '../config/resolve';
 import { ALL_PROJECTS, type ProjectListScope } from '../services/projectListScope';
 
 /**
- * THE SINGLE ENUMERATION of navigable record types. Order is the order candidates are
- * surfaced in an ambiguity list. Everything downstream derives from this array.
+ * THE SINGLE ENUMERATION of navigable record types, declared once in @mandrel/contracts.
+ * Order is the order candidates are surfaced in an ambiguity list. Everything downstream
+ * derives from this array; NAV_ENTITIES below is typed by it, so a type added in contracts
+ * without a table entry fails type-check here.
  */
-export const RESOLVABLE_TYPES = [
-  'context',
-  'task',
-  'decision',
-  'session',
-  'project',
-] as const;
+export const RESOLVABLE_TYPES = RESOLVABLE_RECORD_TYPES;
 
 /** The record types the navigation spine resolves. Derived — never hand-written. */
-export type ResolvableType = (typeof RESOLVABLE_TYPES)[number];
+export type ResolvableType = ResolvableRecordType;
 
 /**
  * How to find and label one record type. Adding a navigable type means adding ONE
@@ -187,7 +189,7 @@ export interface NavIdCandidate {
  *   not-hex   — contains characters an id cannot contain.
  *   too-short — valid hex, but below the short-id floor to prefix-match on.
  */
-export type InvalidNavIdReason = 'empty' | 'not-hex' | 'too-short';
+export type InvalidNavIdReason = ShortIdShapeRejection;
 
 /** Thrown when the supplied id is malformed (non-hex, or shorter than the floor). */
 export class InvalidNavIdError extends Error {
@@ -287,15 +289,7 @@ export function urlForRecord(type: ResolvableType, id: string, isPunch = false):
 export function navIdRejectionReason(rawId: unknown): InvalidNavIdReason | null {
   if (typeof rawId !== 'string') return 'empty';
   const q = rawId.trim();
-  if (q === '') return 'empty';
-  if (isFullUuid(q)) return null;
-  if (!/^[0-9a-f-]+$/i.test(q)) return 'not-hex';
-  // Pure hex from here. An all-dashes / empty-after-normalize input is 'empty', not
-  // 'too-short' — telling someone "----" is too short would send them hunting for
-  // more characters of an id they never pasted.
-  const normalized = normalizeShortId(q);
-  if (normalized.length === 0) return 'empty';
-  return normalized.length >= resolveConfig.shortIdMinLength ? null : 'too-short';
+  return shortIdShapeRejection(q, resolveConfig.shortIdMinLength);
 }
 
 /**

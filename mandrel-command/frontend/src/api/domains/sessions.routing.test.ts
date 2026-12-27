@@ -2,7 +2,7 @@
  * sessions domain — the backend-split-is-hidden proof (the core P0.5 promise).
  *
  * "sessions" is served by TWO backends: the Command backend owns the ANALYTICS
- * reads (`/api/sessions/*`) and mcp-server owns the LIFECYCLE (`/api/v2/sessions/*`,
+ * reads (`/api/sessions/*`) and mcp-server owns the LIFECYCLE reads (`/api/v2/sessions/*`,
  * proxied). `/api/v2` is an ownership boundary, NOT a version. This test proves the
  * caller cannot tell: two sibling methods on the SAME domain object route to the
  * two different path families, through the SAME shared `http` transport.
@@ -37,18 +37,6 @@ describe('sessions: one domain, two backends, caller cannot tell', () => {
     const spy = vi.spyOn(http, 'get').mockResolvedValue(okEnvelope({ session: null }) as never);
     await sessionsApi.current();
     expect(spy.mock.calls[0][0]).toBe('/sessions/current');
-  });
-
-  test('start() → mcp-server path /v2/sessions/start (the SAME caller-visible API)', async () => {
-    const spy = vi.spyOn(http, 'post').mockResolvedValue(okEnvelope({ id: 's1' }) as never);
-    await sessionsApi.start({ title: 't' });
-    expect(spy.mock.calls[0][0]).toBe('/v2/sessions/start');
-  });
-
-  test('end() → mcp-server path /v2/sessions/:id/end', async () => {
-    const spy = vi.spyOn(http, 'post').mockResolvedValue(okEnvelope({ id: 's1' }) as never);
-    await sessionsApi.end('s1');
-    expect(spy.mock.calls[0][0]).toBe('/v2/sessions/s1/end');
   });
 
   test('active() → mcp-server path /v2/sessions/active', async () => {
@@ -89,11 +77,10 @@ describe('sessions: one domain, two backends, caller cannot tell', () => {
 
   test('BOTH families ride the SAME base (relative /api) — every path starts with a single slash, none is absolute', () => {
     // A guard against anyone re-hardcoding an absolute host (e.g. localhost:8080) // reserved-port-ok: comment naming the banned host, binds nothing
-    // for the v2 lifecycle calls, which is exactly the split this client removes.
+    // for the v2 lifecycle reads, which is exactly the split this client removes.
     const getSpy = vi.spyOn(http, 'get').mockResolvedValue(okEnvelope({ sessions: [] }) as never);
-    const postSpy = vi.spyOn(http, 'post').mockResolvedValue(okEnvelope({ id: 's1' }) as never);
-    return Promise.all([sessionsApi.list(), sessionsApi.start()]).then(() => {
-      const paths = [...getSpy.mock.calls, ...postSpy.mock.calls].map((c) => c[0] as string);
+    return Promise.all([sessionsApi.list(), sessionsApi.files('s1')]).then(() => {
+      const paths = getSpy.mock.calls.map((c) => c[0] as string);
       for (const p of paths) {
         expect(p.startsWith('/')).toBe(true);
         expect(p.startsWith('//')).toBe(false);

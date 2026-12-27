@@ -20,7 +20,7 @@
 
 import { createHash, randomBytes } from 'crypto';
 import { db as pool } from '../database/connection';
-import { API_TOKEN_CONFIG } from '../config/apiTokens';
+import { API_TOKEN_CONFIG, type ApiTokenRole } from '../config/apiTokens';
 
 /** A token as the API shows it — never carries the plaintext or the hash. */
 export interface ApiTokenSummary {
@@ -30,6 +30,8 @@ export interface ApiTokenSummary {
   createdAt: string;
   lastUsedAt: string | null;
   expiresAt: string | null;
+  /** Role scope (migration 114): full | worker | critic. */
+  role: ApiTokenRole;
 }
 
 export type CreateResult =
@@ -43,6 +45,7 @@ interface Row {
   created_at: Date;
   last_used_at: Date | null;
   expires_at: Date | null;
+  role: ApiTokenRole;
 }
 
 const toSummary = (r: Row): ApiTokenSummary => ({
@@ -52,9 +55,10 @@ const toSummary = (r: Row): ApiTokenSummary => ({
   createdAt: r.created_at.toISOString(),
   lastUsedAt: r.last_used_at ? r.last_used_at.toISOString() : null,
   expiresAt: r.expires_at ? r.expires_at.toISOString() : null,
+  role: r.role,
 });
 
-const SUMMARY_COLUMNS = 'id, name, display_prefix, created_at, last_used_at, expires_at';
+const SUMMARY_COLUMNS = 'id, name, display_prefix, created_at, last_used_at, expires_at, role';
 
 /** Lower-case hex SHA-256 of the whole plaintext — the cross-service digest rule. */
 export function hashApiToken(plaintext: string): string {
@@ -77,6 +81,16 @@ export function validateTokenName(raw: unknown): { ok: true; value: string } | {
   return { ok: true, value };
 }
 
+/** Validate an optional role scope. undefined/null = the default (`full`); anything not in
+ *  API_TOKEN_CONFIG.roles is rejected — the column CHECK is the backstop, this is the message. */
+export function validateTokenRole(raw: unknown): { ok: true; value: ApiTokenRole } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: API_TOKEN_CONFIG.defaultRole };
+  if (typeof raw !== 'string' || !(API_TOKEN_CONFIG.roles as readonly string[]).includes(raw)) {
+    return { ok: false, error: `role must be one of ${API_TOKEN_CONFIG.roles.join(', ')}` };
+  }
+  return { ok: true, value: raw as ApiTokenRole };
+}
+
 /** Validate an optional expiry in whole days. undefined/null = never expires. */
 export function validateExpiresInDays(
   raw: unknown
@@ -92,12 +106,17 @@ export class ApiTokenService {
   /** Live tokens: not revoked and not past expiry. */
   private static readonly LIVE = 'revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())';
 
-  static async create(userId: string, name: string, expiresInDays: number | null): Promise<CreateResult> {
+  static async create(
+    userId: string,
+    name: string,
+    expiresInDays: number | null,
+    role: ApiTokenRole = API_TOKEN_CONFIG.defaultRole
+  ): Promise<CreateResult> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       // Serialize this user's creates so the cap check and the insert are one decision.
-      await client.query('SELECT id FROM admin_users WHERE id = $1 FOR UPDATE', [userId]);
+      await client.query('SELECT id FROM principals WHERE id = $1 FOR UPDATE', [userId]);
       const count = await client.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM api_tokens WHERE user_id = $1 AND ${ApiTokenService.LIVE}`,
         [userId]
@@ -110,10 +129,10 @@ export class ApiTokenService {
 
       const plaintext = generateApiToken();
       const inserted = await client.query<Row>(
-        `INSERT INTO api_tokens (user_id, name, token_hash, display_prefix, expires_at)
-         VALUES ($1, $2, $3, $4, CASE WHEN $5::int IS NULL THEN NULL ELSE now() + make_interval(days => $5::int) END)
+        `INSERT INTO api_tokens (user_id, name, token_hash, display_prefix, expires_at, role)
+         VALUES ($1, $2, $3, $4, CASE WHEN $5::int IS NULL THEN NULL ELSE now() + make_interval(days => $5::int) END, $6)
          RETURNING ${SUMMARY_COLUMNS}`,
-        [userId, name, hashApiToken(plaintext), plaintext.slice(0, API_TOKEN_CONFIG.displayPrefixLength), expiresInDays]
+        [userId, name, hashApiToken(plaintext), plaintext.slice(0, API_TOKEN_CONFIG.displayPrefixLength), expiresInDays, role]
       );
       await client.query('COMMIT');
       return { ok: true, token: toSummary(inserted.rows[0]), plaintext };

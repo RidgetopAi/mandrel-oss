@@ -9,6 +9,7 @@
  * agreed with the bug.
  */
 import { describe, it, expect } from 'vitest';
+import { TASK_RANGE_DAYS } from '@mandrel/contracts';
 import { computeDelta } from './parts';
 import { taskRangeParam } from './hooks';
 import { RANGE_OPTIONS, ANALYTICS_CONFIG } from './config';
@@ -75,8 +76,8 @@ describe('taskRangeParam — the sessions/tasks window vocabularies must line up
     // `/api/tasks/*` parses `range` against TASK_RANGE_DAYS and falls back to `all` — i.e.
     // NO WINDOW — for anything it does not recognise. A silent fallback to unbounded is
     // precisely the bug this parameter was added to fix, so the spelling is pinned rather
-    // than trusted. Byte-identical to backend config/taskAnalytics.ts TASK_RANGE_DAYS.
-    const BACKEND_RANGE_KEYS = ['7d', '30d', '90d', 'all'];
+    // than trusted. Derived from the shared TASK_RANGE_DAYS in @mandrel/contracts.
+    const BACKEND_RANGE_KEYS = Object.keys(TASK_RANGE_DAYS);
     for (const { value } of RANGE_OPTIONS) {
       expect(BACKEND_RANGE_KEYS).toContain(taskRangeParam(value));
     }

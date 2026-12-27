@@ -137,7 +137,7 @@ describe('DELETE /api/projects/:id requires ADMIN', () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(ProjectService.deleteProject).toHaveBeenCalledTimes(1);
-    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, true, 'someone');
+    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, true, 'someone', 'admin');
   });
 
   it.each([

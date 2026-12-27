@@ -52,12 +52,18 @@ function envInt(name: string, fallback: number): number {
  *                       has a truthful value to write instead of inventing one, and so the
  *                       published vocabulary matches the contract the eval asked for.
  *
+ *   'connect'         — the streamable /mcp transport minted it when a client CONNECTED (MCP
+ *                       `initialize` carrying X-Actor-ID) and the actor had no open session to
+ *                       reattach. It is also the marker the
+ *                       connected-only idle end reads: a row born 'connect' that never saw a
+ *                       content write is a presence-only session.
+ *
  * NOT a member: any notion of "unknown"/"unspecified". A row whose reason was never recorded
  * stores NULL, and the read model reports that as an EXPLICIT unresolved field with a reason
  * — it is never rendered as a plausible value. Keeping "unknown" out of the stored vocabulary
  * is what makes the DB CHECK a real deny-by-default gate.
  */
-export const SESSION_CREATION_REASONS = ['explicit', 'automatic-write', 'reconnect'] as const;
+export const SESSION_CREATION_REASONS = ['explicit', 'automatic-write', 'reconnect', 'connect'] as const;
 
 export type SessionCreationReason = (typeof SESSION_CREATION_REASONS)[number];
 

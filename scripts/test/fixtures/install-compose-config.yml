@@ -114,9 +114,6 @@ services:
       postgres:
         condition: service_healthy
         required: true
-      redis:
-        condition: service_healthy
-        required: true
     environment:
       NODE_ENV: production
     extra_hosts:
@@ -176,6 +173,9 @@ services:
         volume: {}
   postgres:
     container_name: mandrel-postgres
+    entrypoint:
+      - /bin/sh
+      - /mandrel-db-preflight/pg-major-preflight.sh
     environment:
       NODE_ENV: production
     healthcheck:
@@ -186,7 +186,7 @@ services:
       interval: 30s
       retries: 3
       start_period: 15s
-    image: ankane/pgvector:v0.5.1
+    image: pgvector/pgvector:0.8.7-pg16-bookworm@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     logging:
       driver: json-file
       options:
@@ -208,6 +208,11 @@ services:
         target: /var/lib/postgresql/data
         volume: {}
       - type: bind
+        source: /home/user/mandrel-oss/scripts/db-preflight
+        target: /mandrel-db-preflight
+        read_only: true
+        bind: {}
+      - type: bind
         source: /home/user/mandrel-oss/mcp-server/database/init/00-extensions.sql
         target: /docker-entrypoint-initdb.d/00-extensions.sql
         read_only: true
@@ -217,45 +222,6 @@ services:
         target: /docker-entrypoint-initdb.d/01-harden-pg-hba.sh
         read_only: true
         bind: {}
-  redis:
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --maxmemory
-      - 256mb
-      - --maxmemory-policy
-      - allkeys-lru
-    container_name: mandrel-redis
-    healthcheck:
-      test:
-        - CMD
-        - redis-cli
-        - ping
-      timeout: 10s
-      interval: 30s
-      retries: 3
-      start_period: 15s
-    image: redis:7-alpine
-    logging:
-      driver: json-file
-      options:
-        max-file: "3"
-        max-size: 50m
-    mem_limit: "335544320"
-    networks:
-      mandrel-network: null
-    ports:
-      - mode: ingress
-        host_ip: 127.0.0.1
-        target: 6379
-        protocol: tcp
-    restart: unless-stopped
-    volumes:
-      - type: volume
-        source: redis_data
-        target: /data
-        volume: {}
 networks:
   mandrel-network:
     name: mandrel-oss_mandrel-network
@@ -275,9 +241,6 @@ volumes:
     driver: local
   postgres_data:
     name: mandrel-oss_postgres_data
-    driver: local
-  redis_data:
-    name: mandrel-oss_redis_data
     driver: local
 x-healthcheck-defaults:
   interval: 30s

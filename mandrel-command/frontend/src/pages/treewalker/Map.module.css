@@ -95,6 +95,31 @@
 .open .end {
   fill: var(--branch);
 }
+.selected .label {
+  font-weight: 700;
+  fill: var(--tx);
+}
+.selected .line {
+  stroke-width: 4.5;
+}
+.scope {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.scopeOption {
+  padding: 3px 10px;
+  border: 1px solid var(--bd, currentColor);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--tx-2);
+  text-decoration: none;
+}
+.scopeActive {
+  color: var(--tx);
+  font-weight: 700;
+  border-color: var(--teal);
+}
 .label {
   paint-order: stroke;
   stroke: var(--bg);

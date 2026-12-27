@@ -8,7 +8,31 @@ export interface Session extends SessionEntity {
   working_commit_sha?: string;
 }
 
+/**
+ * One loop-written handoff/event on an agent's session (mcp-server `session({action:'activity'})`,
+ * an earlier task; read model: Command backend services/sessionLoopActivity.ts).
+ */
+export interface LoopActivity {
+  id: number;
+  session_id: string;
+  kind: string;
+  occurred_at: string;
+  detail: string | null;
+  /** The punch (task) this event concerns, with its title resolved server-side. */
+  task_id: string | null;
+  task_title: string | null;
+  /** The actor the event was recorded FOR (a picker writing on a worker's behalf). */
+  on_behalf_of: string | null;
+  /** The actor that wrote the row. */
+  recorded_by: string | null;
+  /** The declared link to ANOTHER session (migration 116), with a displayable ref. */
+  to_session_id: string | null;
+  to_session: { id: string; title: string | null; actor: string | null; display_id: string | null } | null;
+}
+
 export interface SessionDetail extends Session {
+  /** Loop handoffs/events, newest first. Absent on an older backend. */
+  loop_activities?: LoopActivity[];
   session_id?: string;  // Backend returns session_id instead of id
   start_time?: string;  // Backend also uses start_time
   end_time?: string;    // Backend also uses end_time
@@ -63,16 +87,6 @@ export interface SessionDetail extends Session {
   git_correlation_confidence?: number;
 }
 
-export interface UpdateSessionRequest {
-  title?: string;
-  description?: string;
-  session_goal?: string;
-  tags?: string[];
-  ai_model?: string;
-  project_id?: string;
-  session_type?: 'mcp-server' | 'AI Model';
-}
-
 export interface SessionFile {
   id: string;
   session_id: string;
@@ -82,17 +96,4 @@ export interface SessionFile {
   source: 'tool' | 'git' | 'manual';
   first_modified_at: string;
   last_modified_at: string;
-}
-
-export interface FileSyncResponse {
-  success: boolean;
-  data?: {
-    sessionId: string;
-    filesProcessed: number;
-    totalLinesAdded: number;
-    totalLinesDeleted: number;
-    netChange: number;
-    message: string;
-  };
-  error?: string;
 }

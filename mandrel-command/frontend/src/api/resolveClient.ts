@@ -20,16 +20,15 @@
  * only reason we call the JSON shape is that a 302 cannot be cleanly read by fetch.
  */
 
+import type { ResolvableRecordType } from '@mandrel/contracts';
 import apiClient, { type ApiError } from '../services/api';
 import { globalReadConfig } from './http/projectScope';
 
 /**
- * The record types /r/:id can resolve. Mirrors the backend's RESOLVABLE_TYPES
- * (backend/src/utils/idResolver.ts) — session/project added by an earlier task. This is a
- * TYPE-ONLY mirror: it never drives a query, it only names what can come back, so a stale
- * entry here degrades to a TS error at the call site rather than a wrong resolution.
+ * The record types /r/:id can resolve — declared once in @mandrel/contracts. TYPE-ONLY: it
+ * never drives a query, it only names what can come back.
  */
-export type ResolvableType = 'decision' | 'task' | 'context' | 'session' | 'project';
+export type ResolvableType = ResolvableRecordType;
 
 export interface ResolvedNavRecord {
   type: ResolvableType;

@@ -2,6 +2,8 @@
  * Task OpenAPI Schemas
  */
 
+import { TASK_STAGES } from '@mandrel/contracts';
+
 export const taskSchemas = {
   TaskEntity: {
     allOf: [
@@ -27,7 +29,7 @@ export const taskSchemas = {
           },
           type: {
             type: 'string',
-            enum: ['general', 'feature', 'bug', 'refactor', 'test', 'docs', 'devops'],
+            enum: ['general', 'feature', 'bug', 'refactor', 'test', 'review', 'docs', 'devops'],
             description: 'Task type'
           },
           status: {
@@ -40,7 +42,7 @@ export const taskSchemas = {
             // form, which the codegen silently drops (the frontend then lost `| null`).
             type: 'string',
             nullable: true,
-            enum: ['draft', 'ready', 'claimed', 'verifying', 'evidence', 'merged', 'deployed'],
+            enum: [...TASK_STAGES],
             description: 'The Punch List lane (migration 101). SOURCE OF TRUTH over `status`, which is derived from it automatically. Null on a cancelled task or a legacy row.'
           },
           priority: {
@@ -100,7 +102,7 @@ export const taskSchemas = {
       },
       type: {
         type: 'string',
-        enum: ['general', 'feature', 'bug', 'refactor', 'test', 'docs', 'devops'],
+        enum: ['general', 'feature', 'bug', 'refactor', 'test', 'review', 'docs', 'devops'],
         default: 'general',
         description: 'Task type'
       },
@@ -131,7 +133,7 @@ export const taskSchemas = {
       },
       stage: {
         type: 'string',
-        enum: ['draft', 'ready', 'claimed', 'verifying', 'evidence', 'merged', 'deployed'],
+        enum: [...TASK_STAGES],
         description: 'The Punch List lane (migration 101). Setting stage:"ready" REQUIRES title + punch.doneWhen + punch.proofKind + a resolved project, or the write is refused (400, code PUNCH_INCOMPLETE).'
       },
       punch: {
@@ -163,7 +165,7 @@ export const taskSchemas = {
       },
       type: {
         type: 'string',
-        enum: ['general', 'feature', 'bug', 'refactor', 'test', 'docs', 'devops'],
+        enum: ['general', 'feature', 'bug', 'refactor', 'test', 'review', 'docs', 'devops'],
         description: 'Task type'
       },
       status: {
@@ -173,7 +175,7 @@ export const taskSchemas = {
       },
       stage: {
         type: 'string',
-        enum: ['draft', 'ready', 'claimed', 'verifying', 'evidence', 'merged', 'deployed'],
+        enum: [...TASK_STAGES],
         description: 'The Punch List lane (migration 101). Setting stage:"ready" REQUIRES title + punch.doneWhen + punch.proofKind + a resolved project (evaluated against the MERGED existing+incoming state), or the write is refused (400, code PUNCH_INCOMPLETE).'
       },
       punch: {

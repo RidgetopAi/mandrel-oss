@@ -58,6 +58,7 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { contextHandler } from '../handlers/context.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN_REPRO = `dangling-conn-repro-${STAMP}`;
@@ -115,7 +116,7 @@ describe('context_store dangling-session FK regression', () => {
     // with an id that has NO matching row in `sessions` — the exact stale-cache
     // condition the customer hit. PRE-FIX, getActiveSession returns this id, the
     // action gate skips create, and the contexts INSERT explodes on the FK.
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN_REPRO });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN_REPRO));
     const ghostSessionId = randomUUID();
     expect(await sessionExists(ghostSessionId)).toBe(false);
     ActiveSessionStore.set(ghostSessionId, CONN_REPRO);
@@ -124,7 +125,7 @@ describe('context_store dangling-session FK regression', () => {
     const resp = await routeExecutor(
       'context_store',
       { content: 'repro: store with a stale active session', type: 'completion', tags: ['dangling', 'repro'] },
-      { connectionId: CONN_REPRO }
+      principalCtx(CONN_REPRO)
     );
 
     const ctxId = parseContextId(resp);
@@ -141,11 +142,11 @@ describe('context_store dangling-session FK regression', () => {
 
   test('HAPPY PATH: a persisted (lazily-created) session keeps receiving contexts', async () => {
     // No pre-seeded ghost. First action lazily creates a real DB session.
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN_HAPPY });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN_HAPPY));
     const resp1 = await routeExecutor(
       'context_store',
       { content: 'happy: first action creates real session', type: 'completion', tags: ['dangling', 'happy'] },
-      { connectionId: CONN_HAPPY }
+      principalCtx(CONN_HAPPY)
     );
     const ctx1 = parseContextId(resp1);
     const sess1 = await contextSessionId(ctx1);
@@ -159,7 +160,7 @@ describe('context_store dangling-session FK regression', () => {
     const resp2 = await routeExecutor(
       'context_store',
       { content: 'happy: second action reuses session', type: 'completion', tags: ['dangling', 'happy2'] },
-      { connectionId: CONN_HAPPY }
+      principalCtx(CONN_HAPPY)
     );
     const ctx2 = parseContextId(resp2);
     const sess2 = await contextSessionId(ctx2);

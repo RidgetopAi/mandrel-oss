@@ -46,7 +46,8 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { smartSearchHandler } from '../handlers/smartSearch.js';
-import { runLexicalSearch, LEXICAL_SEARCH_SQL } from '../services/lexicalSearch.js';
+import { runLexicalSearch } from '../services/lexicalSearch.js';
+import { LEXICAL_SEARCH_SQL } from '../repos/lexicalSearchRepo.js';
 import { findAbsentTerms } from '../services/absentTerms.js';
 import { decideEmptyState, vetoMessage } from '../services/absentTermVeto.js';
 import { isEnglishWord } from '../services/englishWords.js';

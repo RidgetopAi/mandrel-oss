@@ -33,7 +33,7 @@
  *                   this op PRODUCES — creates, updates, soft-deletes or restores a row, or
  *                   drives a service that does. Includes ops that target a row by id: the
  *                   route still resolves a project to SCOPE that lookup.
- *   'read'          no such path. (`initializeSession`'s in-memory auto-select on a read path
+ *   'read'          no such path. (the retired ambient fallback's in-memory auto-select on a read path
  *                   does not count — that is rung-3 state, deliberately left alone by G3.)
  *   'scope-switch'  the op persists the caller's interactive project slot itself.
  *
@@ -54,6 +54,7 @@
 import { describe, test, expect } from 'vitest';
 import { OP_REGISTRY, ALL_OP_IDS, opEffect, type OpEffect } from '../config/opRegistry.js';
 import { ACTION_TOOLS } from '../routes/index.js';
+import { OP_EFFECTS, opEffectOf } from '@mandrel/contracts';
 
 /**
  * THE PIN. Stated here, not derived. Order is irrelevant; membership and value are not.
@@ -74,6 +75,11 @@ const EXPECTED: Readonly<Record<string, OpEffect>> = Object.freeze({
   session_start: 'write', // mints/records a session row
   session_end: 'write', // finalizes a session row
   session_status: 'read',
+  session_heartbeat: 'write', // stamps sessions.last_heartbeat_at (proof-of-life; not content activity)
+  mandrel_feedback: 'write', // inserts one feedback row owned by the call's principal
+  branch_pin: 'write', // pins or unpins a branch for the call's principal
+  session_git_push: 'write', // writes an agent's git commits, file changes and session links in one unit
+  session_activity: 'write', // appends a session_activities row (content activity)
   session_list: 'read',
   session_get: 'read',
   session_pin: 'write', // one op, three actions; pin_set/pin_clear persist
@@ -87,6 +93,7 @@ const EXPECTED: Readonly<Record<string, OpEffect>> = Object.freeze({
   context_artifact: 'read', // resolves WHERE an artifact lives; stores no bytes
   context_delete: 'write',
   context_restore: 'write',
+  context_bulk_delete: 'write',
 
   // Project Management.
   project_list: 'read',
@@ -133,6 +140,9 @@ const EXPECTED: Readonly<Record<string, OpEffect>> = Object.freeze({
   task_claim: 'write',
   task_renew: 'write',
   task_release: 'write',
+  attachment_put: 'write',
+  attachment_get: 'read',
+  attachment_delete: 'write',
 
   // Smart Search & AI — all read-only analysis.
   smart_search: 'read',
@@ -256,6 +266,22 @@ describe('opEffect() fails CLOSED on a name it does not recognise', () => {
   test('the deprecated aidis_* aliases are classified explicitly, not by the fail-closed default', () => {
     for (const alias of ['aidis_ping', 'aidis_status', 'aidis_help', 'aidis_explain', 'aidis_examples']) {
       expect(opEffect(alias), alias).toBe('read');
+    }
+  });
+});
+
+describe('the contracts op effect table (OP_EFFECTS) is the one the literal table above pins', () => {
+  test('its keys are exactly the EXPECTED keys, and opEffectOf agrees with every EXPECTED row', () => {
+    expect(Object.keys(OP_EFFECTS).sort()).toEqual(Object.keys(EXPECTED).sort());
+    for (const [op, effect] of Object.entries(EXPECTED)) {
+      expect(opEffectOf(op), `opEffectOf(${op})`).toBe(effect);
+    }
+  });
+
+  test("opEffectOf is 'write' (fail closed) for a name that is not an OWN key of the table", () => {
+    // 'toString' is inherited from Object.prototype and must not count as an op.
+    for (const unknown of ['no_such_op_ever', 'toString', '']) {
+      expect(opEffectOf(unknown), `opEffectOf(${JSON.stringify(unknown)})`).toBe('write');
     }
   });
 });

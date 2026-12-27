@@ -5,6 +5,10 @@
  * critic stores an "evidence" image against the same task. Both are small, task-scoped
  * binary blobs stored in-row (migration 102 — see that file for the sizing rationale).
  *
+ * WRITES, BYTE READS AND DELETES go through the mcp-server `attachment_put` / `attachment_get` /
+ * `attachment_delete` ops (the BlobStore port, one unit of work) — this file holds no write SQL on
+ * `task_attachments`. The metadata LIST reads stay here.
+ *
  * NEW FILE, does not touch lane A's services/controllers/task.ts, validation/schemas.ts,
  * or middleware/validation.ts — everything this surface needs is local to this file plus
  * its own controller/route/validation siblings.
@@ -12,15 +16,16 @@
 
 import { db as pool } from '../database/connection';
 import { ProjectListScope, scopePredicate } from './projectListScope';
-import { logger } from '../config/logger';
-import { sanitizeAttachmentFilename } from '../validation/taskAttachment';
 import {
-  ALLOWED_ATTACHMENT_MIMES,
-  AllowedAttachmentMime,
-  AttachmentKind,
-  MAX_ATTACHMENT_BYTES,
-  SNIFFABLE_IMAGE_MIMES,
-} from '../config/taskAttachments';
+  findAttachmentProjectId,
+  findTaskProjectId,
+  listAttachmentRowsByTask,
+  listAttachmentRowsByTaskIds,
+} from '../repos/taskAttachmentReadsRepo';
+import { ATTACHMENT_ERROR_CODES } from '@mandrel/contracts';
+import { logger } from '../config/logger';
+import { McpResult, McpService } from './mcp';
+import { ALLOWED_ATTACHMENT_MIMES, AttachmentKind, MAX_ATTACHMENT_BYTES } from '../config/taskAttachments';
 
 export interface AttachmentMetadata {
   id: string;
@@ -51,63 +56,90 @@ export class AttachmentTypeRejectedError extends Error {
   }
 }
 
-/**
- * Magic-byte signatures for the sniffable image kinds. Checked in order; the first
- * match wins. A buffer matching none of these, when the client declared an image mime,
- * is a mismatch the caller (service) rejects rather than trusting the header blindly —
- * see `resolveStoredMime` below.
- */
-function sniffImageMime(data: Buffer): AllowedAttachmentMime | null {
-  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
-    return 'image/png';
+export class AttachmentTaskNotFoundError extends Error {
+  constructor() {
+    super('Task not found');
+    this.name = 'AttachmentTaskNotFoundError';
   }
-  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
-    return 'image/jpeg';
+}
+
+export class AttachmentNotFoundError extends Error {
+  constructor() {
+    super('Attachment not found');
+    this.name = 'AttachmentNotFoundError';
   }
-  if (data.length >= 6 && data.subarray(0, 6).toString('ascii') === 'GIF87a') {
-    return 'image/gif';
-  }
-  if (data.length >= 6 && data.subarray(0, 6).toString('ascii') === 'GIF89a') {
-    return 'image/gif';
-  }
-  if (
-    data.length >= 12 &&
-    data.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    data.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  return null;
 }
 
 /**
- * Decide the mime to STORE for an upload. Documents the deviation this task's contract
- * flagged as ambiguous ("pick one, document it"):
- *
- *   - client declares an image mime (one of SNIFFABLE_IMAGE_MIMES): the bytes are
- *     sniffed and the DETECTED type is what gets stored — a PNG uploaded with a
- *     client-declared `image/jpeg` header is stored as `image/png`. A mismatch between
- *     "claims to be an image" and "sniffs as no known image at all" is a 415 REJECTION,
- *     not a silent pass-through of the unverified client header.
- *   - client declares text/plain or application/json: no reliable magic-byte signature
- *     exists for either, so the client-declared mime is trusted as-is (same trust level
- *     the rest of this API already gives request bodies).
- *   - anything else: 415.
+ * The mcp-server refused an attachment op with an in-band tool error that carries no named
+ * attachment code (e.g. the actor-required refusal). Carries the status the server answered with
+ * and its own message, so the controller can report both instead of a generic 500.
  */
-export function resolveStoredMime(clientMime: string, data: Buffer): AllowedAttachmentMime {
-  const normalized = clientMime.toLowerCase().split(';')[0].trim();
-
-  if (SNIFFABLE_IMAGE_MIMES.includes(normalized as AllowedAttachmentMime)) {
-    const sniffed = sniffImageMime(data);
-    if (sniffed) return sniffed;
-    throw new AttachmentTypeRejectedError(ALLOWED_ATTACHMENT_MIMES);
+export class AttachmentOpRefusedError extends Error {
+  constructor(public readonly tool: string, public readonly status: number, message: string) {
+    super(message);
+    this.name = 'AttachmentOpRefusedError';
   }
+}
 
-  if (normalized === 'text/plain' || normalized === 'application/json') {
-    return normalized;
+/** The attachment record as the mcp-server ops return it (camelCase, `createdAt` an ISO string). */
+interface OpAttachment {
+  id: string;
+  taskId: string;
+  projectId: string;
+  kind: AttachmentKind;
+  filename: string;
+  mime: string;
+  byteSize: number;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+interface OpAnswer {
+  ok: boolean;
+  code?: string;
+  attachment: OpAttachment;
+  bytes?: string;
+}
+
+/**
+ * Read the answer of one of the three attachment ops (the caller made the `McpService.callTool`
+ * call, so each site names its tool as a literal). A typed refusal
+ * (`ok:false` + `code`) becomes the matching error here; a transport failure or an answer with
+ * no recognisable shape throws a plain Error (the controller's 500). Each caller forwards `actor`
+ * as X-Actor-ID so the op attributes the write to the logged-in human.
+ */
+function readAttachmentAnswer(tool: string, res: McpResult): OpAnswer {
+  if (!res.success) throw new Error(res.error || `${tool} failed`);
+  const answer = res.data as Partial<OpAnswer> | undefined;
+  if (answer && answer.ok === false) {
+    switch (answer.code) {
+      case ATTACHMENT_ERROR_CODES.tooLarge: throw new AttachmentTooLargeError(MAX_ATTACHMENT_BYTES);
+      case ATTACHMENT_ERROR_CODES.typeRejected: throw new AttachmentTypeRejectedError(ALLOWED_ATTACHMENT_MIMES);
+      case ATTACHMENT_ERROR_CODES.taskNotFound: throw new AttachmentTaskNotFoundError();
+      case ATTACHMENT_ERROR_CODES.notFound: throw new AttachmentNotFoundError();
+      default:
+        if (res.refusal) throw new AttachmentOpRefusedError(tool, res.refusal.status, res.refusal.message);
+        throw new Error(`${tool} refused: ${answer.code ?? 'unknown'}`);
+    }
   }
+  if (!answer || answer.ok !== true || !answer.attachment) {
+    throw new Error(`${tool} returned an unrecognised answer`);
+  }
+  return answer as OpAnswer;
+}
 
-  throw new AttachmentTypeRejectedError(ALLOWED_ATTACHMENT_MIMES);
+function opMetadataToRow(a: OpAttachment): AttachmentRow {
+  return {
+    id: a.id,
+    task_id: a.taskId,
+    kind: a.kind,
+    filename: a.filename,
+    mime: a.mime,
+    byte_size: a.byteSize,
+    created_by: a.createdBy,
+    created_at: new Date(a.createdAt),
+  };
 }
 
 interface AttachmentRow {
@@ -136,12 +168,14 @@ function rowToMetadata(row: AttachmentRow): AttachmentMetadata {
 
 export class TaskAttachmentService {
   /**
-   * Store an upload against a task. `taskId`/`projectId` are the CALLER-RESOLVED,
-   * already-authorized values (the route's `router.param` authorizes the task id and
-   * hands us its owning project) — this method does not re-authorize, it only persists.
+   * Store an upload against a task, through the mcp-server `attachment_put` op — the one writer of
+   * `task_attachments`: the metadata row, the bytes and the audit event commit in one
+   * transaction there, and the mime sniff, filename boundary and size cap live with that write.
+   * `taskId`/`projectId` are the CALLER-RESOLVED, already-authorized values (the route's
+   * `router.param` authorizes the task id and hands us its owning project).
    *
-   * Throws AttachmentTooLargeError / AttachmentTypeRejectedError; the controller maps
-   * those to 413/415.
+   * Throws AttachmentTooLargeError / AttachmentTypeRejectedError (the controller maps them to
+   * 413/415) and AttachmentTaskNotFoundError (404).
    */
   static async create(params: {
     taskId: string;
@@ -150,43 +184,27 @@ export class TaskAttachmentService {
     filename: string;
     clientMime: string;
     data: Buffer;
-    createdBy?: string;
+    actor?: string;
+    delegatedUser?: string;
   }): Promise<AttachmentMetadata> {
-    const { taskId, projectId, kind, filename, clientMime, data, createdBy } = params;
-
-    if (data.length > MAX_ATTACHMENT_BYTES) {
-      throw new AttachmentTooLargeError(MAX_ATTACHMENT_BYTES);
-    }
-    if (data.length === 0) {
-      throw new AttachmentTypeRejectedError(ALLOWED_ATTACHMENT_MIMES);
-    }
-
-    const storedMime = resolveStoredMime(clientMime, data);
-    // The ONE place a name is bounded and stripped before it reaches varchar(255) — see
-    // validation/taskAttachment.ts#sanitizeAttachmentFilename for the three defects it closes.
-    const storedFilename = sanitizeAttachmentFilename(filename);
-
-    const result = await pool.query(
-      `INSERT INTO task_attachments (task_id, project_id, kind, filename, mime, byte_size, data, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING id, task_id, kind, filename, mime, byte_size, created_by, created_at`,
-      [taskId, projectId, kind, storedFilename, storedMime, data.length, data, createdBy ?? null]
+    const { taskId, projectId, kind, filename, clientMime, data, actor, delegatedUser } = params;
+    // mcp-write-scope: self-scoped — `projectId` is the task's own project_id, resolved from the row
+    // by the controller after the route authorized the task; the op refuses a task not in it.
+    const res = await McpService.callTool(
+      'attachment_put',
+      { taskId, projectId, kind, filename, mime: clientMime, bytes: data.toString('base64') },
+      actor,
+      delegatedUser
     );
-
-    logger.info('Task attachment stored', { taskId, kind, byteSize: data.length, mime: storedMime });
-    return rowToMetadata(result.rows[0]);
+    const data64 = readAttachmentAnswer('attachment_put', res);
+    logger.info('Task attachment stored', { taskId, kind, byteSize: data.length });
+    return rowToMetadata(opMetadataToRow(data64.attachment));
   }
 
   /** List attachments for a task, newest-created-last (matches the index order). */
   static async listByTask(taskId: string): Promise<AttachmentMetadata[]> {
-    const result = await pool.query(
-      `SELECT id, task_id, kind, filename, mime, byte_size, created_by, created_at
-       FROM task_attachments
-       WHERE task_id = $1
-       ORDER BY created_at ASC`,
-      [taskId]
-    );
-    return result.rows.map(rowToMetadata);
+    const rows = await listAttachmentRowsByTask(pool, taskId);
+    return rows.map(rowToMetadata);
   }
 
   /**
@@ -207,45 +225,52 @@ export class TaskAttachmentService {
     // clause otherwise; an EMPTY scope.projectIds still produces a real (never-matching)
     // `= ANY('{}')` clause rather than falling through to "no filter" — same invariant
     // projectListScope.ts's module doc calls out for every other caller of this function.
-    const result = await pool.query(
-      `SELECT id, task_id, kind, filename, mime, byte_size, created_by, created_at
-       FROM task_attachments
-       WHERE task_id = ANY($1::uuid[])${scopeClause}
-       ORDER BY task_id ASC, created_at ASC`,
-      params
-    );
-    return result.rows.map(rowToMetadata);
+    const rows = await listAttachmentRowsByTaskIds(pool, params, scopeClause);
+    return rows.map(rowToMetadata);
   }
 
   /**
-   * Fetch one attachment WITH its bytes, plus the owning project id so the route's
-   * authorization check can scope it. Returns null when the id does not exist —
-   * callers map that to 404 (or 403 for a cross-project caller, same non-disclosing
-   * shape as `entityProjectScope.ts`).
+   * Fetch one attachment WITH its bytes, through the mcp-server `attachment_get` op (the bytes
+   * are read via the BlobStore port). Returns null when the id does not exist — callers map
+   * that to 404.
    */
-  static async getWithData(id: string): Promise<(AttachmentWithData & { projectId: string }) | null> {
-    const result = await pool.query(
-      `SELECT id, task_id, project_id, kind, filename, mime, byte_size, data, created_by, created_at
-       FROM task_attachments
-       WHERE id = $1`,
-      [id]
-    );
-    if (result.rows.length === 0) return null;
-    const row = result.rows[0];
-    return { ...rowToMetadata(row), data: row.data, projectId: row.project_id };
+  static async getWithData(id: string, actor?: string, delegatedUser?: string): Promise<(AttachmentWithData & { projectId: string }) | null> {
+    // The op is project-scoped: name the project that owns the row (a vanished row is a 404).
+    const projectId = await TaskAttachmentService.getOwningProjectId(id);
+    if (!projectId) return null;
+    try {
+      // mcp-write-scope: read — attachment_get persists nothing; it returns one attachment's metadata and bytes.
+      const res = await McpService.callTool('attachment_get', { attachmentId: id, projectId }, actor, delegatedUser);
+      const out = readAttachmentAnswer('attachment_get', res);
+      const meta = rowToMetadata(opMetadataToRow(out.attachment));
+      return { ...meta, data: Buffer.from(out.bytes as string, 'base64'), projectId: out.attachment.projectId };
+    } catch (error) {
+      if (error instanceof AttachmentNotFoundError) return null;
+      throw error;
+    }
   }
 
   /** Owning project of an attachment id, or null if it does not exist. Used for the
    *  authorization choke point on DELETE without pulling the (large) bytes column. */
   static async getOwningProjectId(id: string): Promise<string | null> {
-    const result = await pool.query('SELECT project_id FROM task_attachments WHERE id = $1', [id]);
-    return result.rows.length > 0 ? result.rows[0].project_id : null;
+    return findAttachmentProjectId(pool, id);
   }
 
-  /** True if a row existed and was deleted. */
-  static async remove(id: string): Promise<boolean> {
-    const result = await pool.query('DELETE FROM task_attachments WHERE id = $1', [id]);
-    return (result.rowCount ?? 0) > 0;
+  /** True if a row existed and was deleted (through the mcp-server `attachment_delete` op). */
+  static async remove(id: string, actor?: string, delegatedUser?: string): Promise<boolean> {
+    // The op is project-scoped: name the project that owns the row (a vanished row is a 404).
+    const projectId = await TaskAttachmentService.getOwningProjectId(id);
+    if (!projectId) return false;
+    try {
+      // mcp-write-scope: self-scoped — `projectId` is the attachment row's own project_id, read from the
+      // row above after the route authorized the attachment id; the op refuses an attachment not in it.
+      const res = await McpService.callTool('attachment_delete', { attachmentId: id, projectId }, actor, delegatedUser);
+      readAttachmentAnswer('attachment_delete', res);
+      return true;
+    } catch (error) {
+      if (error instanceof AttachmentNotFoundError) return false;
+      throw error;
+    }
   }
 
   /** The owning project of a TASK id (used to stamp `project_id` on create, and to
@@ -253,7 +278,6 @@ export class TaskAttachmentService {
    *  `entityProjectScope.findOwningProjectId`, kept local to avoid touching that
    *  shared file's closed PROJECT_OWNED_ENTITIES enum). */
   static async getTaskProjectId(taskId: string): Promise<string | null> {
-    const result = await pool.query('SELECT project_id FROM tasks WHERE id = $1', [taskId]);
-    return result.rows.length > 0 ? result.rows[0].project_id : null;
+    return findTaskProjectId(pool, taskId);
   }
 }

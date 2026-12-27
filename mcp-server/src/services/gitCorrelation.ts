@@ -9,6 +9,11 @@
  */
 
 import { db } from '../config/database.js';
+import {
+  readSessionWindowRows,
+  readProjectCommitRows,
+  readProjectSessionRows,
+} from '../repos/gitSessionReadsRepo.js';
 import { logger } from '../utils/logger.js';
 
 export interface CorrelationResult {
@@ -100,15 +105,9 @@ export class GitCorrelationService {
       logger.info(`🔗 Correlating session ${sessionId.substring(0, 8)}... with git commits`);
       
       // Get session details (single consolidated `sessions` table)
-      const sessionQuery = `
-        SELECT project_id, started_at, ended_at
-        FROM sessions
-        WHERE id = $1
-      `;
+      const sessionRows = await readSessionWindowRows(db, sessionId);
       
-      const sessionResult = await db.query(sessionQuery, [sessionId]);
-      
-      if (sessionResult.rows.length === 0) {
+      if (sessionRows.length === 0) {
         return {
           success: false,
           linksCreated: 0,
@@ -118,7 +117,7 @@ export class GitCorrelationService {
         };
       }
       
-      const session = sessionResult.rows[0];
+      const session = sessionRows[0];
       
       if (!session.project_id) {
         return {
@@ -169,32 +168,10 @@ export class GitCorrelationService {
       logger.info(`🔗 GitCorrelationService.correlateCommitsWithSessions - Project: ${project_id}`);
       
       // Get commits to correlate
-      let commitSql = `
-        SELECT gc.*, p.name as project_name
-        FROM git_commits gc
-        JOIN projects p ON gc.project_id = p.id
-        WHERE gc.project_id = $1
-      `;
-      const params: (string | Date)[] = [project_id];
-      
-      if (since) {
-        commitSql += ` AND gc.author_date >= $2`;
-        params.push(since.toISOString());
-      }
-      
-      commitSql += ` ORDER BY gc.author_date DESC`;
-      
-      const commitsResult = await db.query(commitSql, params);
-      const commits = commitsResult.rows;
+      const commits = await readProjectCommitRows(db, project_id, since);
       
       // Get sessions for correlation (single consolidated `sessions` table)
-      const sessionsResult = await db.query(`
-        SELECT id, started_at, ended_at, agent_type
-        FROM sessions
-        WHERE project_id = $1
-        ORDER BY started_at DESC
-      `, [project_id]);
-      const sessions = sessionsResult.rows;
+      const sessions = await readProjectSessionRows(db, project_id);
       
       let linksCreated = 0;
       let linksUpdated = 0;

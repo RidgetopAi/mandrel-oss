@@ -14,18 +14,18 @@
  *   • useCreateApiToken  → POST   /api/api-tokens            (api.apiTokens.create)
  *   • useRevokeApiToken  → DELETE /api/api-tokens/:id        (api.apiTokens.revoke)
  *
- * DELETED HERE (an earlier epic §A): `useSetPrimaryProject` / `useClearPrimaryProject`.
- * They wrote `projects.metadata.is_primary` — an INSTANCE-WIDE flag, so one user setting
- * "their" default set it for everyone, and `clearPrimary` cleared it for everyone with no
- * user scoping in the SQL at all. The default project is now a per-user preference
- * (`PATCH /api/users/preferences`), written through SettingsContext.setDefaultProjectId,
- * which is the ONE writer. The endpoints themselves are NOT deleted — they have non-UI
- * consumers (mcp-server bootstrap) — but nothing in this UI calls them any more, and
- * leaving unused hooks here is how the next author reintroduces the instance-wide write.
+ * DELETED HERE (an earlier epic §A): the two hooks that wrote the instance-wide
+ * `projects.metadata.is_primary` flag (no longer read or written anywhere). One user setting "their" default set it for everyone,
+ * and the clear cleared it for everyone with no user scoping in the SQL at all. The default
+ * project is now a per-user preference (`PATCH /api/users/preferences`), written through
+ * SettingsContext.setDefaultProjectId, which is the ONE writer. The instance-wide endpoints
+ * were later deleted outright.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { ProfileUpdate } from '../../api/domains/users';
+import type { ApiTokenRole } from '../../api/domains/apiTokens';
 import { SETTINGS_CONFIG } from './config';
 
 /** PUT /api/users/profile — update username / email, then refresh the cached profile. */
@@ -35,8 +35,8 @@ export function useUpdateProfile() {
     mutationFn: (updates: ProfileUpdate) => api.users.updateProfile(updates),
     onSuccess: (user) => {
       // Keep the app's auth profile query in lock-step with the saved values.
-      qc.setQueryData(['auth', 'profile'], user);
-      qc.invalidateQueries({ queryKey: ['auth', 'profile'] });
+      qc.setQueryData(queryKeys.auth.profile(), user);
+      qc.invalidateQueries({ queryKey: queryKeys.auth.profile() });
     },
   });
 }
@@ -60,7 +60,7 @@ export function useUpdateTheme() {
   return useMutation({
     mutationFn: (theme: 'light' | 'dark') => api.users.updatePreferences({ theme }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['auth', 'profile'] });
+      qc.invalidateQueries({ queryKey: queryKeys.auth.profile() });
     },
   });
 }
@@ -88,13 +88,13 @@ export function useDeleteProject() {
   return useMutation({
     mutationFn: (projectId: string) => api.projects.remove(projectId, { confirm: true }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['projects'] });
+      qc.invalidateQueries({ queryKey: queryKeys.projects.all });
     },
   });
 }
 
 /** The react-query key for the current user's API-token list. */
-export const API_TOKENS_QUERY_KEY = ['settings', 'api-tokens'] as const;
+export const API_TOKENS_QUERY_KEY = queryKeys.settings.apiTokens();
 
 /** GET /api/api-tokens — the current user's tokens (never the token itself). */
 export function useApiTokens() {
@@ -113,7 +113,7 @@ export function useApiTokens() {
 export function useCreateApiToken() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (name: string) => api.apiTokens.create(name),
+    mutationFn: (input: { name: string; role: ApiTokenRole }) => api.apiTokens.create(input.name, input.role),
     // Evict the finished mutation (whose `data` IS the plaintext) from the MutationCache as
     // soon as nothing observes it. reset() alone only detaches the observer; the default
     // gcTime would keep the token in memory for five more minutes.

@@ -102,7 +102,7 @@ describeDb("Calendar `project=all` — explicitly unscoped, and it BEATS the hea
     await pool.query('DELETE FROM contexts WHERE project_id = ANY($1::uuid[])', [[P_A, P_B]]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = $1', [U_ADMIN]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_A, P_B]]);
-    await pool.query('DELETE FROM admin_users WHERE id = $1', [U_ADMIN]);
+    await pool.query('DELETE FROM principals WHERE id = $1', [U_ADMIN]);
   };
 
   beforeAll(async () => {
@@ -131,7 +131,7 @@ describeDb("Calendar `project=all` — explicitly unscoped, and it BEATS the hea
     }
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active)
        VALUES ($1,'calunscopedadmin','calunscopedadmin@x.test',$2,'admin',true)`,
       [U_ADMIN, '$2b$04$notarealhashnotarealhashno']
     );

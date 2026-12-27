@@ -6,7 +6,7 @@
 import React, { Component, ReactNode } from 'react';
 import { Alert, Button, Card, Space, Typography, Spin } from 'antd';
 import { ExclamationCircleOutlined, ReloadOutlined, ApiOutlined } from '@ant-design/icons';
-import { mandrelApi } from '../../api/mandrelApiClient';
+import { api } from '../../api';
 import { reportError } from '../../services/errorReporter';
 import { logger } from '../../utils/logger';
 
@@ -100,7 +100,7 @@ export class MandrelApiErrorBoundary extends Component<MandrelApiErrorBoundaryPr
   private async reportErrorToAidis(error: Error, errorInfo: React.ErrorInfo) {
     try {
       // Check if AIDIS API is available
-      await mandrelApi.ping('Error boundary test');
+      await api.mcpTools.ping('Error boundary test');
       this.setState({ aidisApiConnected: true });
 
       // Store error context via AIDIS API

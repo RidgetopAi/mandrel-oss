@@ -16,6 +16,18 @@
  * exactly like recallConfig.envInt and handlers/context.ts:envFloat.
  */
 
+import {
+  TRUST_BANDS,
+  TRUST_DEFAULTS,
+  type TrustBand,
+  type TrustConfig,
+} from '@mandrel/contracts';
+
+// The band vocabulary and the config SHAPE are declared once in @mandrel/contracts and
+// re-exported here under the same names. The env reads below stay literal (the docs:config
+// generator only sees src/config literals); each default is the contracts TRUST_DEFAULTS value.
+export { TRUST_BANDS, type TrustBand, type TrustConfig };
+
 /** Read a finite-number env var, falling back to `fallback` on missing/garbage. */
 function envFloat(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
@@ -49,124 +61,23 @@ function envUnit(name: string, fallback: number): number {
   return v >= 0 && v <= 1 ? v : fallback;
 }
 
-/**
- * THE TRUST KNOBS (the operator-approved defaults, spec §8.1 "Trust model v1").
- *
- * A record's trust = a blend of an OUTCOME signal (the moat: did the work this record
- * informed actually pan out?) and a FRESHNESS signal (decays with age), capped by
- * SUPERSESSION / CONTRADICTION overrides, mapped to a 0–1 score → a band.
- *
- * Each field is env-overridable so the eval gate can sweep the model without a code edit.
- */
-export interface TrustConfig {
-  /**
-   * weight_outcome — the OUTCOME signal's weight in the blend. Outcome DOMINATES: it is
-   * the moat (loop-scored real reliability), so it carries the majority. Env:
-   * MANDREL_TRUST_WEIGHT_OUTCOME. Default 0.6 (§8.1).
-   */
-  weightOutcome: number;
-  /**
-   * weight_freshness — the FRESHNESS signal's weight in the blend. Recency is the
-   * secondary signal (and the SOLE signal at cold-start, before any outcome evidence
-   * accrues). Env: MANDREL_TRUST_WEIGHT_FRESHNESS. Default 0.4 (§8.1).
-   */
-  weightFreshness: number;
-  /**
-   * freshness_halflife_days — the exponential-decay half-life (in days) for freshness:
-   * freshness = 0.5^(age_days / halflife). At one half-life a record is at 0.5; at two,
-   * 0.25. Env: MANDREL_TRUST_FRESHNESS_HALFLIFE_DAYS. Default 30 (§8.1).
-   */
-  freshnessHalflifeDays: number;
-  /**
-   * trusted_at — the score (inclusive) at/above which a record's band is `trusted`. Env:
-   * MANDREL_TRUST_TRUSTED_AT. Default 0.66 (§8.1).
-   */
-  trustedAt: number;
-  /**
-   * stale_below — when the FRESHNESS (or, by extension, a freshness-starved score) is
-   * BELOW this, the record is `stale` (old enough that it may no longer hold). Env:
-   * MANDREL_TRUST_STALE_BELOW. Default 0.40 (§8.1).
-   */
-  staleBelow: number;
-  /**
-   * abstain_below — when the score is BELOW this, the AI should ABSTAIN from relying on
-   * the record (too weak to trust). Also forced by supersession/contradiction. Env:
-   * MANDREL_TRUST_ABSTAIN_BELOW. Default 0.40 (§8.1).
-   */
-  abstainBelow: number;
-  /**
-   * min_outcome_samples — the minimum number of COUNTED downstream outcomes required
-   * before the outcome signal counts at all. Below this → outcome_score is NULL (no
-   * evidence yet → cold-start `unproven`, NOT distrusted). Env:
-   * MANDREL_TRUST_MIN_OUTCOME_SAMPLES. Default 1 (§8.1).
-   */
-  minOutcomeSamples: number;
-  /**
-   * soft_supersede_demotion — the MULTIPLIER applied to a record's blended score when it is
-   * SOFTLY superseded (belief-layer BL-4): an AUTO `supersedes` edge (created_by =
-   * 'auto:belief-adjudicator') OR any `possibly_supersedes` edge points at it. A soft
-   * supersession is a FALLIBLE, below-hard-bar signal from the belief adjudicator — a strong
-   * hint that a newer record replaced this one, but not the human-grade DECLARED signal that
-   * hard-caps (band=superseded, abstain). So instead of dropping/abstaining, we DEMOTE: the
-   * record is still returned and never lands on the abstain list purely for being soft —
-   * "flag when unsure, still show it" — but it ranks BELOW its un-superseded peers.
-   *
-   * WHY A MULTIPLIER (not a fixed subtraction) and WHY 0.5: a multiplier scales the penalty
-   * with the record's OWN confidence — a strong record (score ~0.9) still keeps meaningful
-   * standing (→ ~0.45) while a weak one is demoted proportionally, and the score stays in
-   * [0,1] by construction (no clamp needed). 0.5 (halve) is the sensible default: a record
-   * that would read `trusted` (≥0.66) is pushed to ~0.33, i.e. clearly below its peers and
-   * around the stale/abstain boundary, WITHOUT soft supersession itself forcing abstain — a
-   * fresh cold-start record (score ~1.0) demotes to ~0.5, which is still ≥ abstain_below
-   * (0.4), so it stays visible and non-abstaining, exactly as BL-4 requires. (If a demoted
-   * score independently falls below abstain_below the normal score threshold trips — that is
-   * allowed; soft supersession just never FORCES it.) Env:
-   * MANDREL_TRUST_SOFT_SUPERSEDE_DEMOTION (clamped to [0,1]). Default 0.5.
-   */
-  softSupersedeDemotion: number;
-}
 
 /**
  * THE LIVE CONFIG — read once at module load. Defaults are the operator-approved §8.1
  * "Trust model v1" values; every one is env-overridable for the eval sweep.
  */
 export const TRUST_CONFIG: TrustConfig = {
-  weightOutcome: envFloat('MANDREL_TRUST_WEIGHT_OUTCOME', 0.6),
-  weightFreshness: envFloat('MANDREL_TRUST_WEIGHT_FRESHNESS', 0.4),
-  freshnessHalflifeDays: envPositive('MANDREL_TRUST_FRESHNESS_HALFLIFE_DAYS', 30),
-  trustedAt: envFloat('MANDREL_TRUST_TRUSTED_AT', 0.66),
-  staleBelow: envFloat('MANDREL_TRUST_STALE_BELOW', 0.4),
-  abstainBelow: envFloat('MANDREL_TRUST_ABSTAIN_BELOW', 0.4),
-  minOutcomeSamples: envInt('MANDREL_TRUST_MIN_OUTCOME_SAMPLES', 1),
-  softSupersedeDemotion: envUnit('MANDREL_TRUST_SOFT_SUPERSEDE_DEMOTION', 0.5),
+  weightOutcome: envFloat('MANDREL_TRUST_WEIGHT_OUTCOME', TRUST_DEFAULTS.weightOutcome),
+  weightFreshness: envFloat('MANDREL_TRUST_WEIGHT_FRESHNESS', TRUST_DEFAULTS.weightFreshness),
+  freshnessHalflifeDays: envPositive('MANDREL_TRUST_FRESHNESS_HALFLIFE_DAYS', TRUST_DEFAULTS.freshnessHalflifeDays),
+  trustedAt: envFloat('MANDREL_TRUST_TRUSTED_AT', TRUST_DEFAULTS.trustedAt),
+  staleBelow: envFloat('MANDREL_TRUST_STALE_BELOW', TRUST_DEFAULTS.staleBelow),
+  abstainBelow: envFloat('MANDREL_TRUST_ABSTAIN_BELOW', TRUST_DEFAULTS.abstainBelow),
+  minOutcomeSamples: envInt('MANDREL_TRUST_MIN_OUTCOME_SAMPLES', TRUST_DEFAULTS.minOutcomeSamples),
+  softSupersedeDemotion: envUnit('MANDREL_TRUST_SOFT_SUPERSEDE_DEMOTION', TRUST_DEFAULTS.softSupersedeDemotion),
 };
 
-/**
- * The trust BANDS (spec §8.1). Ordered most→least trustworthy for display. A record's
- * band is its headline trust verdict; `abstain` is the separate "do not rely on this"
- * flag that rides ALONGSIDE the band (e.g. a `superseded` record always abstains).
- *
- * - trusted    — score ≥ trusted_at (proven reliable by downstream outcomes / fresh).
- * - ok         — between stale_below and trusted_at WITH outcome evidence (decent, not
- *                yet "trusted"-grade). [internal-but-real band; "unproven"/"stale" are
- *                the cold-start/age cases below.]
- * - unproven   — NO outcome evidence yet (cold-start) OR a weak blended score: NOT
- *                distrusted — "no outcome signal yet, lean on freshness, and say so".
- * - stale      — freshness/score below stale_below (old enough it may have gone invalid).
- * - superseded — a newer record replaced this one (override/cap → always abstain).
- * - contradicted — a live record asserts the opposite (override/cap → always abstain).
- *                  Detection is deferred to T4; the band + abstain mechanism exist now so
- *                  a future flag can set it.
- */
-export const TRUST_BANDS = [
-  'trusted',
-  'ok',
-  'unproven',
-  'stale',
-  'superseded',
-  'contradicted',
-] as const;
-export type TrustBand = (typeof TRUST_BANDS)[number];
+
 
 /** A compact human hint per band (emoji + word) for the text channel. */
 export const TRUST_BAND_HINT: Record<TrustBand, string> = {
@@ -176,4 +87,20 @@ export const TRUST_BAND_HINT: Record<TrustBand, string> = {
   stale: '🕸️ stale',
   superseded: '⛔ superseded',
   contradicted: '⚠️ contradicted',
+};
+
+/** The record types a trust outcome may be read from — the vocabulary behind
+ *  services/trust.ts OUTCOME_TARGET_TYPES. Lives in config (named, single-sourced) so the
+ *  load-time guard in trust.ts is testable by re-importing with a widened list. 'context'
+ *  must never appear here: a context spine carries no outcome (D1a). */
+export const OUTCOME_TARGET_TYPE_VOCABULARY = ['decision', 'task'] as const;
+
+export type OutcomeTargetTypeName = (typeof OUTCOME_TARGET_TYPE_VOCABULARY)[number];
+
+/** Table + status column each outcome target type is read from (keyed by type so a new
+ *  entry in OUTCOME_TARGET_TYPES cannot compile without a read path). The single table
+ *  registry; trustReadsRepo imports it. */
+export const OUTCOME_TARGET_TABLES: Record<OutcomeTargetTypeName, { table: string; statusCol: string }> = {
+  decision: { table: 'technical_decisions', statusCol: 'outcome_status' },
+  task: { table: 'tasks', statusCol: 'status' },
 };

@@ -1,4 +1,5 @@
 import { navigationHandler } from '../handlers/navigation.js';
+import { PUNCH_LOOP_CONFIG } from '../config/taskStageConfig.js';
 import { formatMcpError } from '../utils/mcpFormatter.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import { logger } from '../utils/logger.js';
@@ -83,7 +84,8 @@ class SystemRoutes {
                 // drifts the moment someone edits the summary and expects status text to follow.
                 declaredLimbsFlagSummary() + `\n` +
                 threadTerminalityFlagSummary() + `\n` +
-                taskEdgeMintFlagSummary()
+                taskEdgeMintFlagSummary() + `\n` +
+                `Punch loop: ${PUNCH_LOOP_CONFIG.mode} (MANDREL_PUNCH_LOOP)`
         }],
         structuredContent: {
           ok: true,

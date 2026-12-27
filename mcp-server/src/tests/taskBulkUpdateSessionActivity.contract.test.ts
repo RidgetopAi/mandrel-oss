@@ -43,7 +43,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { resetActivityTouchState } from '../services/session/activityTouch.js';

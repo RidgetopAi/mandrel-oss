@@ -61,7 +61,7 @@
 export type ScopeClass = 'effective' | 'rung3' | 'accessor-definition';
 
 /** The binding-AWARE accessors: the default every project resolution should use. */
-export const EFFECTIVE_ACCESSORS = ['getCurrentProjectId', 'getCurrentProject'] as const;
+export const EFFECTIVE_ACCESSORS = ['getCurrentProjectId', 'getCurrentProject', 'getCurrentProjectResolved'] as const;
 
 /** The binding-BLIND accessors: rung 3 (THE HUMAN PATH), opt-in only, with a written reason. */
 export const RUNG3_ACCESSORS = ['getInteractiveProjectId', 'getInteractiveProject'] as const;

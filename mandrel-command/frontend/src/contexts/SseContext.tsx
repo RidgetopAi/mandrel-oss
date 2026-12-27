@@ -1,14 +1,19 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthContext } from './AuthContext';
-import { startSse, SseHandle } from '../lib/sse';
-import { AidisEntity } from '../types/events';
+import { startSse, SseHandle, sseStallTimeoutMs } from '../lib/sse';
+import { sseDiagnostics, deriveSseHealth, describeSseEvidence } from '../lib/sseDiagnostics';
 import { logger } from '../utils/logger';
 
 interface SseContextValue {
   isConnected: boolean;
   isSupported: boolean;
+  /** One-line evidence (state, last frame age, last open, last error, attempts) for the badge tooltip. */
+  evidence?: string;
 }
+
+/** How often the badge re-derives from observable state so a quiet stream ages into "Not live". */
+const BADGE_REFRESH_MS = 5_000;
 
 const SseContext = createContext<SseContextValue>({
   isConnected: false,
@@ -20,7 +25,27 @@ export const useSseContext = () => useContext(SseContext);
 export const SseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { token } = useAuthContext();
   const queryClient = useQueryClient();
-  const [isConnected, setIsConnected] = useState(false);
+  const [, setCallbackConnected] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const [, setVersion] = useState(0);
+  const setIsConnected = setCallbackConnected;
+
+  // The badge is DERIVED from observable stream state (readyState + last-frame age +
+  // pending reconnect), not from the callback flags above.
+  useEffect(() => {
+    const unsub = sseDiagnostics.subscribe(() => {
+      setNow(Date.now());
+      setVersion((v) => v + 1);
+    });
+    const tick = setInterval(() => setNow(Date.now()), BADGE_REFRESH_MS);
+    return () => {
+      unsub();
+      clearInterval(tick);
+    };
+  }, []);
+  const snap = sseDiagnostics.snapshot();
+  const isConnected = !!token && deriveSseHealth(snap, now, sseStallTimeoutMs) === 'live';
+  const evidence = describeSseEvidence(snap, now, sseStallTimeoutMs);
   const [isSupported, setIsSupported] = useState(true);
 
   useEffect(() => {
@@ -29,9 +54,8 @@ export const SseProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    // Subscribe to all entity types
-    const entities: AidisEntity[] = ['contexts', 'tasks', 'decisions', 'projects', 'sessions'];
-
+    // No `entities` option: an entity-filtered stream never receives link op frames, and
+    // links change what the covered pages show.
     // ── UNFILTERED ON PURPOSE (an earlier epic §A3) ───────────────────────────────────
     // This used to filter on the ambient `currentProject.id`. That was correct only
     // while the ambient project was also the project every page displayed. It no longer
@@ -51,7 +75,6 @@ export const SseProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // of the ambient value we intend to delete.
     const handle: SseHandle = startSse({
       token,
-      entities,
       queryClient,
       onConnect: () => setIsConnected(true),
       onDisconnect: () => setIsConnected(false),
@@ -70,7 +93,7 @@ export const SseProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [token, queryClient]);
 
   return (
-    <SseContext.Provider value={{ isConnected, isSupported }}>
+    <SseContext.Provider value={{ isConnected, isSupported, evidence }}>
       {children}
     </SseContext.Provider>
   );

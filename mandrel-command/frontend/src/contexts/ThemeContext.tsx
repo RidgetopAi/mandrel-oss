@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { theme as antdTheme } from 'antd';
 import type { ThemeConfig } from 'antd';
+import { api } from '../api';
 import { logger } from '../utils/logger';
 
 type ThemeMode = 'light' | 'dark';
@@ -119,24 +120,15 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
           return;
         }
 
-        const apiBaseUrl = import.meta.env.VITE_API_URL || '/api';
-        const response = await fetch(`${apiBaseUrl}/auth/profile`, {
-          headers: {
-            'Authorization': `Bearer ${token}`,
-          },
-        });
+        const user = await api.auth.profile();
+        // Dark default when the backend has no stored theme.
+        const savedTheme = ((user as { theme?: string }).theme || 'dark') as ThemeMode;
 
-        if (response.ok) {
-          const data = await response.json();
-          // Dark default when the backend has no stored theme.
-          const savedTheme = data.data?.user?.theme || 'dark';
-
-          // Sync localStorage with backend if different
-          if (savedTheme !== themeMode) {
-            setThemeModeState(savedTheme);
-            localStorage.setItem('app_theme', savedTheme);
-            document.documentElement.setAttribute('data-theme', savedTheme);
-          }
+        // Sync localStorage with backend if different
+        if (savedTheme !== themeMode) {
+          setThemeModeState(savedTheme);
+          localStorage.setItem('app_theme', savedTheme);
+          document.documentElement.setAttribute('data-theme', savedTheme);
         }
       } catch (error) {
         logger.error('Failed to load theme preference:', error);

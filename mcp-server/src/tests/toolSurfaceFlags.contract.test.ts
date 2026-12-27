@@ -2,7 +2,7 @@
  * TOOL-SURFACE CONFIG FLAGS — MCP-2026 rebuild PHASE 2.
  *
  * Guards the env parsing for the Phase-2 surface flags: every one DEFAULTS to today's behaviour
- * (surface=legacy, listMode=lazy, flatTools=accept, budget=1550), and every bad/unknown value
+ * (surface=legacy, listMode=lazy, flatTools=accept, budget=1710), and every bad/unknown value
  * falls back to that default (fail-safe) rather than silently mis-configuring the surface. This
  * is the "dark by default" invariant expressed as a unit test.
  */
@@ -39,7 +39,7 @@ describe('surface flag defaults (dark by default)', () => {
     // `graph` gained branch_assign/branch_unassign and the old ceiling sat EXACTLY on the
     // measured surface (1400/1400), so it had no headroom left. Measurement in
     // toolSurfaceConfig.getToolListTokenBudget's docblock.
-    expect(getToolListTokenBudget()).toBe(1550);
+    expect(getToolListTokenBudget()).toBe(1710);
   });
 });
 
@@ -67,9 +67,9 @@ describe('bad/unknown values fall back to the default (fail-safe)', () => {
     ['MANDREL_TOOL_SURFACE', 'bogus', () => getToolSurface(), 'legacy'],
     ['MANDREL_TOOLLIST_MODE', 'nope', () => getToolListMode(), 'lazy'],
     ['MANDREL_FLAT_TOOLS', 'maybe', () => getFlatToolsPolicy(), 'accept'],
-    ['MANDREL_TOOLLIST_TOKEN_BUDGET', '-5', () => getToolListTokenBudget(), 1550],
-    ['MANDREL_TOOLLIST_TOKEN_BUDGET', 'abc', () => getToolListTokenBudget(), 1550],
-    ['MANDREL_TOOLLIST_TOKEN_BUDGET', '0', () => getToolListTokenBudget(), 1550],
+    ['MANDREL_TOOLLIST_TOKEN_BUDGET', '-5', () => getToolListTokenBudget(), 1710],
+    ['MANDREL_TOOLLIST_TOKEN_BUDGET', 'abc', () => getToolListTokenBudget(), 1710],
+    ['MANDREL_TOOLLIST_TOKEN_BUDGET', '0', () => getToolListTokenBudget(), 1710],
   ])('%s=%s → default', (key, val, getter, expected) => {
     process.env[key as string] = val as string;
     expect((getter as () => unknown)()).toBe(expected);

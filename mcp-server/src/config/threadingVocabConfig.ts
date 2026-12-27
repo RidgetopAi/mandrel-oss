@@ -160,6 +160,7 @@ const closed = (prefix: string, values: readonly string[], noun: string): LensAx
  */
 export const GUARD_CLASS_VALUES = [
   'backwards-belief-edge',
+  'derived-db-without-scratch-role',
   'fixture-reaches-real-binary',
   'fixture-vacuity',
   'fleet-drift-env-seam',

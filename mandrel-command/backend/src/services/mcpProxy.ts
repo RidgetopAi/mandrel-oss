@@ -33,7 +33,7 @@
 
 import http from 'http';
 import { logger } from '../config/logger';
-import { McpService } from './mcp';
+import { McpService, DELEGATED_BY_HEADER } from './mcp';
 
 export interface RawMcpResponse {
   /** Upstream HTTP status, forwarded as-is. */
@@ -78,7 +78,8 @@ function forward(
   path: string,
   payload: string | null,
   actor?: string,
-  boundProjectId?: string
+  boundProjectId?: string,
+  delegatedUser?: string
 ): Promise<RawMcpResponse> {
   return new Promise((resolve, reject) => {
     const { hostname, port } = resolveTarget();
@@ -93,6 +94,10 @@ function forward(
     }
     if (boundProjectId && boundProjectId.trim() !== '') {
       headers[PROJECT_BINDING_HEADER] = boundProjectId.trim();
+    }
+
+    if (delegatedUser && delegatedUser.trim() !== '') {
+      headers[DELEGATED_BY_HEADER] = delegatedUser.trim();
     }
 
     const req = http.request({ hostname, port, path, method, headers }, (res) => {
@@ -135,20 +140,22 @@ export class McpProxyService {
     toolName: string,
     body: unknown,
     actor?: string,
-    boundProjectId?: string
+    boundProjectId?: string,
+    delegatedUser?: string
   ): Promise<RawMcpResponse> {
     return forward(
       'POST',
       `/mcp/tools/${encodeURIComponent(toolName)}`,
       JSON.stringify(body ?? {}),
       actor,
-      boundProjectId
+      boundProjectId,
+      delegatedUser
     );
   }
 
   /** GET /mcp/tools — the tool list. */
-  static forwardToolList(actor?: string): Promise<RawMcpResponse> {
-    return forward('GET', '/mcp/tools', null, actor);
+  static forwardToolList(actor?: string, delegatedUser?: string): Promise<RawMcpResponse> {
+    return forward('GET', '/mcp/tools', null, actor, undefined, delegatedUser);
   }
 
   /** GET /healthz — mcp-server liveness, for the UI health widget. */

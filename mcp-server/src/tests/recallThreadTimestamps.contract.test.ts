@@ -33,6 +33,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-ts-conn-${STAMP}`;
@@ -62,7 +63,7 @@ const TITLE_TASK = `ts-anchor-task-${STAMP}`;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 const textOf = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 
@@ -82,7 +83,7 @@ describe('recall_thread nodes carry their record time', () => {
     projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'ts contract') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     taskId = (await viaTool('task_create', { title: TITLE_TASK, type: 'feature' })).structuredContent.task.id;
     ctxOld = (await viaTool('context_store', { content: TITLE_OLD, type: 'planning' })).structuredContent.context.id;

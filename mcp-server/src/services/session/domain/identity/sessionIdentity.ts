@@ -49,6 +49,7 @@ import {
   type SessionCreationReason,
   type SessionState,
 } from '../../../../config/sessionIdentityConfig.js';
+import { deriveSessionLiveness, type SessionLiveness } from './sessionLiveness.js';
 import { ACTOR_ANONYMOUS, classifyActor, type ActorKind } from '../../../../config/actorRegistry.js';
 
 /**
@@ -79,8 +80,14 @@ export interface SessionIdentityRow {
   creation_reason: string | null;
   started_at: Date | string | null;
   last_activity_at: Date | string | null;
+  /** Latest beat of any source / latest EXPLICIT beat — inputs to `liveness` only. */
+  last_heartbeat_at?: Date | string | null;
+  last_explicit_heartbeat_at?: Date | string | null;
+  /** Cadence declared by the latest explicit heartbeat (migration 120) — input to `liveness`. */
+  expect_next_within_sec?: number | string | null;
   ended_at: Date | string | null;
   title: string | null;
+  session_goal?: string | null;
   connection_id: string | null;
   created_via_connection: string | null;
   context_count: number | string | null;
@@ -111,12 +118,23 @@ export interface SessionIdentity {
   state: SessionState | null;
   /** True when the state means the session is still open/joinable. Null when state is null. */
   open: boolean | null;
+  /**
+   * The derived LIVENESS (live | quiet | lost | dormant | ended) — the SAME value Command's
+   * Sessions list derives for this row, from the same rule. `state` stays the
+   * stored lifecycle status; this is what the session is actually doing right now.
+   */
+  liveness: SessionLiveness;
   /** Why the session row exists. Null (with a reason) on rows predating migration 068. */
   creationReason: SessionCreationReason | null;
   createdAt: string | null;
   lastActivityAt: string | null;
   endedAt: string | null;
   title: string | null;
+  /**
+   * The session's stated goal (`sessions.session_goal`, set by session_start). NULL when none
+   * was set — an unset goal is information, not a gap, so it is NOT listed in `unresolved`.
+   */
+  goal: string | null;
   /** Lineage: the connection this session is keyed to (NULL on actor-mode rows, by design). */
   connectionId: string | null;
   /** Lineage: the physical connection that MINTED an actor-mode row (telemetry, migration 064). */
@@ -257,11 +275,13 @@ export function buildSessionIdentity(row: SessionIdentityRow): SessionIdentity {
     projectName,
     state,
     open,
+    liveness: deriveSessionLiveness(row),
     creationReason,
     createdAt,
     lastActivityAt,
     endedAt,
     title: row.title ?? null,
+    goal: row.session_goal ?? null,
     connectionId: row.connection_id ?? null,
     createdViaConnection: row.created_via_connection ?? null,
     contextCount: toCount(row.context_count),
@@ -298,6 +318,7 @@ export const IDENTITY_FIELD_SPECS: readonly IdentityFieldSpec[] = [
   { key: 'actorId', label: 'actor' },
   { key: 'projectId', label: 'project' },
   { key: 'state', label: 'state' },
+  { key: 'liveness', label: 'liveness' },
   { key: 'creationReason', label: 'creation reason' },
   { key: 'createdAt', label: 'created' },
   { key: 'lastActivityAt', label: 'last activity' },
@@ -367,6 +388,7 @@ export function renderSessionIdentityLine(identity: SessionIdentity): string {
     `${renderFieldValue(identity, 'sessionId')}` +
     ` | actor ${renderFieldValue(identity, 'actorId')}` +
     ` | ${renderFieldValue(identity, 'state')}` +
+    ` | ${renderFieldValue(identity, 'liveness')}` +
     ` | via ${renderFieldValue(identity, 'creationReason')}` +
     ` | ctx ${renderFieldValue(identity, 'contextCount')}` +
     ` tasks ${renderFieldValue(identity, 'taskCount')}` +

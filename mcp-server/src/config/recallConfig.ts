@@ -15,8 +15,8 @@ import {
   isAltitude,
   RESPONSE_FORMAT_TO_ALTITUDE,
   type Altitude,
+  type SnippetBudget,
 } from './altitudeConfig.js';
-import type { SnippetBudget } from '../services/altitudeProjection.js';
 
 /** Read a positive-integer env var, falling back to `fallback` on missing/garbage. */
 function envInt(name: string, fallback: number): number {

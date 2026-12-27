@@ -1,12 +1,9 @@
 /**
- * CONTEXT TYPE DOMAIN — the one list every enum copy in this server derives from.
- *
- * Before this file the list lived three times in mcp-server alone (handlers/context.ts
- * type literal, two z.enum() calls in middleware/validation.ts) plus the prose in
- * opRegistry.ts; adding a type meant finding every copy. Now: the tuple below, the DB CHECK
- * constraint (contexts_context_type_check — see the migration that added the newest type),
- * and mandrel-command's ContextTypeSchema are the three copies that MUST agree, and each
- * names the others.
+ * CONTEXT TYPE DOMAIN — the list itself is declared once, in @mandrel/contracts
+ * (packages/contracts/src/contextTypes.ts), and re-exported here under the same names so
+ * every importer and the tool descriptions derive from it. The DB CHECK constraint
+ * (contexts_context_type_check — see the migration that added the newest type) is the only
+ * other copy and names that file.
  *
  * `note` (the auditor rec): the GENERIC capture type. In the Phase-3 eval
  * 5/7 stores guessed `type: "fact"` — an invalid value — because nothing generic existed.
@@ -16,22 +13,10 @@
  */
 
 import { z } from 'zod';
+import { CONTEXT_TYPES, type ContextType } from '@mandrel/contracts';
 
-export const CONTEXT_TYPES = [
-  'code',
-  'decision',
-  'error',
-  'discussion',
-  'planning',
-  'completion',
-  'milestone',
-  'reflections',
-  'handoff',
-  'lessons',
-  'note',
-] as const;
-
-export type ContextType = (typeof CONTEXT_TYPES)[number];
+export { CONTEXT_TYPES };
+export type { ContextType };
 
 /** The generic capture type — what a caller wants when nothing more specific fits. */
 export const GENERIC_CONTEXT_TYPE: ContextType = 'note';
@@ -59,15 +44,14 @@ export function contextTypeRejectionHint(received: unknown): string {
 }
 
 /**
- * The zod enum every context-type field uses. The errorMap replaces zod's default enum
+ * The zod enum every context-type field uses. The error function replaces zod's default enum
  * message with one that carries the hint; utils/actionableError.ts detects a non-default
  * message and surfaces it after the allowed-values line.
  */
 export function contextTypeEnum() {
   return z.enum(CONTEXT_TYPES, {
-    errorMap: (issue, ctx) =>
-      issue.code === z.ZodIssueCode.invalid_enum_value
-        ? { message: contextTypeRejectionHint(ctx.data) }
-        : { message: ctx.defaultError },
+    // zod 4: an `error` function returning undefined falls through to the default message.
+    error: (issue) =>
+      issue.code === 'invalid_value' ? contextTypeRejectionHint(issue.input) : undefined,
   });
 }

@@ -31,9 +31,12 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { resolveTaskAuthor } from '../services/taskAuthorStamp.js';
 import { normalizeActor, ACTOR_ANONYMOUS } from '../config/actorRegistry.js';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry.js';
+
+const AGENT_ID = `${ACTOR_PREFIX_RULES[0].prefix}lane-hotel`;
 
 const STAMP = Date.now();
 const PROJ_NAME = `author-stamp-${STAMP}`;
@@ -75,7 +78,7 @@ afterAll(async () => {
 
 describe('gap 3 — the actor the write already carries becomes the author', () => {
   test('THE FIX: no explicit createdBy + an actor -> the actor is stored (was NULL on 75% of open tasks)', async () => {
-    expect(await createAndReadAuthor({}, 'builder-83fdf00d')).toBe('builder-83fdf00d');
+    expect(await createAndReadAuthor({}, AGENT_ID)).toBe(AGENT_ID);
   });
 
   test('an EXPLICIT createdBy still wins over the actor — a machine writer names itself', async () => {

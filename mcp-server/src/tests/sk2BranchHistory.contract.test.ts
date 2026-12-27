@@ -39,6 +39,7 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { BRANCH_HISTORY_CONFIG } from '../config/branchHistoryConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STAMP = Date.now();
@@ -46,7 +47,7 @@ const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 const responseText = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 
@@ -59,12 +60,12 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `sk2-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 async function joinConn(projectId: string, label: string): Promise<string> {
   const conn = `sk2-conn-${label}-${STAMP}-${Math.random().toString(36).slice(2, 8)}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return conn;
 }
 
@@ -140,6 +141,26 @@ describe('branch_history — a CLOSED branch still returns its members, in write
     for (const id of [m1, m2, m3]) expect(text).toContain(id.substring(0, 8));
     expect(text.indexOf(m1.substring(0, 8))).toBeLessThan(text.indexOf(m2.substring(0, 8)));
     expect(text.indexOf(m2.substring(0, 8))).toBeLessThan(text.indexOf(m3.substring(0, 8)));
+  });
+
+  test('each member kind is returned with its own title (context headline, task title, decision title)', async () => {
+    const { conn } = await freshCase('titles');
+    const spine = await makeSpine(conn, 'SK2 titles spine');
+    await viaTool('branch_open', { id: spine }, conn);
+    const c = ctxId(await viaTool('context_store', { content: 'context member body', type: 'planning' }, conn));
+    await tick();
+    const t = taskId(await viaTool('task_create', { title: 'task member title', type: 'feature', priority: 'low' }, conn));
+    await tick();
+    const d = decId(await viaTool('decision_record', {
+      title: 'decision member title', description: 'd', rationale: 'r',
+      decisionType: 'process', impactLevel: 'low',
+    }, conn));
+
+    const h = await viaTool('branch_history', { id: spine }, conn);
+    const headline = (id: string) => h.structuredContent.members.find((m: any) => m.id === id)?.title;
+    expect(headline(c)).toBe('context member body');
+    expect(headline(t)).toBe('task member title');
+    expect(headline(d)).toBe('decision member title');
   });
 
   test('NEGATIVE CONTROL — a record written off-branch is not a member of a POPULATED list', async () => {

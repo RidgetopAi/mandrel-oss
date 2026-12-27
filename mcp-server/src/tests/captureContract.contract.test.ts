@@ -30,7 +30,7 @@
  * This matters because the rule is implemented ONCE, on the shared `baseMetadata`
  * definition. That is what makes the coverage real; the test's job is to prove the sharing
  * actually holds rather than to trust that it does. If someone later hand-rolls a
- * `z.record(z.any())` for one boundary instead of reusing baseMetadata, that boundary
+ * `z.record(z.string(), z.any())` for one boundary instead of reusing baseMetadata, that boundary
  * appears in this population and goes RED.
  *
  * NOT ENUMERATED, stated so the bound is honest: metadata written by any path that does NOT
@@ -40,6 +40,7 @@
  * Pure over the schemas + two config modules: no DB, no network, deterministic.
  */
 
+import { testCallContext } from './helpers/testCallContext.js';
 import { describe, test, expect } from 'vitest';
 import { z } from 'zod';
 
@@ -87,11 +88,11 @@ function metadataSchemaFor(opId: string): z.ZodTypeAny | undefined {
 const METADATA_OPS: string[] = ALL_OP_IDS.filter((opId) => metadataSchemaFor(opId) !== undefined);
 
 /** Parse a metadata VALUE through the op's own metadata schema. */
-function parseMetadata(opId: string, metadata: unknown): z.SafeParseReturnType<any, any> {
+function parseMetadata(opId: string, metadata: unknown): z.ZodSafeParseResult<any> {
   return metadataSchemaFor(opId)!.safeParse(metadata);
 }
 
-function issueText(result: z.SafeParseReturnType<any, any>): string {
+function issueText(result: z.ZodSafeParseResult<any>): string {
   return result.success ? '' : result.error.issues.map((i) => i.message).join(' | ');
 }
 
@@ -290,7 +291,7 @@ describe('§2 discover({action:\'contract\'}) — generated from the registry', 
   });
 
   test('T15 the gateway action and the flat op are ONE renderer', async () => {
-    const viaGateway: any = await dispatchDiscover({ action: 'contract' });
+    const viaGateway: any = await dispatchDiscover({ action: 'contract' }, { call: testCallContext() });
     const direct: any = await navigationHandler.getCaptureContract();
     expect(viaGateway.structuredContent).toEqual(direct.structuredContent);
     expect(viaGateway.content[0].text).toBe(direct.content[0].text);

@@ -92,7 +92,7 @@ const SESSION = {
       id: 'dec11111-1111-2222-3333-444444444444',
       title: 'Reuse the Sessions timeline builder',
       decision_type: 'ui_ux',
-      status: 'approved',
+      status: 'active',
       impact_level: 'medium',
       created_at: NOW_ISO,
     },

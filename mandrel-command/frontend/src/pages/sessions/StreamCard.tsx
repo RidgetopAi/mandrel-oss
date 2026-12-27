@@ -19,7 +19,6 @@ import {
   StatusPill,
   StatTile,
   Button,
-  Modal,
   Spinner,
   Alert,
   Text,
@@ -34,6 +33,9 @@ import {
   formatTokens,
   formatRelative,
   lastSeen,
+  ageLabel,
+  deriveLiveState,
+  isConnectedOnly,
   buildTimeline,
   TimelineRecordId,
 } from './parts';
@@ -44,11 +46,10 @@ import {
   TasksIcon,
   DecisionsIcon,
   FilesIcon,
-  EditIcon,
   OpenIcon,
-  PowerIcon,
 } from './icons';
-import { useSessionDetail, useEndSession, type SessionListRow } from './hooks';
+import { CloudBadge, CardLoopLine, LoopActivityPanel, isCloudSession } from './loopActivity';
+import { useSessionDetail, type SessionListRow } from './hooks';
 import styles from './Sessions.module.css';
 import { apiErrorMessage } from '../../api/request';
 
@@ -72,15 +73,10 @@ const ExpandedBody: React.FC<{
   /** DOM id the header button's `aria-controls` points at (accordion pairing). */
   bodyId: string;
   row: SessionListRow;
-  /** Show the "End session" control (only for a not-yet-ended session). */
-  canEnd: boolean;
-  onEdit: () => void;
-}> = ({ id, bodyId, row, canEnd, onEdit }) => {
+}> = ({ id, bodyId, row }) => {
   const navigate = useNavigate();
   const { data: detail, isLoading, isError, error } = useSessionDetail(id, true);
   const [showAll, setShowAll] = React.useState(false);
-  const [confirmEnd, setConfirmEnd] = React.useState(false);
-  const endMutation = useEndSession();
 
   if (isLoading) {
     return (
@@ -115,56 +111,11 @@ const ExpandedBody: React.FC<{
           {model && <span>· {model}</span>}
         </div>
         <div className={styles.bodyActs}>
-          <Button size="sm" variant="ghost" onClick={onEdit}>
-            <EditIcon size={14} /> Edit
-          </Button>
           <Button size="sm" variant="ghost" onClick={() => navigate(`/sessions/${id}`)}>
             <OpenIcon size={14} /> Open
           </Button>
-          {canEnd && (
-            <Button size="sm" variant="danger" onClick={() => setConfirmEnd(true)}>
-              <PowerIcon size={14} /> End session
-            </Button>
-          )}
         </div>
       </div>
-
-      <Modal
-        open={confirmEnd}
-        onClose={() => setConfirmEnd(false)}
-        title="End this session?"
-        size="sm"
-        footer={
-          <>
-            <Button
-              variant="ghost"
-              onClick={() => setConfirmEnd(false)}
-              disabled={endMutation.isPending}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              loading={endMutation.isPending}
-              onClick={() =>
-                endMutation.mutate(id, { onSuccess: () => setConfirmEnd(false) })
-              }
-            >
-              End session
-            </Button>
-          </>
-        }
-      >
-        {endMutation.isError && (
-          <Alert variant="error" title="Couldn't end session">
-            {apiErrorMessage(endMutation.error, 'Ending the session failed.')}
-          </Alert>
-        )}
-        <Text variant="body" tone="faint">
-          Ending closes this session and computes its final productivity score. Later work
-          will need a fresh session — this cannot be undone.
-        </Text>
-      </Modal>
 
       <div className={styles.drow}>
         {/*
@@ -207,6 +158,15 @@ const ExpandedBody: React.FC<{
           icon={<FilesIcon size={16} className={styles.tealIco} />}
         />
       </div>
+
+      {(detail?.loop_activities?.length ?? 0) > 0 && (
+        <>
+          <SectionHead icon={<ClockIcon size={15} />} hint="loop handoffs, newest first">
+            Handoffs &amp; evidence
+          </SectionHead>
+          <LoopActivityPanel activities={detail?.loop_activities} />
+        </>
+      )}
 
       <SectionHead icon={<ClockIcon size={15} />} hint="most recent first">
         Activity in this session
@@ -256,18 +216,29 @@ const ExpandedBody: React.FC<{
 export const StreamCard: React.FC<{
   row: SessionListRow;
   status: SessionStatus;
-  onEdit: (row: SessionListRow) => void;
-}> = ({ row, status, onEdit }) => {
+}> = ({ row, status }) => {
   // Every card mounts COLLAPSED. Expanding is what fires the per-session detail read,
   // so an auto-open card also spends a request nobody asked for.
   const [open, setOpen] = React.useState(false);
   const dotVar = projectDotVar(row.project_id);
-  const title = row.title || `Session ${row.id.slice(0, 8)}`;
+  const hasTitle = !!row.title?.trim();
+  const title = hasTitle ? (row.title as string) : `Session ${row.id.slice(0, 8)}`;
   const live = status !== 'ended';
+  // Live / Quiet / LOST — only meaningful for a card in the Live section.
+  const liveState = status === 'live' ? deriveLiveState(row) : 'live';
+  const lost = liveState === 'lost';
+  const quiet = liveState === 'quiet';
   const bodyId = `session-stream-body-${row.id}`;
+  // Leading status dot: follows the derived state, and a LOST card is never green.
+  const dotState = status === 'live' ? liveState : status;
+  const dotClass =
+    dotState === 'live' ? styles.statusDotLive : dotState === 'lost' ? styles.statusDotLost : dotState === 'quiet' || dotState === 'dormant' ? styles.statusDotQuiet : undefined;
 
   return (
-    <div className={cx(styles.stream, open && styles.streamOpen, live && open && styles.streamLive)}>
+    <div
+      className={cx(styles.stream, open && styles.streamOpen, live && open && styles.streamLive, lost && styles.streamLost)}
+      data-live-state={status === 'live' ? liveState : undefined}
+    >
       <button
         type="button"
         className={styles.stHead}
@@ -278,18 +249,57 @@ export const StreamCard: React.FC<{
         <ChevronRight size={15} className={cx(styles.chev, open && styles.chevOpen)} />
         <span className={styles.stProj}>
           <span
+            className={cx(styles.statusDot, dotClass)}
+            data-status-dot={dotState}
+            aria-hidden="true"
+          />
+          <span
             className={styles.pdot}
             style={{ background: `var(${dotVar})`, boxShadow: `0 0 8px var(${dotVar})` }}
             aria-hidden="true"
           />
           <span className={styles.pn}>{row.project_name ?? 'Unassigned'}</span>
-          <ActorChip actor={row.actor} />
-          <Text variant="body" tone="faint" className={styles.stTitle}>
-            {title}
-          </Text>
-          <StatusPill tone={status === 'live' ? 'active' : status === 'dormant' ? 'dormant' : 'ended'}>
-            {PILL_LABEL[status]}
+          {hasTitle ? (
+            // Title-first: the readable orb name leads, the actor sits beneath
+            // it as small secondary text (a link when a deployment actor-link rule matches).
+            <span className={styles.stTitleBlock}>
+              <Text variant="body" className={styles.stTitlePrimary} data-testid="card-title">
+                {title}
+              </Text>
+              <ActorChip actor={row.actor} declared={row.actor_declared} secondary />
+            </span>
+          ) : (
+            <ActorChip actor={row.actor} declared={row.actor_declared} />
+          )}
+          {isCloudSession(row) && <CloudBadge />}
+          {!hasTitle && (
+            <Text variant="body" tone="faint" className={styles.stTitle}>
+              {title}
+            </Text>
+          )}
+          <StatusPill tone={lost ? 'alert' : status === 'live' ? 'active' : status === 'dormant' ? 'dormant' : 'ended'}>
+            {lost ? 'LOST' : PILL_LABEL[status]}
           </StatusPill>
+          {status === 'live' && row.last_heartbeat_at && !lost && (
+            <span className={styles.heartbeat} title="Last heartbeat from the session's owner">
+              <span aria-hidden="true">♥</span> {ageLabel(row.last_heartbeat_at)} ago
+            </span>
+          )}
+          {status === 'live' && !lost && isConnectedOnly(row) && (
+            <Badge variant="neutral" className={styles.quietBadge} data-testid="connected-only-badge">
+              connected · no writes yet
+            </Badge>
+          )}
+          {quiet && !isConnectedOnly(row) && (
+            <Badge variant="neutral" className={styles.quietBadge}>
+              no writes for {ageLabel(lastSeen(row))} — process alive
+            </Badge>
+          )}
+          {lost && (
+            <span className={styles.lostWarn} role="alert">
+              ⚠ LOST — no heartbeat for {ageLabel(row.last_explicit_heartbeat_at ?? row.last_heartbeat_at)}
+            </span>
+          )}
         </span>
         <span className={styles.stRight}>
           <span className={styles.stMetrics}>
@@ -305,14 +315,10 @@ export const StreamCard: React.FC<{
         </span>
       </button>
 
+      <CardLoopLine row={row} />
+
       {open && (
-        <ExpandedBody
-          id={row.id}
-          bodyId={bodyId}
-          row={row}
-          canEnd={live}
-          onEdit={() => onEdit(row)}
-        />
+        <ExpandedBody id={row.id} bodyId={bodyId} row={row} />
       )}
     </div>
   );

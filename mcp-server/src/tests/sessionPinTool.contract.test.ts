@@ -17,8 +17,11 @@
 import { describe, test, expect, afterAll, beforeAll } from 'vitest';
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutorInProject } from './helpers/routeExecutorInProject.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
+
+// The fixture project is each call's current project (see routeExecutorInProject).
+const routeExecutor = routeExecutorInProject(() => projectId);
 
 const STAMP = Date.now();
 let projectId: string;

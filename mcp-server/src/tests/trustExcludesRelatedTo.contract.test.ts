@@ -33,7 +33,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { OUTCOME_OUT_EDGE_TYPES } from '../services/trust.js';
 import { trustForRecord } from '../services/trust.js';
@@ -158,5 +158,54 @@ describe('trust integrity — related_to is not an outcome edge (ST-1)', () => {
     expect(t.outcome.score).toBeNull();
     expect(t.superseded).toBe(false);
     expect(t.abstain).toBe(false); // freshly stored → lean on freshness, not distrust
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// CONTEXT SPINES EARN NO OUTCOME CREDIT (D1a) — structural, DB-free.
+// Members mint `informs` → spine; a context has no outcome. Pre-D1a this held only because
+// of how two SQL strings were written. Now OUTCOME_TARGET_TYPES states it and drives them.
+// ─────────────────────────────────────────────────────────────────────────────────────────
+describe('trust integrity — a context spine carries no outcome (D1a)', () => {
+  test('OUTCOME_TARGET_TYPES deep-equals [decision, task]', async () => {
+    const { OUTCOME_TARGET_TYPES } = await import('../services/trust.js');
+    expect([...OUTCOME_TARGET_TYPES]).toEqual(['decision', 'task']);
+  });
+
+  test("re-importing trust.ts with 'context' added to the vocabulary throws at import", async () => {
+    vi.resetModules();
+    vi.doMock('../config/trustConfig.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../config/trustConfig.js')>()),
+      OUTCOME_TARGET_TYPE_VOCABULARY: ['decision', 'task', 'context'],
+    }));
+    try {
+      await expect(import('../services/trust.js')).rejects.toThrow(/TRUST INVARIANT VIOLATION.*context/);
+    } finally {
+      vi.doUnmock('../config/trustConfig.js');
+      vi.resetModules();
+    }
+  });
+
+  test('trustForRecord({type: context}) binds exactly OUTCOME_TARGET_TYPES as to_type, never context', async () => {
+    const { trustForRecord, OUTCOME_TARGET_TYPES } = await import('../services/trust.js');
+    const calls: Array<{ sql: string; params: unknown[] }> = [];
+    const pool = {
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        calls.push({ sql, params });
+        return { rows: [] };
+      }),
+    };
+    await trustForRecord(
+      { id: '11111111-1111-1111-1111-111111111111', type: 'context', createdAt: new Date() } as any,
+      undefined,
+      pool as any
+    );
+    const outcomeQueries = calls.filter((c) => /l\.to_type\s*=\s*\$3/.test(c.sql));
+    expect(outcomeQueries.length).toBe(OUTCOME_TARGET_TYPES.length);
+    const bound = outcomeQueries.map((c) => c.params[2]);
+    expect(bound).toEqual([...OUTCOME_TARGET_TYPES]);
+    expect(bound).not.toContain('context');
+    // and no query anywhere hard-codes a context target
+    expect(calls.some((c) => /to_type\s*=\s*'context'/.test(c.sql))).toBe(false);
   });
 });

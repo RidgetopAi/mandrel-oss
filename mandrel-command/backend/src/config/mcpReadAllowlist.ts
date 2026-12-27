@@ -44,10 +44,11 @@
  *
  * ── DRIFT GUARD (the copy problem) ───────────────────────────────────────
  * This is a hand-kept list and hand-kept lists drift. The teeth are in
- * __tests__/mcpReadAllowlist.guard.test.ts, which parses the mcp-server's own
- * opRegistry.ts off disk (the product's single source for op effects — same technique
- * as the frontend identity guard) and FAILS if any tool named here is not a registered
- * 'read'. So a read→write reclassification on the mcp-server side turns this list RED
+ * __tests__/mcpReadAllowlist.guard.test.ts, which reads the op effect table
+ * (OP_EFFECTS in @mandrel/contracts, the product's single source for op effects — the same
+ * table the mcp-server registry reads) and FAILS if any tool named here is not a registered
+ * 'read'. The scope object's keys are also type-checked against ReadOpId, so a write op
+ * cannot even be added as a key. So a read→write reclassification on the mcp-server side turns this list RED
  * instead of silently widening the browser's reach.
  *
  * The SCOPE classification is drift-pinned the same way, in both checkable directions:
@@ -60,6 +61,8 @@
  * cannot be machine-derived — it is written above with its reasons, per entry.
  */
 
+import type { ReadOpId } from '@mandrel/contracts';
+
 /** How a read tool relates to project data — decides the ambient-scope rule for it. */
 export type McpReadToolScope = 'project-scoped' | 'global';
 
@@ -68,7 +71,7 @@ export type McpReadToolScope = 'project-scoped' | 'global';
  * admitted without the classification being made (totality by construction: adding a
  * key forces a value; there is no "unclassified" state to fall through).
  */
-export const MCP_READ_TOOL_SCOPES: Readonly<Record<string, McpReadToolScope>> = {
+const READ_TOOL_SCOPES = {
   mandrel_ping: 'global',
   mandrel_status: 'global',
   project_current: 'project-scoped',
@@ -76,7 +79,11 @@ export const MCP_READ_TOOL_SCOPES: Readonly<Record<string, McpReadToolScope>> = 
   context_search: 'project-scoped',
   context_get_recent: 'project-scoped',
   session_status: 'project-scoped',
-};
+  // Keys are checked against ReadOpId: a key that is not a registered READ op (a write, a
+  // scope-switch, a misspelling) fails type-check here.
+} satisfies Partial<Record<ReadOpId, McpReadToolScope>>;
+
+export const MCP_READ_TOOL_SCOPES: Readonly<Record<string, McpReadToolScope>> = READ_TOOL_SCOPES;
 
 export const MCP_READ_TOOL_ALLOWLIST: ReadonlySet<string> = new Set(
   Object.keys(MCP_READ_TOOL_SCOPES)

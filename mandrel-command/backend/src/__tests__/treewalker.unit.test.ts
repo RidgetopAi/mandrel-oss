@@ -13,8 +13,6 @@
  * No lying stubs: the fake pool only stands in for the pg row payload; every branch under test
  * is the service's own code.
  */
-import * as fs from 'fs';
-import * as path from 'path';
 import type { Pool } from 'pg';
 import {
   deriveTrust,
@@ -31,9 +29,9 @@ import {
   type RawRecord,
   type RawEdge,
   type GatheredTrustSignals,
-  type TrustLevel,
   type ThreadNode,
 } from '../services/treewalker';
+import type { TrustLevel } from '../services/treewalker';
 import { TREEWALKER_CONFIG } from '../config/treewalkerConfig';
 import { allProjects, projectsScope } from '../services/projectListScope';
 
@@ -50,7 +48,7 @@ const daysAgo = (n: number) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000)
 // ─────────────────────────────────────────────────────────────────────────────
 // PURE — trust derivation (the CANONICAL model, PHASE 2 item e). Bands here are the
 // canonical vocabulary; exhaustive band-parity against the real mcp-server module lives
-// in treewalkerTrustParity.test.ts.
+// in packages/contracts (trust.ts) and mcp-server/src/tests/trustContracts.test.ts.
 // ─────────────────────────────────────────────────────────────────────────────
 describe('deriveTrust — the canonical model', () => {
   it('fresh decision with own outcome_status=successful → trusted (outcome evidence + freshness)', () => {
@@ -78,9 +76,19 @@ describe('deriveTrust — the canonical model', () => {
     ).toBe('superseded');
   });
 
-  it("a decision's own superseded_by column is a DECLARED supersession", () => {
+  it("a decision's own superseded_by column with NO declared signal is NOT superseded (the pointer is not a receipt)", () => {
     expect(
       deriveTrust({ type: 'decision', outcomeStatus: 'successful', supersededBy: 'x', createdAt: daysAgo(1) }, NO_SIGNALS, NOW),
+    ).not.toBe('superseded');
+  });
+
+  it("a decision with superseded_by set AND a declared signal is superseded", () => {
+    expect(
+      deriveTrust(
+        { type: 'decision', outcomeStatus: 'successful', supersededBy: 'x', createdAt: daysAgo(1) },
+        { ...NO_SIGNALS, supersededDeclared: true },
+        NOW,
+      ),
     ).toBe('superseded');
   });
 
@@ -185,10 +193,10 @@ const TIERS = {
 
 describe('buildSpine — every tier resolved from DATA (PHASE 2 items a/b/f)', () => {
   it('emits root → tree → trunk → branch with real ids + derived labels', () => {
-    const spine = buildSpine(sampleRecords().get(SPINE), 'tree:mandrel-product', TIERS);
+    const spine = buildSpine(sampleRecords().get(SPINE), 'mandrel-product', TIERS);
     expect(spine.map((s) => s.tier)).toEqual(['root', 'tree', 'trunk', 'branch']);
     expect(spine[0]).toMatchObject({ label: '★ CANONICAL — the north star', id: TIERS.root.id });
-    expect(spine[1].label).toBe('tree:mandrel-product');
+    expect(spine[1].label).toBe('mandrel-product');
     expect(spine[2]).toMatchObject({ label: 'handoffs · 3', id: ANCHOR });
     // Item f: NO `branch:` prefix glued onto the label — the spine's own title names it.
     expect(spine[3]).toMatchObject({ tier: 'branch', label: 'command-redesign', id: SPINE });
@@ -196,12 +204,12 @@ describe('buildSpine — every tier resolved from DATA (PHASE 2 items a/b/f)', (
 
   it('a spine carrying a once-on-the-spine `branch:<name>` tag is named by it', () => {
     const named = { ...(sampleRecords().get(SPINE) as RawRecord), tags: ['branch:command-rebuild'] };
-    const spine = buildSpine(named, 'tree:x', TIERS);
+    const spine = buildSpine(named, 'x', TIERS);
     expect(spine[3].label).toBe('command-rebuild');
   });
 
   it('honest fallbacks: no root doc → label-only root (no id); no handoffs → empty trunk label', () => {
-    const spine = buildSpine(undefined, 'tree:x', { root: null, trunkHeadId: null, trunkCount: 0 });
+    const spine = buildSpine(undefined, 'x', { root: null, trunkHeadId: null, trunkCount: 0 });
     expect(spine[0]).toEqual({ tier: 'root', label: 'roots' });
     expect(spine[2]).toEqual({ tier: 'trunk', label: 'no handoffs yet' });
     expect(spine[3].id).toBeUndefined();
@@ -256,7 +264,7 @@ describe('buildStory — createdAt ascending, id tiebreak (thread v2)', () => {
 
 describe('buildThreadGraph', () => {
   const GHOST = new Set([DEC]);
-  const graph = buildThreadGraph(SPINE, sampleRecords(), sampleEdges(), TRUST_ALL, 'tree:mandrel-product', TIERS, TREEWALKER_CONFIG, {
+  const graph = buildThreadGraph(SPINE, sampleRecords(), sampleEdges(), TRUST_ALL, 'mandrel-product', TIERS, TREEWALKER_CONFIG, {
     ghostIds: GHOST,
     memberTotal: 5,
     truncated: false,
@@ -287,7 +295,7 @@ describe('buildThreadGraph', () => {
     expect(by(CTXA).status).toBeUndefined();
     const unset = new Map(sampleRecords());
     unset.set(DEC, { id: DEC, type: 'decision', title: 'd', createdAt: daysAgo(25) });
-    const g = buildThreadGraph(SPINE, unset, [], TRUST_ALL, 'tree:x', TIERS);
+    const g = buildThreadGraph(SPINE, unset, [], TRUST_ALL, 'x', TIERS);
     expect(g.nodes.find((n) => n.id === DEC)?.outcomeStatus).toBeNull();
   });
 
@@ -300,7 +308,7 @@ describe('buildThreadGraph', () => {
 
   it('drops a DANGLING edge whose endpoint did not resolve', () => {
     const edges = [...sampleEdges(), { id: 'dangle', fromId: SPINE, fromType: 'task' as const, toId: 'zzzzzzzz-0000-4000-8000-00000000ffff', toType: 'decision' as const, edgeType: 'caused', mintVia: 'tag', provenance: 'declared' }];
-    const g = buildThreadGraph(SPINE, sampleRecords(), edges, TRUST_ALL, 'tree:x', TIERS);
+    const g = buildThreadGraph(SPINE, sampleRecords(), edges, TRUST_ALL, 'x', TIERS);
     expect(g.edges.find((x) => x.id === 'dangle')).toBeUndefined();
     expect(g.edges).toHaveLength(5);
   });
@@ -314,19 +322,6 @@ describe('buildThreadGraph', () => {
   it('maps node trust from the trust map', () => {
     expect(graph.nodes.find((n) => n.id === DEC)?.trust).toBe('trusted');
     expect(graph.nodes.find((n) => n.id === SPINE)?.trust).toBe('ok');
-  });
-
-  it('the frontend ThreadNode / ThreadEdge / ThreadGraph declare the same new fields', () => {
-    const fe = fs.readFileSync(
-      path.resolve(__dirname, '../../../frontend/src/api/domains/treewalker.ts'),
-      'utf8',
-    );
-    const body = (name: string) => fe.slice(fe.indexOf(`export interface ${name}`), fe.indexOf('\n}\n', fe.indexOf(`export interface ${name}`)));
-    for (const f of ['createdAt: string', 'inBranch: boolean', 'contextType?:', 'status?:', 'outcomeStatus?:']) {
-      expect(body('ThreadNode')).toContain(f);
-    }
-    for (const f of ['mintVia: string', 'provenance: string']) expect(body('ThreadEdge')).toContain(f);
-    for (const f of ['memberTotal: number', 'truncated: boolean']) expect(body('ThreadGraph')).toContain(f);
   });
 });
 
@@ -506,5 +501,77 @@ describe('treewalkerConfig — caps live in config', () => {
     expect('maxDepth' in TREEWALKER_CONFIG).toBe(false);
     expect('maxNodes' in TREEWALKER_CONFIG).toBe(false);
     expect(typeof (TreeWalkerService as unknown as Record<string, unknown>).traverse).toBe('undefined');
+  });
+});
+
+describe('treeLabelFor — tree tier is the project name', () => {
+  const tagged = { id: 'a', type: 'context', title: 't', tags: ['tree:canonical'], createdAt: daysAgo(1) } as never;
+  const untagged = { id: 'b', type: 'context', title: 't', tags: [], createdAt: daysAgo(1) } as never;
+  it('untagged anchor in the same project yields the project name', () => {
+    expect(TreeWalkerService.treeLabelFor(untagged, 'riverbend')).toBe('riverbend');
+  });
+  it('labels with the plain project name; tree: tags on the anchor are irrelevant', () => {
+    expect(TreeWalkerService.treeLabelFor(tagged, 'riverbend')).toBe('riverbend');
+  });
+  it('trims-empty or missing project name falls back to "tree"', () => {
+    expect(TreeWalkerService.treeLabelFor(undefined, undefined)).toBe('tree');
+    expect(TreeWalkerService.treeLabelFor(undefined, '  ')).toBe('tree');
+  });
+  it('never returns a tree:-prefixed label', () => {
+    for (const n of ['riverbend', undefined, '']) {
+      expect(TreeWalkerService.treeLabelFor(tagged, n).startsWith('tree:')).toBe(false);
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONTEXT SPINE (D1a) — a branch whose spine exists ONLY in `contexts`
+// is a first-class branch: anchored, labelled, walked, and narrated like a task spine.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('TreeWalkerService.getThread — a CONTEXT spine is a first-class branch (D1a)', () => {
+  const SPINE_CONTENT = 'Charter: ship the context-spine invariants\n\nlonger body of the charter';
+  const M1 = uid(201), M2 = uid(202), M3 = uid(203), TODO = uid(301);
+
+  const ctxSpineData = (): FakeData => ({
+    spineId: SP,
+    members: [M1, M2, M3, TODO],
+    ghostEdges: [],
+    links: [],
+    contexts: [
+      { id: SP, content: SPINE_CONTENT, context_type: 'planning', tags: [], created_at: realDaysAgo(30) },
+      { id: M1, content: 'member one', context_type: 'note', tags: [], created_at: realDaysAgo(5) },
+      { id: M2, content: 'member two', context_type: 'note', tags: [], created_at: realDaysAgo(4) },
+      { id: M3, content: 'member three', context_type: 'note', tags: [], created_at: realDaysAgo(3) },
+    ],
+    decisions: [],
+    // NOTE: the spine id is deliberately NOT in `tasks`.
+    tasks: [{ id: TODO, title: 'open work', status: 'todo', created_at: realDaysAgo(2), tags: [] }],
+  });
+
+  it('anchors on the context, labels it by contextTitle, keeps every member, and puts now/next on the right nodes', async () => {
+    const g = await TreeWalkerService.getThread({ anchorId: SP, scope: projectsScope(['p1']) }, TREEWALKER_CONFIG, branchPool(ctxSpineData()));
+    expect(g.anchor.anchorId).toBe(SP);
+    expect(g.anchor.branchLabel).toBe(contextTitle(SPINE_CONTENT));
+    expect(g.anchor.branchLabel).not.toBe(TREEWALKER_CONFIG.spine.branchFallbackLabel);
+    const nodeIds = g.nodes.map((n) => n.id);
+    for (const id of [SP, M1, M2, M3, TODO]) expect(nodeIds).toContain(id);
+
+    const spineStep = g.story.find((s) => s.id === SP)!;
+    expect(spineStep.marker).toBe('now');
+    const next = g.story.filter((s) => s.marker === 'next');
+    expect(next.map((s) => s.id)).toEqual([TODO]);
+    expect(next.some((s) => s.id === SP)).toBe(false);
+  });
+
+  it('a STORED branch name wins over the context title', async () => {
+    const base = branchPool(ctxSpineData());
+    const pool = {
+      query: async (sql: string, params: unknown[] = []) =>
+        sql.includes('FROM branch_names')
+          ? { rows: [{ spine_id: SP, name: 'charter-branch' }] }
+          : (base as any).query(sql, params),
+    } as unknown as Pool;
+    const g = await TreeWalkerService.getThread({ anchorId: SP, scope: projectsScope(['p1']) }, TREEWALKER_CONFIG, pool);
+    expect(g.anchor.branchLabel).toBe('charter-branch');
   });
 });

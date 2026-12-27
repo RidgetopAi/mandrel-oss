@@ -1,8 +1,10 @@
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
+import { delimiter, join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { childEnv } from './auth.js';
 import type { Board } from './board.js';
 import { AuthError, EndpointError, mcpEndpoint, ToolError } from './board/mandrel.js';
+import { requireAgent } from './agents/index.js';
 import { DOCTOR_CONFIG as C, MCP_CONFIG } from './config.js';
 import type { LoopConfig } from './settings.js';
 
@@ -11,6 +13,8 @@ export interface DoctorDeps {
   env: NodeJS.ProcessEnv;
   board: () => Board;
   pathExists: (path: string) => boolean;
+  /** Whether `bin` resolves to an executable (a path, or a name found on PATH). */
+  binOnPath: (bin: string, env: NodeJS.ProcessEnv) => boolean;
   /** Runs git in `cwd`; `status` is null when git could not be started. */
   git: (cwd: string, args: readonly string[]) => { status: number | null; stdout: string; stderr: string };
 }
@@ -19,6 +23,7 @@ export const defaultDoctorDeps = (env: NodeJS.ProcessEnv, board: () => Board): D
   env,
   board,
   pathExists: existsSync,
+  binOnPath: binResolves,
   git: (cwd, args) => {
     const r = spawnSync(C.gitBin, [...args], {
       cwd,
@@ -29,6 +34,18 @@ export const defaultDoctorDeps = (env: NodeJS.ProcessEnv, board: () => Board): D
     return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? r.error?.message ?? '' };
   },
 });
+
+function binResolves(bin: string, env: NodeJS.ProcessEnv): boolean {
+  const dirs = bin.includes(sep) ? [''] : (env.PATH ?? '').split(delimiter).filter(Boolean);
+  return dirs.some((d) => {
+    try {
+      accessSync(d ? join(d, bin) : bin, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
 
 const oneLine = (s: string): string => s.trim().split('\n')[0]?.slice(0, 200) ?? '';
 
@@ -130,6 +147,26 @@ export async function liveChecks(config: LoopConfig, deps: DoctorDeps): Promise<
     }
   }
 
+  const allRoles = [['plan', config.plan.agent], ['worker', config.worker.agent], ['critic', config.critic.agent]] as const;
+  // A switched-off worker never runs, so its binary and credentials are not required.
+  const roles = allRoles.filter(([role]) => role !== 'worker' || config.worker.enabled);
+  for (const [role, agentName] of roles) {
+    const bin = requireAgent(agentName).binFor(deps.env);
+    if (!deps.binOnPath(bin, deps.env)) {
+      problems.push(
+        `check agent-binary failed: ${role}.agent is "${agentName}" but ${bin} is not on PATH; fix: install it, or set ${role}.agent to another adapter`,
+      );
+    }
+  }
+
+  for (const [role, agentName] of roles) {
+    for (const name of requireAgent(agentName).requiredEnv ?? []) {
+      if (!deps.env[name]) {
+        problems.push(`check agent-env failed: ${role}.agent is "${agentName}" but ${name} is not set; fix: export ${name} (its value is never printed)`);
+      }
+    }
+  }
+
   for (const [tag, repo] of Object.entries(config.repos)) {
     const name = `repo ${tag}`;
     if (!deps.pathExists(repo.path)) {
@@ -141,7 +178,10 @@ export async function liveChecks(config: LoopConfig, deps: DoctorDeps): Promise<
       problems.push(`check repo-git failed: ${name}: ${repo.path} is not a git repository; fix: run \`git clone\` into it or correct repos.${tag}.path`);
       continue;
     }
-    const remote = deps.git(repo.path, ['ls-remote', '--exit-code', repo.remote, 'HEAD']);
+    // A direct merge into a repo with no such remote (or with merge.push=false) never touches a remote.
+    const remotes = deps.git(repo.path, ['remote']).stdout.split('\n').map((l) => l.trim());
+    const remoteOptional = config.merge.mode === 'direct' && (!config.merge.push || !remotes.includes(repo.remote));
+    const remote = remoteOptional ? { status: 0, stdout: '', stderr: '' } : deps.git(repo.path, ['ls-remote', '--exit-code', repo.remote, 'HEAD']);
     if (remote.status !== 0) {
       problems.push(
         `check git-ls-remote failed: ${name}: remote "${repo.remote}" refused \`git ls-remote\` (${oneLine(remote.stderr) || `exit ${remote.status}`}); ` +

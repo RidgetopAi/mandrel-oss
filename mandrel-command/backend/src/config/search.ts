@@ -11,6 +11,8 @@
  * never hardcoded).
  */
 
+import { shortIdFloorFromEnv } from '@mandrel/contracts';
+
 function intFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
   if (raw === undefined || raw === '') return fallback;
@@ -22,10 +24,12 @@ export const searchConfig = {
   /**
    * Minimum length of a hex id-prefix before we treat a query as an id-prefix
    * lookup. Below this, a short alphanumeric query is treated as plain text only
-   * (avoids e.g. "ab" matching a flood of ids). The task spec sets this floor at
-   * 6 (so `0f39f00d` — 8 chars — qualifies).
+   * (avoids e.g. "ab" matching a flood of ids). Defaults to the contracts
+   * short-id floor, the same default mcp-server's searchConfig uses for this env
+   * name, so one name has one default; at a lower floor an ordinary all-hex word
+   * ("facade") would be treated as an id prefix and its page capped.
    */
-  idPrefixMinLength: intFromEnv('SEARCH_ID_PREFIX_MIN_LENGTH', 6),
+  idPrefixMinLength: shortIdFloorFromEnv(process.env.SEARCH_ID_PREFIX_MIN_LENGTH), // env-read: via-callers
 
   /**
    * Hard cap on rows pulled by an ambiguous id-prefix match, so an absurdly short

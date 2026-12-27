@@ -1,3 +1,4 @@
+// scratch-db-exempt-file: names the provisioner only in an error message; DB suites here use the run DB.
 /**
  * Shared gate for EVERY DB-backed test suite (extended by an earlier change).
  *

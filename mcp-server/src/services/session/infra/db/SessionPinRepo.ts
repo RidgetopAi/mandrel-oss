@@ -13,6 +13,7 @@
  */
 
 import { db } from '../../../../config/database.js';
+import type { Queryable } from '../../../../infra/db/unitOfWork.js';
 import { logger } from '../../../../utils/logger.js';
 
 export interface SessionPin {
@@ -53,8 +54,8 @@ export const SessionPinRepo = {
    * pin if that session is later deleted. Throws on error (the tool surfaces it to the user —
    * a failed "pin my session" must not silently no-op).
    */
-  async setPin(actor: string, sessionId: string): Promise<SessionPin> {
-    const result = await db.query(
+  async setPin(actor: string, sessionId: string, q: Queryable = db): Promise<SessionPin> {
+    const result = await q.query(
       `INSERT INTO session_pins (actor, session_id, pinned_at)
        VALUES ($1, $2, now())
        ON CONFLICT (actor) DO UPDATE
@@ -71,11 +72,16 @@ export const SessionPinRepo = {
    * Remove the actor's pin. Returns true iff a pin existed and was removed (idempotent —
    * clearing a non-existent pin returns false, not an error).
    */
-  async clearPin(actor: string): Promise<boolean> {
-    const result = await db.query(
-      'DELETE FROM session_pins WHERE actor = $1 RETURNING actor',
+  async clearPin(actor: string, q: Queryable = db): Promise<boolean> {
+    return (await this.removePin(actor, q)) !== null;
+  },
+
+  /** Remove the actor's pin and return the session it pointed at, or null when there was none. */
+  async removePin(actor: string, q: Queryable = db): Promise<string | null> {
+    const result = await q.query(
+      'DELETE FROM session_pins WHERE actor = $1 RETURNING session_id',
       [actor]
     );
-    return result.rows.length > 0;
+    return result.rows[0]?.session_id ?? null;
   },
 };

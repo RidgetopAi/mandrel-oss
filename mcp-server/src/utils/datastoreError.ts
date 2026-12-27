@@ -404,9 +404,8 @@ export function guardPool<T extends Pool>(pool: T): T {
 
   // THE SECOND DOORWAY OUT OF A POOL, closed by measurement rather than by reasoning.
   // `pool.on('connect', cb)` hands the listener the RAW `PoolClient` — it does not go through
-  // `connect()`, so wrapping `connect()` alone leaves it unwrapped. There are three such
-  // listeners in src/ today (config/database.ts:148 sets ivfflat.probes; databasePool.ts
-  // registers 'connect' and 'acquire') and all three only log server-side, so nothing leaks
+  // `connect()`, so wrapping `connect()` alone leaves it unwrapped. No such
+  // listener exists in src/ today, so nothing leaks
   // TODAY — but "today" is not a guarantee, and the next listener someone adds would inherit
   // a raw client silently. Registering OUR listener here, at construction, means ours runs
   // first (pg dispatches in registration order) and every client is guarded at birth.
@@ -417,10 +416,8 @@ export function guardPool<T extends Pool>(pool: T): T {
   // `query` nor `connect` — `pg` emits it on the Pool, and with no listener that is a fatal
   // uncaughtException. See onPoolError above for the incident and for why the handler logs
   // AND counts instead of swallowing. Installed here, at the one construction wrapper, so
-  // every guarded pool in the process gets it — `services/databasePool.ts` had one of these
-  // and `config/database.ts` did not, which is the one-copy-weakened-not-the-other shape
-  // (CLASSES.md C3). databasePool's own listener still runs after this one; two listeners are
-  // additive, and either one alone is enough to stop the rethrow.
+  // every guarded pool in the process gets it, with no per-pool copy to keep in step
+  // (CLASSES.md C3).
   pool.on('error', onPoolError);
 
   target.query = wrapQuery(originalQuery);

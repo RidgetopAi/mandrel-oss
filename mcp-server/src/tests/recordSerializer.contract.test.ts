@@ -42,7 +42,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { OP_REGISTRY } from '../config/opRegistry.js';
 import { outputZodSchemas, RECORD_OUTPUT_SCHEMAS } from '../config/outputSchemas.js';
 import { isSerializedRecord, type RecordKind } from '../services/serializers/recordSerializer.js';
@@ -75,7 +75,7 @@ function unwrap(schema: any): any {
 
 function shapeOf(schema: any): Record<string, any> | null {
   const s = unwrap(schema);
-  const sh = s?._def?.shape?.() ?? (typeof s?.shape === 'object' ? s.shape : null);
+  const sh = (typeof s?.shape === 'object' ? s.shape : null);
   return sh ?? null;
 }
 
@@ -97,8 +97,8 @@ function recordBearingOps(): { ops: RecordBearing[]; unresolved: string[] } {
     for (const [key, prop] of Object.entries(shape)) {
       let inner = unwrap(prop);
       let list = false;
-      if (inner?._def?.typeName === 'ZodArray') {
-        inner = unwrap(inner._def.type);
+      if (inner?._def?.type === 'array') {
+        inner = unwrap(inner._def.element);
         list = true;
       }
       for (const [kind, recordSchema] of Object.entries(RECORD_OUTPUT_SCHEMAS)) {

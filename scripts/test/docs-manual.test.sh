@@ -38,16 +38,21 @@ expect_red() { # <name> <expected finding substring>
 fresh
 node "$CHECK" "$tmp/r" >/dev/null 2>&1 || { echo "docs-manual FAIL: control (unmutated copy) is not GREEN" >&2; bad=1; }
 
-fresh; printf '\nSee [gone](missing-chapter.md).\n' >> "$tmp/r/docs/manual/index.md"
+# The manual lives only in the public tree; in mandrel the same mutants land in a shipped loop doc.
+if [[ ! -f "$ROOT/docs/manual/index.md" ]]; then DOC="docs/loop/user-guide.md"; DOC2="docs/loop/runtime-setup.md"; else DOC="docs/manual/index.md"; DOC2="docs/manual/supersession.md"; fi
+fresh; printf '\nSee [gone](missing-chapter.md).\n' >> "$tmp/r/$DOC"
 expect_red "link to a missing file" "links missing file: missing-chapter.md"
-fresh; printf '\nSee [gone](install.md#no-such-heading).\n' >> "$tmp/r/docs/manual/index.md"
-expect_red "link to a missing heading" "install.md#no-such-heading"
-fresh; printf '\nSet MANDREL_NOT_A_REAL_SETTING=1.\n' >> "$tmp/r/docs/manual/supersession.md"
+fresh; printf '\nSee [gone](%s#no-such-heading).\n' "${DOC2##*/}" >> "$tmp/r/$DOC"
+expect_red "link to a missing heading" "#no-such-heading"
+fresh; printf '\nSet MANDREL_NOT_A_REAL_SETTING=1.\n' >> "$tmp/r/$DOC2"
 expect_red "unknown MANDREL_* setting" "MANDREL_NOT_A_REAL_SETTING"
-fresh; rm "$tmp/r/docs/manual/operations.md"
-expect_red "missing chapter" "docs/manual/operations.md is missing"
-fresh; sed -i 's#(docs/manual/index.md)#(docs/manual/nope.md)#' "$tmp/r/README.md"
-expect_red "README no longer links the manual" "README.md"
+n=5
+if [[ -f "$ROOT/docs/manual/index.md" ]]; then
+  fresh; rm "$tmp/r/docs/manual/operations.md"
+  expect_red "missing chapter" "docs/manual/operations.md is missing"
+  fresh; sed -i 's#(docs/manual/index.md)#(docs/manual/nope.md)#' "$tmp/r/README.md"
+  expect_red "README no longer links the manual" "README.md"
+else n=3; fi
 
 (( bad == 0 )) || exit 1
-echo "docs-manual: ok (control GREEN, 5 mutants RED)"
+echo "docs-manual: ok (control GREEN, $n mutants RED)"

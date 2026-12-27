@@ -39,6 +39,12 @@ vi.mock('../config/database.js', () => ({
   closeDatabase: vi.fn(async () => {}),
 }));
 
+// A call that carries a principal resolves its project through the principal ladder, which reads
+// the (stubbed) database; the fixture answers it with a current project so the call is not refused.
+vi.mock('../services/principalScopeLadder.js', () => ({
+  principalLadderForCall: vi.fn(async () => ({ projectId: '00000000-0000-4000-8000-0000000000aa', source: 'handle' })),
+}));
+
 const handleStore = vi.fn();
 vi.mock('../routes/context.routes.js', () => ({
   contextRoutes: {
@@ -55,7 +61,8 @@ vi.mock('../routes/tasks.routes.js', () => ({
   },
 }));
 
-import { routeExecutor, ACTION_TOOLS } from '../routes/index.js';
+import { ACTION_TOOLS } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { opEffect, OP_REGISTRY } from '../config/opRegistry.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { ATTRIBUTION_NOTICE_CONFIG } from '../config/attributionNoticeConfig.js';

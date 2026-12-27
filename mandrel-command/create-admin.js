@@ -39,7 +39,7 @@ async function createAdminUser() {
     await pool.query('SELECT 1');
 
     const userCheck = await pool.query(
-      'SELECT username FROM admin_users WHERE username = $1',
+      'SELECT username FROM principals WHERE username = $1',
       [adminUsername]
     );
     if (userCheck.rows.length > 0) {
@@ -51,7 +51,7 @@ async function createAdminUser() {
     const userId = crypto.randomUUID();
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, created_at, updated_at)
+      `INSERT INTO principals (id, username, email, password_hash, role, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
       [userId, adminUsername, adminEmail, hashedPassword, 'admin']
     );

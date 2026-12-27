@@ -2,22 +2,27 @@ import { Router, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { AuthenticatedRequest } from '../types/auth';
 import { db as pool } from '../database/connection';
+import { McpService } from '../services/mcp';
 import { logger } from '../config/logger';
 import { declareAnyAuthenticatedMayWrite } from '../middleware/authz';
+import {
+  FEEDBACK_MESSAGE_MAX,
+  FEEDBACK_PAGE_MAX,
+  FEEDBACK_SEVERITIES,
+  FEEDBACK_TYPES,
+} from '@mandrel/contracts';
 
 const router = Router();
 
-const ALLOWED_TYPES = ['bug', 'idea', 'question'];
-const ALLOWED_SEVERITIES = ['low', 'medium', 'high'];
-const MAX_MESSAGE_LENGTH = 5000;
-const MAX_PAGE_LENGTH = 1000;
+const ALLOWED_TYPES: readonly string[] = FEEDBACK_TYPES;
+const ALLOWED_SEVERITIES: readonly string[] = FEEDBACK_SEVERITIES;
 
 /**
  * POST /api/feedback
  * Submit a feedback/issue item from the dashboard. Auth required.
  * Both owner fields are SERVER-DERIVED from `req.user` and NOT trusted from the request
  * body. `user_id` is the OWNERSHIP KEY the read path authorizes on (immutable
- * admin_users.id); `username` is a denormalized human-readable LABEL, kept only because
+ * principals.id); `username` is a denormalized human-readable LABEL, kept only because
  * out-of-band feedback reports render it, and it may go stale after a rename. type/severity/message are validated.
  */
 router.post('/', authenticateToken,
@@ -47,11 +52,11 @@ router.post('/', authenticateToken,
       return;
     }
 
-    if (message.length > MAX_MESSAGE_LENGTH) {
+    if (message.length > FEEDBACK_MESSAGE_MAX) {
       res.status(400).json({
         success: false,
         error: 'Bad Request',
-        message: `Message must be ${MAX_MESSAGE_LENGTH} characters or fewer`
+        message: `Message must be ${FEEDBACK_MESSAGE_MAX} characters or fewer`
       });
       return;
     }
@@ -81,20 +86,32 @@ router.post('/', authenticateToken,
     // Optional page/URL path — cap length, accept only strings
     let finalPage: string | null = null;
     if (typeof page === 'string' && page.trim().length > 0) {
-      finalPage = page.slice(0, MAX_PAGE_LENGTH);
+      finalPage = page.slice(0, FEEDBACK_PAGE_MAX);
     }
 
-    const result = await pool.query(
-      `INSERT INTO feedback (user_id, username, type, severity, message, page)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, username, type, severity, message, page, created_at`,
-      [req.user.id, username ?? null, finalType, finalSeverity, message.trim(), finalPage]
+    // mcp-write-scope: self-scoped — feedback names no project and reads no ambient one: `mandrel_feedback`
+    // takes no project, and the row is owned by the user the call is delegated for (`req.user.id`).
+    const result = await McpService.callTool(
+      'mandrel_feedback',
+      {
+        message: message.trim(),
+        type: finalType,
+        severity: finalSeverity,
+        ...(finalPage !== null ? { page: finalPage } : {}),
+        ...(username ? { username } : {}),
+      },
+      username,
+      req.user.id
     );
+    const record = result.data?.feedback;
+    if (!result.success || result.refusal || typeof record?.id !== 'string') {
+      throw new Error(`mandrel_feedback failed: ${result.error ?? result.refusal?.message ?? 'no feedback record in the answer'}`);
+    }
 
     res.status(201).json({
       success: true,
       message: 'Thanks — got it',
-      data: { feedback: result.rows[0] }
+      data: { feedback: record }
     });
   } catch (error) {
     logger.error('Error submitting feedback', { error });
@@ -113,8 +130,8 @@ router.post('/', authenticateToken,
  *
  * OWN-ROWS-ONLY. This route previously selected every row in
  * the table for any authenticated caller. The owner key is `user_id` (migration 077),
- * matched against `req.user.id` — an immutable, never-reissued admin_users primary key.
- * It is deliberately NOT `username`: `req.user` is DB-derived, re-read from admin_users
+ * matched against `req.user.id` — an immutable, never-reissued principals primary key.
+ * It is deliberately NOT `username`: `req.user` is DB-derived, re-read from principals
  * on every request by authenticateToken, and any authenticated user may rewrite their
  * own username via PUT /api/users/profile, so a username predicate hands a vacated
  * handle's rows to whoever claims it next and hides a renamed user's own rows from them.

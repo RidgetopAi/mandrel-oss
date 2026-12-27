@@ -50,7 +50,10 @@ import {
   refineActor,
   sanitizeDeclaredActor,
   type ActorKind,
+  ACTOR_PREFIX_RULES,
 } from '../config/actorRegistry.js';
+
+const AGENT_A = `${ACTOR_PREFIX_RULES[0].prefix}lane-alpha`;
 
 describe('actorRegistry.normalizeActor', () => {
   it('trims, lowercases, and hyphenates whitespace to a stable slug', () => {
@@ -87,7 +90,7 @@ describe('actorRegistry.classifyActor', () => {
   });
 
   it('classifies the parametric builder-<id8> family as agent via the prefix rule', () => {
-    expect(classifyActor('builder-0803f00d')).toBe('agent');
+    expect(classifyActor(AGENT_A)).toBe('agent');
     expect(classifyActor('builder-sessions-phase1')).toBe('agent');
     expect(classifyActor('reviewer-abc123')).toBe('agent');
   });
@@ -478,7 +481,7 @@ describe('COMPOSITE ACTORS — scoped composition (flag ON)', () => {
   it('DEGENERATE — declared only → the declared handle (the static-bearer path, unchanged)', () => {
     expect(deriveActor(undefined, 'tick')).toBe('tick');
     expect(deriveActor(null, '  tick  ')).toBe('tick');
-    expect(deriveActor('', 'builder-0803f00d')).toBe('builder-0803f00d');
+    expect(deriveActor('', AGENT_A)).toBe(AGENT_A);
   });
 
   it('DEGENERATE — neither → undefined (→ the flagged anonymous actor at stamp time)', () => {
@@ -759,7 +762,7 @@ describe('COMPOSITE ACTORS — delimiter sanitation is the FORGERY GUARD (flag O
   it('refineActor: composites OFF → the derived actor WINS (declared never replaces it)', () => {
     delete process.env[FLAG];
     expect(refineActor('coordinator', 'somebody-else')).toBe('coordinator');
-    expect(refineActor(undefined, 'builder-0803f00d')).toBe('builder-0803f00d'); // dispatcher path
+    expect(refineActor(undefined, AGENT_A)).toBe(AGENT_A); // dispatcher path
     expect(refineActor(undefined, undefined)).toBeUndefined();
     expect(refineActor('coordinator', undefined)).toBe('coordinator');
   });
@@ -803,7 +806,7 @@ describe('COMPOSITE ACTORS — classification reads the LAST segment (flag ON)',
 
   it('a non-composite actor is unaffected by last-segment classification', () => {
     expect(classifyActor('tick')).toBe('automation');
-    expect(classifyActor('builder-0803f00d')).toBe('agent');
+    expect(classifyActor(AGENT_A)).toBe('agent');
     expect(classifyActor(ACTOR_ANONYMOUS)).toBe('agent');
     expect(classifyActor(undefined)).toBe('agent');
   });

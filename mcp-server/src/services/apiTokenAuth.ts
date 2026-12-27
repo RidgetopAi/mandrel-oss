@@ -29,23 +29,26 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
-import { API_TOKEN_CONFIG } from '../config/apiTokenConfig.js';
+import { API_TOKEN_CONFIG, type ApiTokenRole } from '../config/apiTokenConfig.js';
 import { logger } from '../utils/logger.js';
 
 /** The principal an accepted API token resolves to. */
 export interface ApiTokenPrincipal {
   /** api_tokens.id — safe to log. */
   tokenId: string;
-  /** admin_users.id of the owner. */
+  /** principals.id of the owner. */
   userId: string;
   /**
    * The ACTOR the request is attributed to. ONE LOGIN: when the owner's
    * dashboard row is linked to a better-auth user, this is that better-auth user id — the
    * same `sub` an OAuth access token for the same person carries — so a customer's loop
    * (API token) and their Claude.ai / Claude Code session (OAuth) are one actor. An unlinked
-   * (legacy, dashboard-only) owner is attributed by admin_users.username, as before.
+   * (legacy, dashboard-only) owner is attributed by principals.username, as before.
    */
   principal: string;
+  /** The token's role scope (migration 114). Unknown stored values are treated as 'full'
+   *  by nothing — the column CHECK forbids them; see roleOf for the fail-closed read. */
+  role: ApiTokenRole;
 }
 
 export type ApiTokenResult =
@@ -70,6 +73,7 @@ interface TokenRow {
   user_id: string;
   principal: string;
   token_hash: string;
+  role: string;
 }
 
 /**
@@ -84,9 +88,9 @@ export function createApiTokenVerifier(pool: Pick<Pool, 'query'>): ApiTokenVerif
     let row: TokenRow | undefined;
     try {
       const res = await pool.query<TokenRow>(
-        `SELECT t.id, t.user_id, COALESCE(u.auth_user_id, u.username) AS principal, t.token_hash
+        `SELECT t.id, t.user_id, COALESCE(u.auth_user_id, u.username) AS principal, t.token_hash, t.role
            FROM api_tokens t
-           JOIN admin_users u ON u.id = t.user_id
+           JOIN principals u ON u.id = t.user_id
           WHERE t.token_hash = $1
             AND t.revoked_at IS NULL
             AND (t.expires_at IS NULL OR t.expires_at > now())
@@ -119,9 +123,15 @@ export function createApiTokenVerifier(pool: Pick<Pool, 'query'>): ApiTokenVerif
       logger.warn(`API token ${row.id}: last_used_at not recorded: ${(err as Error).message}`);
     }
 
+    // FAIL CLOSED on an unrecognised role (cannot happen under the CHECK, but a widened
+    // column must never silently read as the MOST privileged scope): treat as no-match.
+    if (!(API_TOKEN_CONFIG.roles as readonly string[]).includes(row.role)) {
+      logger.error(`API token ${row.id}: unrecognised role "${row.role}"; refusing`);
+      return { kind: 'no-match' };
+    }
     return {
       kind: 'ok',
-      principal: { tokenId: row.id, userId: row.user_id, principal: row.principal },
+      principal: { tokenId: row.id, userId: row.user_id, principal: row.principal, role: row.role as ApiTokenRole },
     };
   };
 }

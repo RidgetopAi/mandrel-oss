@@ -25,6 +25,9 @@ import { ThemeProvider } from '../../contexts/ThemeContext';
 // QueryClientProvider/api mocking, and the badge's own render rule (zero/loading/error →
 // nothing) is exercised directly below rather than through a real network read.
 const badgeState = vi.hoisted(() => ({ count: undefined as number | undefined }));
+vi.mock('../../pages/reports/hooks', () => ({
+  useUnreadReportCount: () => ({ data: undefined }),
+}));
 vi.mock('../../pages/decisionInbox/hooks', () => ({
   useOpenDecisionCount: () => ({ data: badgeState.count }),
 }));
@@ -114,13 +117,13 @@ describe('navConfig — the LOCKED IA', () => {
     expect(treewalker?.isNew).toBeUndefined();
   });
 
-  it('has 13 nav entries total (10 content + 3 utility)', () => {
-    // 10 content (3 + 5 + 2) + 3 utility (Projects, Settings, Feedback) = 13.
-    // The locked IA reference is 11 less the removed Surveyor; Feedback, Punch List
-    // and Decision Inbox are the
-    // three documented additions — see the navConfig header.
-    expect(NAV_GROUPS.flatMap((g) => g.items)).toHaveLength(10);
-    expect(ALL_NAV_ITEMS).toHaveLength(13);
+  it('has 14 nav entries total (11 content + 3 utility)', () => {
+    // 11 content (3 + 6 + 2) + 3 utility (Projects, Settings, Feedback) = 14.
+    // The locked IA reference is 11 less the removed Surveyor; Feedback, Punch List,
+    // Decision Inbox and Reports are the
+    // four documented additions — see the navConfig header.
+    expect(NAV_GROUPS.flatMap((g) => g.items)).toHaveLength(11);
+    expect(ALL_NAV_ITEMS).toHaveLength(14);
   });
 });
 

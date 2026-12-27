@@ -12,7 +12,7 @@
  * tidy-up: seven independent readers cannot be pointed anywhere by a single control, and
  * two of them disagreeing would be invisible (each panel renders its own numbers).
  *
- * No `allowAll`. `requireProjectId` in `api/embeddingsClient.ts` throws without a concrete
+ * No `allowAll`. the embedding hooks (`hooks/useEmbeddings.ts`) send no request without a concrete
  * project and the routes are header-scoped on a uuid, so `'all'` is not a wider view here —
  * it is an error. The panels below are still antd (migrating them is a separate job); the
  * SELECTOR is the new token-driven primitive regardless.

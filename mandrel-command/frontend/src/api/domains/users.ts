@@ -53,10 +53,11 @@ export const usersApi = {
 
   /** POST /api/users/change-password */
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
-    await http.post<ApiEnvelope<unknown>>('/users/change-password', {
+    const body = await http.post<ApiEnvelope<unknown>>('/users/change-password', {
       currentPassword,
       newPassword,
     });
+    unwrapData(body, 'Failed to change password');
   },
 
   /** GET /api/users/preferences — the CURRENT user's theme + default project. */

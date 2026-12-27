@@ -2,10 +2,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseClaudeResult, type CostSink } from './claudeRun.js';
+import { requireAgent } from './agents/index.js';
+import type { CostSink } from './claudeRun.js';
 import { childEnv } from './auth.js';
 import { loopPunch, type Board, type Claim, type Task } from './board.js';
-import { CLAUDE_RUN_CONFIG, LOOP_EXHAUSTED_TAG, PLAN_CONFIG, REPO_TAG_PREFIX, WORKER_CONFIG as W } from './config.js';
+import { CLAUDE_RUN_CONFIG, LOOP_EXHAUSTED_TAG, REPO_TAG_PREFIX, WORKER_CONFIG as W } from './config.js';
 import { renderDoneWhen } from './donewhen.js';
 import type { LoopConfig } from './settings.js';
 
@@ -184,20 +185,14 @@ async function attempt(task: Task, claimId: string, deps: WorkerDeps): Promise<W
   if (!add.ok) return notStarted(`git worktree add failed: ${add.out}`);
 
   try {
-    const bin = env[PLAN_CONFIG.binEnv] || PLAN_CONFIG.defaultBin;
-    const args = [
-      W.args.print,
-      W.args.permissionMode,
-      config.worker.permissionMode,
-      W.args.outputFormat,
-      W.args.outputValue,
-      W.args.model,
-      config.models.worker,
-    ];
+    const agent = requireAgent(config.worker.agent);
     const brief = renderBrief(task, branch, deps.card ?? readWorkerCard());
-    const r = await runClaude(bin, args, wt, childEnv(env), brief, config.worker.timeoutMinutes * 60_000);
+    const cmd = agent.buildCommand({ role: 'worker', brief, model: config.models.worker, permissionMode: config.worker.permissionMode, env });
+    const bin = cmd.bin;
+    const r = await runClaude(bin, cmd.args, wt, childEnv(env, { allowRoot: config.worker.allowRoot }), cmd.input, config.worker.timeoutMinutes * 60_000);
     if (r.error) return notStarted(`could not run ${bin}: ${r.error.message}`);
-    deps.onCost?.(CLAUDE_RUN_CONFIG.roles.worker, task.id.slice(0, W.idLength), parseClaudeResult(r.stdout).costUsd);
+    const parsed = agent.parseResult(r.stdout);
+    deps.onCost?.(CLAUDE_RUN_CONFIG.roles.worker, task.id.slice(0, W.idLength), parsed.costUsd);
 
     const fail = async (why: string): Promise<WorkerResult> => {
       const count = failures + 1;
@@ -217,7 +212,8 @@ async function attempt(task: Task, claimId: string, deps: WorkerDeps): Promise<W
     };
 
     if (r.timedOut) return fail(`timed out after ${config.worker.timeoutMinutes} minutes`);
-    if (r.status !== 0) return fail(`claude exited ${r.status}: ${r.tail.slice(-W.noteTailChars).trim()}`);
+    if (parsed.error !== undefined) return fail(`${agent.name} run failed: ${parsed.error}`);
+    if (r.status !== 0) return fail(`${agent.name} exited ${r.status}: ${r.tail.slice(-W.noteTailChars).trim()}`);
 
     // Verify from git, never from what the model said.
     const head = git.run(repo.path, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);

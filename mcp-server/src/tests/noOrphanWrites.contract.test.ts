@@ -71,6 +71,7 @@ import {
   RELIABLE_THREADING_CONFIG,
 } from '../config/reliableThreadingConfig.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const ON_TOPIC_COS = 0.9; // clears the live inference threshold
 const OFF_TOPIC_COS = 0.2; // the cosine family the retired A4 gate used to REFUSE
@@ -82,7 +83,7 @@ const projectIds: string[] = [];
 /** Full public path: validate THEN routeExecutor, scoped to a connection. */
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
@@ -104,7 +105,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `p1no-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 

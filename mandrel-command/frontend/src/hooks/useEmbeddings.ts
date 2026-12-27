@@ -1,5 +1,6 @@
+import { queryKeys } from '../lib/queryKeys';
 import { useQuery, type UseQueryOptions } from '@tanstack/react-query';
-import embeddingsClient from '../api/embeddingsClient';
+import { api } from '../api';
 import type {
   EmbeddingClusterResult,
   EmbeddingDataset,
@@ -11,25 +12,7 @@ import type {
   EmbeddingUsagePatterns,
 } from '../api/generated';
 
-const embeddingsQueryKeys = {
-  all: ['embeddings'] as const,
-  datasets: (projectId?: string) => [...embeddingsQueryKeys.all, 'datasets', projectId ?? 'none'] as const,
-  similarity: (datasetId: string | undefined, rows: number, cols: number, projectId?: string) =>
-    [...embeddingsQueryKeys.all, 'similarity', projectId ?? 'none', datasetId ?? 'none', rows, cols] as const,
-  projection: (
-    datasetId: string | undefined,
-    algorithm: string,
-    sampleSize: number,
-    projectId?: string
-  ) => [...embeddingsQueryKeys.all, 'projection', projectId ?? 'none', datasetId ?? 'none', algorithm, sampleSize] as const,
-  clusters: (datasetId: string | undefined, clusterCount: number, projectId?: string) =>
-    [...embeddingsQueryKeys.all, 'clusters', projectId ?? 'none', datasetId ?? 'none', clusterCount] as const,
-  metrics: (datasetId: string | undefined, projectId?: string) =>
-    [...embeddingsQueryKeys.all, 'metrics', projectId ?? 'none', datasetId ?? 'none'] as const,
-  relationships: (projectId?: string) => [...embeddingsQueryKeys.all, 'relationships', projectId ?? 'none'] as const,
-  knowledge: (projectId?: string) => [...embeddingsQueryKeys.all, 'knowledge', projectId ?? 'none'] as const,
-  usage: (projectId?: string) => [...embeddingsQueryKeys.all, 'usage', projectId ?? 'none'] as const,
-};
+const embeddingsQueryKeys = queryKeys.embeddings;
 
 type QueryOptions<T> = Partial<UseQueryOptions<T>>;
 
@@ -41,7 +24,7 @@ export const useEmbeddingDatasets = (
 
   return useQuery({
     queryKey: embeddingsQueryKeys.datasets(projectId),
-    queryFn: () => embeddingsClient.getDatasets(projectId),
+    queryFn: () => api.embedding.list(projectId),
     enabled: Boolean(projectId) && (enabled ?? true),
     staleTime: 5 * 60 * 1000,
     ...rest,
@@ -69,7 +52,7 @@ export const useSimilarityMatrixQuery = (
       if (!projectId) {
         throw new Error('Project context is required for similarity matrix queries.');
       }
-      return embeddingsClient.getSimilarityMatrix(datasetId, rows, cols, projectId);
+      return api.embedding.similarity(datasetId, rows, cols, projectId);
     },
     enabled: Boolean(datasetId && projectId) && (enabled ?? true),
     ...rest,
@@ -97,7 +80,7 @@ export const useEmbeddingProjectionQuery = (
       if (!projectId) {
         throw new Error('Project context is required for embedding projection.');
       }
-      return embeddingsClient.getProjection(datasetId, algorithm, sampleSize, projectId);
+      return api.embedding.projection(datasetId, algorithm, sampleSize, projectId);
     },
     enabled: Boolean(datasetId && projectId) && (enabled ?? true),
     ...rest,
@@ -120,7 +103,7 @@ export const useEmbeddingClustersQuery = (
       if (!projectId) {
         throw new Error('Project context is required for embedding clusters.');
       }
-      return embeddingsClient.getClusters(datasetId, clusterCount, projectId);
+      return api.embedding.cluster(datasetId, clusterCount, projectId);
     },
     enabled: Boolean(datasetId && projectId) && (enabled ?? true),
     ...rest,
@@ -143,7 +126,7 @@ export const useEmbeddingMetricsQuery = (
       if (!projectId) {
         throw new Error('Project context is required for embedding metrics.');
       }
-      return embeddingsClient.getQualityMetrics(datasetId, projectId);
+      return api.embedding.metrics(datasetId, projectId);
     },
     enabled: Boolean(datasetId && projectId) && (enabled ?? true),
     ...rest,
@@ -162,7 +145,7 @@ export const useEmbeddingRelationshipsQuery = (
       if (!projectId) {
         throw new Error('Project context is required for relationship analytics.');
       }
-      return embeddingsClient.getProjectRelationships(projectId);
+      return api.embedding.relationships(projectId);
     },
     enabled: Boolean(projectId) && (enabled ?? true),
     staleTime: 5 * 60 * 1000,
@@ -182,7 +165,7 @@ export const useEmbeddingKnowledgeGapsQuery = (
       if (!projectId) {
         throw new Error('Project context is required for knowledge gap analytics.');
       }
-      return embeddingsClient.getKnowledgeGaps(projectId);
+      return api.embedding.knowledgeGaps(projectId);
     },
     enabled: Boolean(projectId) && (enabled ?? true),
     staleTime: 5 * 60 * 1000,
@@ -202,7 +185,7 @@ export const useEmbeddingUsagePatternsQuery = (
       if (!projectId) {
         throw new Error('Project context is required for usage analytics.');
       }
-      return embeddingsClient.getUsagePatterns(projectId);
+      return api.embedding.usage(projectId);
     },
     enabled: Boolean(projectId) && (enabled ?? true),
     staleTime: 5 * 60 * 1000,

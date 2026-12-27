@@ -28,6 +28,7 @@
 
 import { describe, test, expect } from 'vitest';
 import { z } from 'zod';
+import { kindOf, unwrapZodType } from '../utils/zodIntrospect.js';
 import { GATEWAY_ORDER } from '../config/gatewayConfig.js';
 import { resolveGatewayAction, actionsForGateway } from '../config/gatewayResolver.js';
 import {
@@ -38,33 +39,15 @@ import {
 
 /* ───────────────────────── schema introspection (mirrors the product's own unwrap) ───────────────────────── */
 
-const WRAPPERS = new Set([
-  'ZodOptional',
-  'ZodNullable',
-  'ZodDefault',
-  'ZodEffects',
-  'ZodBranded',
-  'ZodCatch',
-  'ZodReadonly',
-]);
-
-function unwrap(s: any): any {
-  for (let i = 0; i < 20; i++) {
-    const t = s?._def?.typeName;
-    if (!t || !WRAPPERS.has(t)) break;
-    const next = t === 'ZodEffects' ? s._def.schema : s._def.innerType;
-    if (!next) break;
-    s = next;
-  }
-  return s;
-}
+// The product's own unwrap (utils/zodIntrospect.ts) — this test mirrors it by construction.
+const unwrap = unwrapZodType;
 
 /** The declared param shape for a flat opId, or null if it is not an object schema. */
 function shapeOf(opId: string): Record<string, any> | null {
   const schema: any = (validationSchemas as any)[opId];
   if (!schema) return null;
   const obj = unwrap(schema);
-  if (obj?._def?.typeName !== 'ZodObject' || !obj.shape) return null;
+  if (kindOf(obj) !== 'object' || !obj.shape) return null;
   return obj.shape;
 }
 
@@ -87,12 +70,12 @@ function gatewayOps(): Array<{ gateway: string; action: string; opId: string }> 
  * gets WRONG (JS truthiness makes the non-empty string "false" → true), so it is a real guard.
  */
 const COERCIBLE: Record<string, { sent: string; expected: unknown }> = {
-  ZodNumber: { sent: '7', expected: 7 },
-  ZodBoolean: { sent: 'false', expected: false },
-  ZodArray: { sent: '["alpha","beta"]', expected: ['alpha', 'beta'] },
-  ZodTuple: { sent: '["alpha","beta"]', expected: ['alpha', 'beta'] },
-  ZodRecord: { sent: '{"k":"v"}', expected: { k: 'v' } },
-  ZodObject: { sent: '{"k":"v"}', expected: { k: 'v' } },
+  number: { sent: '7', expected: 7 },
+  boolean: { sent: 'false', expected: false },
+  array: { sent: '["alpha","beta"]', expected: ['alpha', 'beta'] },
+  tuple: { sent: '["alpha","beta"]', expected: ['alpha', 'beta'] },
+  record: { sent: '{"k":"v"}', expected: { k: 'v' } },
+  object: { sent: '{"k":"v"}', expected: { k: 'v' } },
 };
 
 /* ───────────────────────── 1. the fail-closed surface sweep ───────────────────────── */
@@ -112,7 +95,7 @@ describe('schema-driven coercion covers the WHOLE gateway surface (registry-driv
       if (!shape) continue;
 
       for (const [name, declared] of Object.entries<any>(shape)) {
-        const typeName = unwrap(declared)?._def?.typeName;
+        const typeName = kindOf(unwrap(declared)) as string;
         const probe = COERCIBLE[typeName];
         if (!probe) continue; // strings/enums/unions are intentionally NOT coerced
 
@@ -146,10 +129,10 @@ describe('schema-driven coercion covers the WHOLE gateway surface (registry-driv
   // zero assertions and report GREEN. These turn that into a loud RED.
 
   test('the sweep is not vacuous — it exercised every coercible category', () => {
-    expect(covered.ZodNumber ?? 0).toBeGreaterThan(0);
-    expect(covered.ZodBoolean ?? 0).toBeGreaterThan(0);
-    expect(covered.ZodArray ?? 0).toBeGreaterThan(0);
-    expect(covered.ZodRecord ?? 0).toBeGreaterThan(0);
+    expect(covered.number ?? 0).toBeGreaterThan(0);
+    expect(covered.boolean ?? 0).toBeGreaterThan(0);
+    expect(covered.array ?? 0).toBeGreaterThan(0);
+    expect(covered.record ?? 0).toBeGreaterThan(0);
 
     // Measured on the surface as built (18 array / 15 number / 10 record / 8 boolean).
     // A floor, not an equality — new params must not require editing this test.
@@ -162,10 +145,10 @@ describe('schema-driven coercion covers the WHOLE gateway surface (registry-driv
     // The task's explicit ask: per gateway, at least one strictly-typed optional param, and
     // BOTH a numeric and an array case. Asserted from the registry rather than a hand-list.
     const withArray = Object.entries(perGateway)
-      .filter(([, types]) => types.has('ZodArray'))
+      .filter(([, types]) => types.has('array'))
       .map(([gw]) => gw);
     const withNumber = Object.entries(perGateway)
-      .filter(([, types]) => types.has('ZodNumber'))
+      .filter(([, types]) => types.has('number'))
       .map(([gw]) => gw);
 
     expect(withArray).toEqual(

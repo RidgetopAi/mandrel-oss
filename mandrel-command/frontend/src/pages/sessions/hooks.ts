@@ -2,12 +2,13 @@
  * Sessions data hooks — every read/write rides the UNIFIED client (`api.<domain>.*`)
  * through react-query, mirroring the Dashboard reference. NO axios/generated clients
  * here. The list feeds the accordion; the detail lazy-loads when a stream expands;
- * the projects list feeds the filter; the mutation edits a session's metadata.
+ * the projects list feeds the filter.
  */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { queryKeys } from '../../lib/queryKeys';
+import { useQuery } from '@tanstack/react-query';
 import type { AxiosRequestConfig } from 'axios';
 import { api } from '../../api';
-import type { Session, SessionDetail, UpdateSessionRequest } from '../../types/session';
+import type { Session, SessionDetail, LoopActivity } from '../../types/session';
 import { SESSIONS_CONFIG } from './config';
 
 /**
@@ -30,11 +31,30 @@ export interface SessionListRow {
   status?: string;
   /** Who ran the session (attribution). Null for unstamped / pre-actor sessions. */
   actor?: string | null;
+  /** The actor as the client declared it (original case) — link-building only; identity is `actor`. */
+  actor_declared?: string | null;
   started_at?: string;
   created_at?: string;
   ended_at?: string | null;
   last_activity_at?: string;
   last_context_at?: string;
+  /**
+   * Owner proof-of-life (session heartbeat); null/absent = never
+   * heartbeated. NOT content activity.
+   */
+  last_heartbeat_at?: string | null;
+  /** Latest EXPLICIT heartbeat call only; LOST is derived from this, never from presence beats. */
+  last_explicit_heartbeat_at?: string | null;
+  /**
+   * The backend's ONE liveness derivation (config/sessionLiveness.ts). Absent on an older
+   * backend — the client then falls back to the legacy activity rule.
+   */
+  liveness?: 'live' | 'quiet' | 'lost' | 'dormant' | 'ended';
+  /**
+   * WHY the row exists (migration 068/117). `connect` = minted when a client CONNECTED (MCP
+   * initialize with X-Actor-ID). Null/absent = not recorded.
+   */
+  creation_reason?: 'explicit' | 'automatic-write' | 'reconnect' | 'connect' | null;
   /**
    * pg NUMERIC/BIGINT come back as strings — parse at the callsite.
    * Tokens are the ONE metric with no child table: they cannot be recomputed, so this is
@@ -58,6 +78,14 @@ export interface SessionListRow {
   decisions_created?: number;
   decision_count?: number;
   files_modified_count?: number;
+  /** Newest loop-written handoff/event on this session (null: none recorded). */
+  latest_activity?: LoopActivity | null;
+  /** Newest loop event that names a punch (task) — the card's punch id8 + title. */
+  punch_activity?: LoopActivity | null;
+  /** Newest event whose link points BACK ("← assigned by X" / "← received from X"). */
+  inbound_link_activity?: LoopActivity | null;
+  /** Newest event whose link points FORWARD ("→ handed to Y"). */
+  outbound_link_activity?: LoopActivity | null;
 }
 
 /**
@@ -94,7 +122,7 @@ export function useSessions(args: {
 }) {
   const { projectId, scope, enabled, actor } = args;
   return useQuery<SessionListRow[]>({
-    queryKey: ['sessions', 'list', SESSIONS_CONFIG.listLimit, projectId ?? null, actor ?? null],
+    queryKey: queryKeys.sessions.list(SESSIONS_CONFIG.listLimit, projectId ?? null, actor ?? null),
     enabled,
     queryFn: async () => {
       const rows = (await api.sessions.list(
@@ -108,80 +136,21 @@ export function useSessions(args: {
       return rows as unknown as SessionListRow[];
     },
     staleTime: SESSIONS_CONFIG.staleTimeMs,
+    // Live presence no longer rides SSE (mig 123: bookkeeping writes don't NOTIFY): poll while
+    // mounted + visible. Unmount drops the observer, which stops the timer.
+    refetchInterval: SESSIONS_CONFIG.livePollMs,
+    refetchIntervalInBackground: false,
   });
 }
 
 /** GET /api/sessions/:id — full session detail, lazy (only when a stream expands). */
 export function useSessionDetail(id: string | null, enabled: boolean) {
   return useQuery<SessionDetail>({
-    queryKey: ['sessions', 'detail', id],
+    queryKey: queryKeys.sessions.detail(id),
     queryFn: () => api.sessions.get(id as string),
     enabled: Boolean(id) && enabled,
     staleTime: SESSIONS_CONFIG.staleTimeMs,
-  });
-}
-
-
-
-/** PUT /api/sessions/:id — edit title/description/goal/tags, then refresh the list. */
-export function useUpdateSession() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, updates }: { id: string; updates: UpdateSessionRequest }) =>
-      api.sessions.update(id, updates),
-    onSuccess: (_data, { id }) => {
-      qc.invalidateQueries({ queryKey: ['sessions', 'list'] });
-      qc.invalidateQueries({ queryKey: ['sessions', 'detail', id] });
-    },
-  });
-}
-
-/**
- * The metadata a human can attach when manually starting a session. Every field is
- * optional — a bare start lets the backend auto-detect the project and stamp the
- * actor from the authenticated principal (see mcp-server startSession handler). This
- * is intentionally the MINIMAL manual-control surface (title + project); the richer
- * start form (AI model, goal, tags) is deferred to the Sessions IA redesign.
- */
-export interface StartSessionInput {
-  projectId?: string;
-  title?: string;
-}
-
-/**
- * POST /api/v2/sessions/start — the manual "New session" control.
- * Wires the previously-orphaned `api.sessions.start` lifecycle method to a real call
- * site, then refreshes the list + the current-session read so the new session shows
- * up immediately.
- */
-export function useStartSession() {
-  const qc = useQueryClient();
-  return useMutation({
-    // A WRITE. `scope` is NOT optional decoration: a write carries no query param and the
-    // backend's write precedence is HEADER > body, so an unscoped start is filed against
-    // the ambient DEFAULT project rather than the one chosen here (an earlier epic §A1).
-    mutationFn: ({ input, scope }: { input?: StartSessionInput; scope: AxiosRequestConfig }) =>
-      api.sessions.start(input, scope),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['sessions', 'list'] });
-      qc.invalidateQueries({ queryKey: ['sessions', 'current'] });
-    },
-  });
-}
-
-/**
- * POST /api/v2/sessions/:id/end — the manual "End session" control.
- * Wires the previously-orphaned `api.sessions.end` lifecycle method to a real call
- * site so a human can close a sitting (agent/human sessions otherwise hold ONE
- * session until explicitly ended). Refreshes the list + this session's detail.
- */
-export function useEndSession() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => api.sessions.end(id),
-    onSuccess: (_data, id) => {
-      qc.invalidateQueries({ queryKey: ['sessions', 'list'] });
-      qc.invalidateQueries({ queryKey: ['sessions', 'detail', id] });
-    },
+    refetchInterval: SESSIONS_CONFIG.livePollMs,
+    refetchIntervalInBackground: false,
   });
 }

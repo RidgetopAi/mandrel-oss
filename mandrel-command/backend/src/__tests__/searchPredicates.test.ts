@@ -11,10 +11,12 @@
 import {
   buildSearchPredicate,
   isFullUuid,
+  normalizeShortId,
   looksLikeId,
   isAmbiguousIdPrefix,
   capLimitForQuery,
 } from '../utils/searchPredicates';
+import { SHORT_ID_MIN_LENGTH } from '@mandrel/contracts';
 import { searchConfig } from '../config/search';
 
 const FULL_UUID = '0f39f00d-db79-4f82-b065-4426427640e7';
@@ -28,11 +30,24 @@ describe('searchPredicates — classifiers', () => {
     expect(isFullUuid('not-a-uuid')).toBe(false);
   });
 
+  it('isFullUuid is anchored at both ends and trims surrounding whitespace', () => {
+    expect(isFullUuid(`${FULL_UUID}0`)).toBe(false); // end anchor
+    expect(isFullUuid(`0${FULL_UUID}`)).toBe(false); // start anchor
+    expect(isFullUuid(`  ${FULL_UUID} \n`)).toBe(true); // the wrapper trims
+  });
+
+  it('normalizeShortId trims, strips dashes and lower-cases', () => {
+    expect(normalizeShortId(' 0F39F00D-DB79 \n')).toBe('0f39f00ddb79');
+  });
+
   it('treats a long-enough hex prefix as an id (config: idPrefixMinLength)', () => {
-    expect(searchConfig.idPrefixMinLength).toBe(6);
-    expect(looksLikeId(HEX_PREFIX)).toBe(true); // 8 chars >= 6
-    expect(looksLikeId('0f39f0')).toBe(true); // exactly 6
-    expect(looksLikeId('0f39')).toBe(false); // 4 < 6 → plain text
+    expect(searchConfig.idPrefixMinLength).toBe(8);
+    expect(searchConfig.idPrefixMinLength).toBe(SHORT_ID_MIN_LENGTH);
+    expect(looksLikeId(HEX_PREFIX)).toBe(true); // 8 chars >= 8
+    expect(looksLikeId('0f39f00')).toBe(false); // 7 < 8 → plain text
+    expect(looksLikeId('0f39f0')).toBe(false); // 6 < 8 → plain text
+    expect(looksLikeId('0f39')).toBe(false); // 4 < 8 → plain text
+    expect(looksLikeId('facade')).toBe(false); // all-hex word is plain text
     expect(looksLikeId(FULL_UUID)).toBe(true);
     expect(looksLikeId('bucket')).toBe(false); // 'bucket' has non-hex chars
   });
@@ -48,6 +63,7 @@ describe('searchPredicates — classifiers', () => {
     expect(capLimitForQuery(HEX_PREFIX, 5)).toBe(5); // smaller request honored
     expect(capLimitForQuery(FULL_UUID, 1000)).toBe(1000); // exact id not capped
     expect(capLimitForQuery('bucket', 1000)).toBe(1000); // plain text not capped
+    expect(capLimitForQuery('facade', 1000)).toBe(1000); // all-hex word not capped
     expect(capLimitForQuery(undefined, 1000)).toBe(1000);
   });
 });

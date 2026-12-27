@@ -14,10 +14,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
+import { nodeModulesBin } from './helpers/nodeModulesPath.js';
 import type { BeliefCostConfig } from '../config/beliefCostConfig.js';
 
 const MCP_DIR = resolve(__dirname, '..', '..');
 const SCRIPT = resolve(MCP_DIR, '..', 'scripts', 'belief-cost.sh');
+// Under mcp-server/ so the compiled JS resolves its dependencies by walking up (they are hoisted to the repo root).
 const CACHE = join(MCP_DIR, 'node_modules', '.cache');
 
 let outDir = '';
@@ -26,7 +28,7 @@ beforeAll(() => {
   mkdirSync(CACHE, { recursive: true });
   outDir = mkdtempSync(join(CACHE, 'belief-cost-build-'));
   execFileSync(
-    join(MCP_DIR, 'node_modules', '.bin', 'tsc'),
+    nodeModulesBin('tsc'),
     ['-p', 'tsconfig.build.json', '--outDir', outDir, '--incremental', 'false'],
     { cwd: MCP_DIR, stdio: 'pipe' }
   );
@@ -58,7 +60,7 @@ describe('cost rollup ships as plain JavaScript', () => {
   it('the Dockerfile compiles dist/ and copies it into the runtime image', () => {
     const df = readFileSync(join(MCP_DIR, 'Dockerfile'), 'utf8');
     expect(df).toMatch(/RUN npx tsc -p tsconfig\.build\.json/);
-    expect(df).toMatch(/COPY --from=builder \/app\/dist \.\/dist/);
+    expect(df).toMatch(/COPY --from=builder \/app\/mcp-server\/dist \.\/mcp-server\/dist/);
   });
 });
 

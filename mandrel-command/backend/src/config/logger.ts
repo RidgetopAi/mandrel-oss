@@ -3,8 +3,9 @@ import DailyRotateFile from 'winston-daily-rotate-file';
 import path from 'path';
 
 // Log directory is env-overridable (LOG_DIR). Default keeps prior behavior for
-// local/dev; the container sets LOG_DIR=/app/logs (a writable, mounted volume)
-// to avoid resolving to '/logs' which the non-root container user can't create.
+// local/dev; the image build file (mandrel-command/backend/Dockerfile, runner-stage ENV)
+// sets LOG_DIR=/app/logs (the mounted log volume), so no compose file has to. Without it
+// the default resolves relative to the compiled tree, outside any volume.
 const logsDir = process.env.LOG_DIR || path.join(__dirname, '../../../logs');
 
 /**

@@ -15,7 +15,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const modDir = resolve(here, 'sessions');
 
 const pageSrc = readFileSync(resolve(here, 'Sessions.tsx'), 'utf8');
-const partFiles = readdirSync(modDir).filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.css'));
+const partFiles = readdirSync(modDir).filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f));
 const partSrcs = partFiles.map((f) => ({ f, src: readFileSync(resolve(modDir, f), 'utf8') }));
 const allTsSrcs = [{ f: 'Sessions.tsx', src: pageSrc }, ...partSrcs];
 

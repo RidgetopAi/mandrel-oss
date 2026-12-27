@@ -27,8 +27,12 @@
  * it was before this change.
  */
 
-import type { Pool } from 'pg';
+import type { Queryable as QueryOnly } from '../infra/db/unitOfWork.js';
 import { db } from '../config/database.js';
+import { readIdsByPrefix, readIdExists, readCrossProjectRows } from '../repos/entityIdRepo.js';
+import { clipTitle } from './titleClip.js';
+import { opCall } from '../services/callerOpCall.js';
+import { SHORT_ID_MIN_LENGTH, isFullUuid, normalizeShortId, shortIdShapeRejection } from '@mandrel/contracts';
 import {
   SEARCH_ID_PREFIX_MIN_LENGTH,
   SEARCH_ID_MAX_CANDIDATES,
@@ -45,16 +49,10 @@ import {
  * tool reference uses. Shorter prefixes (which WOULD collide) are rejected at the zod
  * layer, never reaching the resolver.
  */
-export const MIN_SHORT_ID_LENGTH = 8;
+export const MIN_SHORT_ID_LENGTH = SHORT_ID_MIN_LENGTH;
 
-/** Full canonical UUID (8-4-4-4-12 hex). */
-const FULL_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** True when the value is a syntactically complete canonical UUID. */
-export function isFullUuid(value: string): boolean {
-  return FULL_UUID_RE.test(value);
-}
+// The full-UUID test and the short-id normalisation are declared once, in @mandrel/contracts.
+export { isFullUuid, normalizeShortId };
 
 /**
  * True when the value is acceptable as an id field: a full UUID OR an 8+-hex short id
@@ -64,23 +62,7 @@ export function isFullUuid(value: string): boolean {
  */
 export function isUuidOrShortId(value: string): boolean {
   if (typeof value !== 'string') return false;
-  if (isFullUuid(value)) return true;
-  // Strip hyphens for the length/hex check so an earlier change and `13-1e-f0-54...` both pass,
-  // but reject anything containing a non-hex char.
-  const hexOnly = value.replace(/-/g, '');
-  return hexOnly.length >= MIN_SHORT_ID_LENGTH && /^[0-9a-f]+$/i.test(hexOnly);
-}
-
-/**
- * Normalize a short id for the prefix match: lower-case, strip hyphens.
- *
- * EXPORTED so the SEARCH id-prefix predicate reuses the SAME
- * normalization the resolver uses (no second, drifting copy). A user
- * pasting a dashed partial (`0f39f00d-db79`) and a bare hex prefix (`0f39f00ddb79`)
- * must normalize identically on BOTH the resolve path and the search path.
- */
-export function normalizeShortId(value: string): string {
-  return value.replace(/-/g, '').toLowerCase();
+  return shortIdShapeRejection(value, MIN_SHORT_ID_LENGTH) === null;
 }
 
 /** A candidate row surfaced when a short-id prefix is ambiguous. */
@@ -157,7 +139,7 @@ const ENTITY_CONFIG: Record<ResolvableEntity, EntityConfig> = {
     // ambiguity candidate is still human-pickable.
     labelColumns: ['context_type', 'content'],
     label: (r) =>
-      `${r.context_type}: "${String(r.content ?? '').replace(/\s+/g, ' ').slice(0, 60)}…"`,
+      `${r.context_type}: "${clipTitle(String(r.content ?? ''))}"`,
   },
 };
 
@@ -180,7 +162,7 @@ export async function resolveEntityId(
   entity: ResolvableEntity,
   rawId: string,
   projectId?: string,
-  pool: Pool = db,
+  pool: QueryOnly = db,
 ): Promise<string> {
   // Full UUID: canonical form, pass straight through (back-compat).
   if (isFullUuid(rawId)) return rawId;
@@ -215,17 +197,7 @@ export async function resolveEntityId(
   // Parameterized prefix match. $1 is BOUND (never concatenated). LIKE '<prefix>%' on the
   // text form of the uuid. Scope to project when given. Cap the result set so an absurd
   // prefix can't pull unbounded rows; >1 already means ambiguous.
-  const params: any[] = [shortId];
-  let sql =
-    `SELECT id::text AS id, ${cfg.labelColumns.join(', ')} ` +
-    `FROM ${cfg.table} WHERE id::text LIKE $1 || '%'`;
-  if (projectId) {
-    params.push(projectId);
-    sql += ` AND project_id = $${params.length}`;
-  }
-  sql += ` LIMIT 25`;
-
-  const result = await pool.query(sql, params);
+  const result = await readIdsByPrefix(pool, cfg.table, cfg.labelColumns, shortId, projectId);
 
   if (result.rows.length === 0) {
     throw new IdNotFoundError(rawId);
@@ -280,7 +252,7 @@ export async function resolveMintEndpoint(
   entity: ResolvableEntity,
   rawId: string,
   projectId?: string,
-  pool: Pool = db,
+  pool: QueryOnly = db,
 ): Promise<string> {
   if (!isFullUuid(rawId)) {
     // Short id: resolveEntityId already does existence + project scoping + the
@@ -292,13 +264,7 @@ export async function resolveMintEndpoint(
   // the project when one is supplied. $1/$2 are BOUND (never concatenated); `entity` selects
   // a fixed table name from ENTITY_CONFIG and is never user input.
   const cfg = ENTITY_CONFIG[entity];
-  const params: any[] = [rawId];
-  let sql = `SELECT id::text AS id FROM ${cfg.table} WHERE id = $1`;
-  if (projectId) {
-    params.push(projectId);
-    sql += ` AND project_id = $${params.length}`;
-  }
-  const result = await pool.query(sql, params);
+  const result = await readIdExists(pool, cfg.table, rawId, projectId);
 
   if (result.rows.length === 0) {
     // Same error the short-id miss throws — a caller cannot tell (or need to tell) which
@@ -339,21 +305,16 @@ export interface CrossProjectHit {
 export async function probeCrossProject(
   entity: ResolvableEntity,
   rawId: string,
-  pool: Pool = db,
+  pool: QueryOnly = db,
 ): Promise<CrossProjectHit[]> {
   try {
     if (!isFullUuid(rawId) && !isUuidOrShortId(rawId)) return [];
     const cfg = ENTITY_CONFIG[entity];
     // `entity` selects a fixed table name from ENTITY_CONFIG and is never user input; $1 is
     // BOUND. LEFT JOIN so a row whose project is missing still reports its id.
-    const where = isFullUuid(rawId) ? `e.id = $1` : `e.id::text LIKE $1 || '%'`;
-    const param = isFullUuid(rawId) ? rawId.toLowerCase() : normalizeShortId(rawId);
-    const result = await pool.query(
-      `SELECT e.id::text AS id, e.project_id::text AS project_id, p.name AS project_name
-         FROM ${cfg.table} e LEFT JOIN projects p ON p.id = e.project_id
-        WHERE ${where} LIMIT 25`,
-      [param],
-    );
+    const full = isFullUuid(rawId);
+    const param = full ? rawId.toLowerCase() : normalizeShortId(rawId);
+    const result = await readCrossProjectRows(pool, cfg.table, full ? 'exact' : 'prefix', param);
     return result.rows.map((r) => ({
       id: r.id,
       projectId: r.project_id,
@@ -365,8 +326,7 @@ export async function probeCrossProject(
 }
 
 /**
- * Render an AmbiguousIdError into an actionable, user-facing message: the candidate FULL
- * ids + labels, and an instruction to re-call with the full id. Safe (no SQL/paths).
+ * Render an AmbiguousIdError into an actionable message: candidate FULL ids + labels, re-call with the full id.
  */
 export function ambiguousIdMessage(err: AmbiguousIdError, toolName: string): string {
   const list = err.candidates
@@ -375,7 +335,7 @@ export function ambiguousIdMessage(err: AmbiguousIdError, toolName: string): str
   return (
     `❌ Ambiguous short id: "${err.shortId}" matches ${err.candidates.length} records.\n\n` +
     `${list}\n\n` +
-    `💡 Re-run ${toolName} with the FULL id of the one you mean (copy it from the list above).`
+    `💡 Re-run ${opCall(toolName)} with the FULL id of the one you mean (copy it from the list above).`
   );
 }
 
@@ -414,9 +374,9 @@ export function idErrorResponse(
     const text = err.reason
       ? `❌ Invalid ${entity} id: ${rawId}\n\n` +
         `   ${err.reason}\n\n` +
-        `💡 Use ${findTool} to find the ${entity} and copy its full 🆔 ID.`
+        `💡 Use ${opCall(findTool)} to find the ${entity} and copy its full 🆔 ID.`
       : `❌ ${cap} not found: ${rawId}\n\n` +
-        `💡 The id may be wrong. Use ${findTool} to find the ${entity} and copy its 🆔 ID.`;
+        `💡 The id may be wrong. Use ${opCall(findTool)} to find the ${entity} and copy its 🆔 ID.`;
     return {
       content: [{ type: 'text', text }],
       isError: true,
@@ -449,9 +409,6 @@ export function idErrorResponse(
  * plain ILIKE pattern with its own bound value.
  */
 
-/** A hex id-prefix the user typed: hex + optional dashes (a pasted partial UUID). */
-const HEX_PREFIX_RE = /^[0-9a-f-]+$/i;
-
 /**
  * Does this query look like an id-prefix lookup (full UUID, or a long-enough hex prefix)?
  * Length is measured on the DASH-STRIPPED hex so a dashed partial is judged by its real
@@ -459,9 +416,7 @@ const HEX_PREFIX_RE = /^[0-9a-f-]+$/i;
  */
 export function queryLooksLikeId(query: string): boolean {
   const q = query.trim();
-  if (isFullUuid(q)) return true;
-  if (!HEX_PREFIX_RE.test(q)) return false;
-  return normalizeShortId(q).length >= SEARCH_ID_PREFIX_MIN_LENGTH;
+  return shortIdShapeRejection(q, SEARCH_ID_PREFIX_MIN_LENGTH) === null;
 }
 
 /**
@@ -638,11 +593,7 @@ export function reservedArgPrefixMessage(
  */
 export function queryIsAmbiguousIdPrefix(query: string): boolean {
   const q = query.trim();
-  return (
-    !isFullUuid(q) &&
-    HEX_PREFIX_RE.test(q) &&
-    normalizeShortId(q).length >= SEARCH_ID_PREFIX_MIN_LENGTH
-  );
+  return !isFullUuid(q) && shortIdShapeRejection(q, SEARCH_ID_PREFIX_MIN_LENGTH) === null;
 }
 
 /**

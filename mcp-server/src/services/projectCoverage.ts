@@ -24,7 +24,9 @@
 
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import { listProjectRecordRows, readCoverageEdgeRows } from '../repos/projectCoverageRepo.js';
 import { hydrateNodes } from './recallThread.js';
+import { callerSurface } from './callerOpCall.js';
 import { trustForRecords, type RecordRef } from './trust.js';
 import {
   projectProjectCoverage,
@@ -68,12 +70,7 @@ const RECORD_SOURCES: ReadonlyArray<{
 async function listProjectRecords(projectId: string, pool: Pool): Promise<ProjectRecordRef[]> {
   const all: ProjectRecordRef[] = [];
   for (const src of RECORD_SOURCES) {
-    const { rows } = await pool.query(
-      `SELECT id::text AS id, ${src.recencyColumn} AS recency, session_id::text AS session_id
-         FROM ${src.table}
-        WHERE project_id = $1`,
-      [projectId]
-    );
+    const rows = await listProjectRecordRows(pool, src.table, src.recencyColumn, projectId);
     for (const r of rows) {
       all.push({
         id: r.id,
@@ -108,12 +105,7 @@ async function listProjectRecords(projectId: string, pool: Pool): Promise<Projec
  */
 async function readEdges(ids: string[], pool: Pool): Promise<CoverageEdge[]> {
   if (ids.length === 0) return [];
-  const { rows } = await pool.query(
-    `SELECT from_id::text AS from_id, to_id::text AS to_id, edge_type, provenance_class
-       FROM link_provenance
-      WHERE from_id = ANY($1::uuid[]) OR to_id = ANY($1::uuid[])`,
-    [ids]
-  );
+  const rows = await readCoverageEdgeRows(pool, ids);
   return rows.map((r) => ({
     from: r.from_id,
     to: r.to_id,
@@ -177,5 +169,6 @@ export async function buildProjectCoverage(
     pool
   );
 
-  return projectProjectCoverage(projectId, nodes, edges, { recordsInProject: listed.length }, cfg);
+  return projectProjectCoverage(projectId, nodes, edges, { recordsInProject: listed.length }, cfg,
+    undefined, undefined, undefined, callerSurface());
 }

@@ -15,9 +15,11 @@ import { AuthenticatedRequest } from '../types/auth';
 import { getRequestProjectId } from '../services/projectScopeResolver';
 import { TreeWalkerService, AnchorNotFoundError } from '../services/treewalker';
 import { TreeWalkerWhyService, WhyRecordNotFoundError } from '../services/treewalkerWhy';
-import { TreeWalkerTiersService } from '../services/treewalkerTiers';
+import { TreeWalkerTiersService, splitBranchIds } from '../services/treewalkerTiers';
+import { TREEWALKER_CONFIG } from '../config/treewalkerConfig';
 import { sendSuccess, sendError } from '../utils/apiResponse';
 import { db } from '../database/connection';
+import { findProjectName } from '../repos/projectNameRepo';
 import { logger } from '../config/logger';
 import { resolveListScope } from '../services/projectListScope';
 
@@ -26,8 +28,7 @@ export class TreeWalkerController {
   private static async resolveProjectName(projectId?: string): Promise<string | undefined> {
     if (!projectId) return undefined;
     try {
-      const r = await db.query('SELECT name FROM projects WHERE id = $1', [projectId]);
-      return r.rows.length ? (r.rows[0].name as string) : undefined;
+      return await findProjectName(db, projectId);
     } catch (error) {
       logger.warn('TreeWalker resolveProjectName failed', { error, projectId });
       return undefined;
@@ -70,13 +71,74 @@ export class TreeWalkerController {
    *  carries the honest drawer `total`/`cap`. */
   static async getBranches(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const idTokens = typeof req.query.ids === 'string' ? splitBranchIds(req.query.ids) : [];
+      if (idTokens.length > TREEWALKER_CONFIG.branchIdsMax) {
+        sendError(
+          res,
+          new Error(`ids names ${idTokens.length} branches; the maximum is ${TREEWALKER_CONFIG.branchIdsMax}`),
+          400,
+          `Too many branch ids (max ${TREEWALKER_CONFIG.branchIdsMax})`,
+        );
+        return;
+      }
       const scope = await resolveListScope(req);
       const raw = Number(req.query.sinceDays);
       const sinceDays = req.query.sinceDays === undefined ? undefined : raw;
-      sendSuccess(res, await TreeWalkerTiersService.getBranches(scope, undefined, undefined, sinceDays));
+      const filter = { q, ids: idTokens.length > 0 ? idTokens : undefined, userId: req.user?.id };
+      sendSuccess(res, await TreeWalkerTiersService.getBranches(scope, undefined, undefined, sinceDays, filter));
     } catch (error) {
       logger.error('TreeWalker getBranches error', { error });
       sendError(res, error, 500, 'Failed to read the branch list');
+    }
+  }
+
+  /** PUT /api/treewalker/branches/:spineId/pin — pin a top-level drawer for the caller.
+   *  Idempotent. 404 (one body) for anything that is not a drawer in the caller's scope;
+   *  409 past the cap the mcp-server `branch_pin` op enforces (MANDREL_TW_PINS_MAX). */
+  static async pinBranch(req: AuthenticatedRequest, res: Response): Promise<void> {
+    const spineId = req.params.spineId;
+    try {
+      if (!req.user) {
+        sendError(res, new Error('Authentication required'), 401, 'Authentication required');
+        return;
+      }
+      const scope = await resolveListScope(req);
+      const { outcome, max } = await TreeWalkerTiersService.pinBranch(req.user.id, req.user.username, spineId, scope);
+      if (outcome === 'not_found') {
+        sendError(res, new Error('Branch not found'), 404, 'Branch not found');
+        return;
+      }
+      if (outcome === 'limit') {
+        sendError(
+          res,
+          new Error(`pin limit reached (${max})`),
+          409,
+          `Pin limit reached (max ${max} per project)`,
+        );
+        return;
+      }
+      sendSuccess(res, { spineId, pinned: true });
+    } catch (error) {
+      logger.error('TreeWalker pinBranch error', { error, spineId });
+      sendError(res, error, 500, 'Failed to pin the branch');
+    }
+  }
+
+  /** DELETE /api/treewalker/branches/:spineId/pin — unpin for the caller. Idempotent. */
+  static async unpinBranch(req: AuthenticatedRequest, res: Response): Promise<void> {
+    const spineId = req.params.spineId;
+    try {
+      if (!req.user) {
+        sendError(res, new Error('Authentication required'), 401, 'Authentication required');
+        return;
+      }
+      const scope = await resolveListScope(req);
+      await TreeWalkerTiersService.unpinBranch(req.user.id, req.user.username, spineId, scope);
+      sendSuccess(res, { spineId, pinned: false });
+    } catch (error) {
+      logger.error('TreeWalker unpinBranch error', { error, spineId });
+      sendError(res, error, 500, 'Failed to unpin the branch');
     }
   }
 

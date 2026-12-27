@@ -7,11 +7,12 @@
 
 import { SessionLifecycleService } from './domain/lifecycle/index.js';
 import type { SessionCreationReason } from '../../config/sessionIdentityConfig.js';
+import type { CallContext } from '../../identity/callContext.js';
+import type { SessionStartDetails } from '../sessionStartUow.js';
 import { TokenTracker, OperationTracker } from './domain/tracking/index.js';
 import { SessionStatsService } from './domain/stats/index.js';
 import { SessionRepo, ActivityRepo, FileRepo } from './infra/db/index.js';
 import { ActiveSessionStore } from './state/index.js';
-import { GitFileSync } from './infra/git/index.js';
 import { noteSessionActivity } from './activityTouch.js';
 import type { SessionData, SessionStats, SessionActivity, SessionFile } from './types.js';
 
@@ -57,7 +58,9 @@ export class SessionTracker {
     sessionType?: 'mcp-server' | 'AI Model',
     connectionId?: string,
     actor?: string,
-    creationReason: SessionCreationReason = 'explicit'
+    creationReason: SessionCreationReason = 'explicit',
+    call?: CallContext,
+    endedPrior?: number
   ): Promise<string> {
     return SessionLifecycleService.startSession({
       projectId,
@@ -69,7 +72,9 @@ export class SessionTracker {
       sessionType,
       connectionId,
       actor,
-      creationReason
+      creationReason,
+      call,
+      endedPrior
     });
   }
 
@@ -88,6 +93,11 @@ export class SessionTracker {
     explicitSessionId?: string;
     /** W3: the reason to stamp if this call CREATES. Required — see the service. */
     creationReason: SessionCreationReason;
+    /** The caller's title/goal, written to the resolved or created row in the same write. */
+    details?: SessionStartDetails;
+    /** The call, and how many prior sessions it ended: with a call the start runs as one unit with an op_events row. */
+    call?: CallContext;
+    endedPrior?: number;
   }): Promise<string> {
     return SessionLifecycleService.ensureSessionForActor(options);
   }
@@ -95,8 +105,8 @@ export class SessionTracker {
   /**
    * End an active session and calculate final metrics
    */
-  static async endSession(sessionId: string): Promise<SessionData> {
-    return SessionLifecycleService.endSession(sessionId);
+  static async endSession(sessionId: string, call?: CallContext): Promise<SessionData> {
+    return SessionLifecycleService.endSession(sessionId, call);
   }
 
   /**
@@ -258,20 +268,6 @@ export class SessionTracker {
   }
 
   /**
-   * Record file modification
-   */
-  static async recordFileModification(
-    sessionId: string,
-    filePath: string,
-    linesAdded: number,
-    linesDeleted: number,
-    source: 'tool' | 'git' | 'manual' = 'tool'
-  ): Promise<void> {
-    await FileRepo.upsert(sessionId, filePath, linesAdded, linesDeleted, source);
-    await SessionRepo.updateFileMetrics(sessionId);
-  }
-
-  /**
    * Get session files
    */
   static async getSessionFiles(sessionId: string): Promise<SessionFile[]> {
@@ -286,14 +282,6 @@ export class SessionTracker {
     configName: string = 'default'
   ): Promise<number> {
     return SessionStatsService.calculateProductivityScore(sessionId, configName);
-  }
-
-  /**
-   * Resolve project for new session
-   */
-  static async resolveProjectForSession(sessionId: string = 'default-session'): Promise<string | null> {
-    const { resolveProjectForSession } = await import('./domain/lifecycle/projectResolution.js');
-    return resolveProjectForSession(sessionId);
   }
 
   /**
@@ -336,18 +324,6 @@ export class SessionTracker {
    */
   static async flushActivityToDatabase(): Promise<void> {
     await OperationTracker.flushToDatabase();
-  }
-
-  /**
-   * Sync file changes from git
-   */
-  static async syncFilesFromGit(sessionId: string): Promise<{
-    filesProcessed: number;
-    totalLinesAdded: number;
-    totalLinesDeleted: number;
-    error?: string;
-  }> {
-    return GitFileSync.syncFilesFromGit(sessionId);
   }
 
   /**

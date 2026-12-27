@@ -19,7 +19,7 @@ export type TaskEntity = (BaseEntity & {
     /**
      * Task type
      */
-    type: 'general' | 'feature' | 'bug' | 'refactor' | 'test' | 'docs' | 'devops';
+    type: 'general' | 'feature' | 'bug' | 'refactor' | 'test' | 'review' | 'docs' | 'devops';
     /**
      * Task status
      */

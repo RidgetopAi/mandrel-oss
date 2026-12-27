@@ -68,6 +68,14 @@ import type { Pool, PoolClient } from 'pg';
 import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { autoMintFromTags, autoMintFromTaskDependencies, type MintSkip } from './links.js';
+import {
+  fetchBackfillTasks,
+  countLinksByEdgeType,
+  countUndoableLinks,
+  deleteBackfillLinks,
+  undoStatementText,
+  withRolledBackTransaction,
+} from '../repos/taskEdgeBackfillRepo.js';
 import { TASK_EDGE_CREATED_BY } from '../config/tagEdgeConfig.js';
 
 /** The two provenance stamps this backfill writes — the undo keys on exactly these. */
@@ -127,51 +135,6 @@ export interface BackfillSummary {
   skips: Array<MintSkip & { taskId: string }>;
   /** Up to SAMPLE_SIZE example mints, for eyeballing before applying. */
   samples: BackfillSample[];
-}
-
-/**
- * Fetch the tasks in scope: those carrying tags and/or dependencies (anything else can mint
- * nothing, so processing it would be pure noise in the report).
- */
-async function fetchTasks(
-  pool: Pool | PoolClient,
-  opts: BackfillOptions
-): Promise<TaskRow[]> {
-  const params: any[] = [];
-  let sql = `SELECT id::text AS id, project_id::text AS project_id, tags, dependencies
-               FROM tasks
-              WHERE (tags IS NOT NULL AND array_length(tags, 1) > 0)
-                 OR (dependencies IS NOT NULL AND array_length(dependencies, 1) > 0)`;
-  if (opts.projectId) {
-    params.push(opts.projectId);
-    sql += ` AND project_id = $${params.length}`;
-  }
-  sql += ` ORDER BY created_at ASC`;
-  if (opts.limit && opts.limit > 0) {
-    params.push(opts.limit);
-    sql += ` LIMIT $${params.length}`;
-  }
-  const res = await pool.query(sql, params);
-  return res.rows;
-}
-
-/** Count edges by type for the given provenance stamps, within an optional project. */
-async function countByEdgeType(
-  pool: Pool | PoolClient,
-  createdBy: readonly string[],
-  projectId?: string
-): Promise<Record<string, number>> {
-  const params: any[] = [createdBy];
-  let sql = `SELECT edge_type, count(*)::int AS c FROM links WHERE created_by = ANY($1)`;
-  if (projectId) {
-    params.push(projectId);
-    sql += ` AND project_id = $${params.length}`;
-  }
-  sql += ` GROUP BY edge_type`;
-  const res = await pool.query(sql, params);
-  const out: Record<string, number> = {};
-  for (const r of res.rows) out[r.edge_type] = r.c;
-  return out;
 }
 
 /**
@@ -265,34 +228,24 @@ export async function runTaskEdgeBackfill(
   const dryRun = !opts.apply;
 
   if (dryRun) {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const tasks = await fetchTasks(client, opts);
+    return withRolledBackTransaction(pool, async (client: PoolClient) => {
+      const tasks = await fetchBackfillTasks(client, opts);
       const result = await runPasses(client, tasks);
       // Measure INSIDE the transaction — this is what WOULD exist after an apply.
-      const byEdgeType = await countByEdgeType(client, BACKFILL_CREATED_BY, opts.projectId);
+      const byEdgeType = await countLinksByEdgeType(client, BACKFILL_CREATED_BY, opts.projectId);
       return {
         dryRun: true,
         ...result,
         byEdgeType,
         trustBearingEdges: byEdgeType.decided_by ?? 0,
       };
-    } finally {
-      // ALWAYS roll back, including on an error path — a dry run must never leave a row.
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        /* the connection may already be unusable; releasing it discards the txn anyway */
-      }
-      client.release();
-    }
+    });
   }
 
-  const tasks = await fetchTasks(pool, opts);
+  const tasks = await fetchBackfillTasks(pool, opts);
   logger.info(`🔗 task-edge backfill: APPLYING across ${tasks.length} task(s)`);
   const result = await runPasses(pool, tasks);
-  const byEdgeType = await countByEdgeType(pool, BACKFILL_CREATED_BY, opts.projectId);
+  const byEdgeType = await countLinksByEdgeType(pool, BACKFILL_CREATED_BY, opts.projectId);
   return {
     dryRun: false,
     ...result,
@@ -312,19 +265,10 @@ export async function undoTaskEdgeBackfill(
   opts: { projectId?: string; apply?: boolean } = {},
   pool: Pool = db
 ): Promise<{ removed: number; dryRun: boolean }> {
-  const params: any[] = [BACKFILL_CREATED_BY];
-  let where = `created_by = ANY($1)`;
-  if (opts.projectId) {
-    params.push(opts.projectId);
-    where += ` AND project_id = $${params.length}`;
-  }
-
   if (!opts.apply) {
-    const res = await pool.query(`SELECT count(*)::int AS c FROM links WHERE ${where}`, params);
-    return { removed: res.rows[0].c, dryRun: true };
+    return { removed: await countUndoableLinks(pool, BACKFILL_CREATED_BY, opts.projectId), dryRun: true };
   }
-  const res = await pool.query(`DELETE FROM links WHERE ${where} RETURNING id`, params);
-  return { removed: res.rowCount ?? res.rows.length, dryRun: false };
+  return { removed: await deleteBackfillLinks(pool, BACKFILL_CREATED_BY, opts.projectId), dryRun: false };
 }
 
 /** Render a summary as the human report the operator reads before deciding to apply. */
@@ -357,7 +301,7 @@ export function formatSummary(s: BackfillSummary): string {
   lines.push('');
   lines.push(
     '   UNDO: one provenance-scoped statement — ' +
-      `DELETE FROM links WHERE created_by = ANY(ARRAY[${BACKFILL_CREATED_BY.map((c) => `'${c}'`).join(', ')}]);`
+      undoStatementText(BACKFILL_CREATED_BY)
   );
   return lines.join('\n');
 }

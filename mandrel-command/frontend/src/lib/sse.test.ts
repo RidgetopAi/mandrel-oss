@@ -2,6 +2,14 @@ import { QueryClient } from '@tanstack/react-query';
 import { startSse, sseReconnectConfig } from './sse';
 import { AidisDbEvent } from '../types/events';
 import { sseConfig } from '../config/sseConfig';
+import { allSseQueryRoots } from './sseQueryKeyRoots';
+
+// The reconnect cases below describe the UNCOVERED path (every root refetches at open), so the
+// covered list is pinned empty here; the covered path is tested in sseOpFrames.test.ts.
+vi.mock('../config/sseReplayCovered', async (importActual) => ({
+  ...(await importActual<typeof import('../config/sseReplayCovered')>()),
+  SSE_REPLAY_COVERED_ENTITIES: [],
+}));
 
 // Mock EventSource
 class MockEventSource {
@@ -231,7 +239,7 @@ describe('SSE Client', () => {
       mockEventSource.triggerMessage('tasks', taskEvent);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
 
     it('should dispatch custom event for task updates', async () => {
@@ -274,9 +282,27 @@ describe('SSE Client', () => {
 
       mockEventSource.triggerMessage('contexts', contextEvent);
 
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts', 'list'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts', 'stats'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['contexts'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
+    });
+
+    it('does NOT route the entity-less `system` connected frame into the invalidator', async () => {
+      const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+
+      await startConnected({ token: 'test-token', queryClient });
+
+      // Exactly what backend services/sse.ts writes on connect: no `entity`.
+      mockEventSource.triggerMessage('system', {
+        message: 'connected',
+        userId: 'u1',
+        timestamp: new Date().toISOString(),
+      });
+
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      const unknownEntityWarns = consoleWarnSpy.mock.calls.filter((c) =>
+        String(c[0]).includes('Unknown entity type for cache invalidation')
+      );
+      expect(unknownEntityWarns).toHaveLength(0);
     });
 
     it('should handle decision events', async () => {
@@ -297,7 +323,7 @@ describe('SSE Client', () => {
       mockEventSource.triggerMessage('decisions', decisionEvent);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['decisions'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
 
     it('should handle project events', async () => {
@@ -318,7 +344,7 @@ describe('SSE Client', () => {
       mockEventSource.triggerMessage('projects', projectEvent);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['projects'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['currentProject'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
 
     it('should handle session events', async () => {
@@ -370,7 +396,7 @@ describe('SSE Client', () => {
       expect(onError).toHaveBeenCalled();
     });
 
-    it('should invalidate dashboardStats on error', async () => {
+    it('should invalidate dashboard on error', async () => {
       const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
 
       await startConnected({
@@ -380,7 +406,7 @@ describe('SSE Client', () => {
 
       mockEventSource.triggerError();
 
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboardStats'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['dashboard'] });
     });
   });
 
@@ -429,7 +455,7 @@ describe('SSE Client', () => {
       // page live-renders). Without coalescing this equals the event count.
       const contextsListInvalidations = () =>
         invalidateSpy.mock.calls.filter(
-          (c) => JSON.stringify(c[0]) === JSON.stringify({ queryKey: ['contexts', 'list'] })
+          (c) => JSON.stringify(c[0]) === JSON.stringify({ queryKey: ['contexts'] })
         ).length;
 
       // Fire 10 rapid contexts events inside a single window.
@@ -470,7 +496,7 @@ describe('SSE Client', () => {
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
       const contextsListInvalidations = invalidateSpy.mock.calls.filter(
-        (c) => JSON.stringify(c[0]) === JSON.stringify({ queryKey: ['contexts', 'list'] })
+        (c) => JSON.stringify(c[0]) === JSON.stringify({ queryKey: ['contexts'] })
       ).length;
       expect(contextsListInvalidations).toBe(1); // burst of 5 → 1 leading
     });
@@ -651,4 +677,47 @@ describe('SSE Client', () => {
     });
   });
 
+
+  describe('task queries are invalidated once per stream reconnect', () => {
+    it('invalidates [tasks] once when the stream reopens after an error, not on first open', async () => {
+      jest.useFakeTimers();
+      const spy = jest.spyOn(queryClient, 'invalidateQueries');
+      const tasksCalls = () =>
+        spy.mock.calls.filter(([f]: any[]) => JSON.stringify(f?.queryKey) === JSON.stringify(['tasks'])).length;
+
+      const handle = await startConnected({ token: 'test-token', queryClient });
+      jest.advanceTimersByTime(1); // MockEventSource opens on a 0ms timer
+      expect(tasksCalls()).toBe(0);
+
+      mockEventSource.triggerError();
+      jest.advanceTimersByTime(sseReconnectConfig.baseDelayMs + sseReconnectConfig.jitterMs + 1);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      jest.advanceTimersByTime(1); // the reconnected source opens
+      expect(tasksCalls()).toBe(1);
+      handle.stop();
+    });
+
+    it('a reconnect invalidates EVERY root in the entity table, not only tasks and sessions', async () => {
+      jest.useFakeTimers();
+      const spy = jest.spyOn(queryClient, 'invalidateQueries');
+      const rootsInvalidated = () =>
+        new Set(spy.mock.calls.map(([f]: any[]) => JSON.stringify(f?.queryKey)));
+
+      const handle = await startConnected({ token: 'test-token', queryClient });
+      jest.advanceTimersByTime(1);
+      spy.mockClear();
+
+      mockEventSource.triggerError();
+      spy.mockClear(); // drop the stream-error safety-net calls; isolate the reopen
+      jest.advanceTimersByTime(sseReconnectConfig.baseDelayMs + sseReconnectConfig.jitterMs + 1);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      jest.advanceTimersByTime(1); // the reconnected source opens
+
+      const got = rootsInvalidated();
+      const expected = allSseQueryRoots().map((r) => JSON.stringify([...r]));
+      expect(expected.length).toBeGreaterThan(2);
+      for (const root of expected) expect(got).toContain(root);
+      handle.stop();
+    });
+  });
 });

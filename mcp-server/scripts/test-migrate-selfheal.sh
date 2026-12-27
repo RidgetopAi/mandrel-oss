@@ -7,12 +7,15 @@
 #
 # Scenarios:
 #   1. Self-heal fires  — pre-baseline existing DB (old-lineage _aidis_migrations
-#      rows, baseline schema installed, 000 NOT stamped) → no throw, auto-stamps
-#      000 + <=42, ends 0 pending; second run = clean no-op (idempotent).
+#      rows reaching the cutoff, baseline schema installed, baseline NOT stamped) → no
+#      throw, auto-stamps the baseline, applies the migrations above BASELINE_THROUGH, ends 0 pending;
+#      second run = clean no-op (idempotent).
 #   2. Fresh           — empty DB (no _aidis_migrations) → baseline installs + stamps.
-#   3. Already-baselined — 000 + <=42 already stamped → self-heal no-op, up to date.
+#   3. Already-baselined — baseline + <=BASELINE_THROUGH already stamped → self-heal no-op, up to date.
 #   4. Blank non-fresh guard — _aidis_migrations exists but NO core tables →
 #      self-heal does NOT fire (won't hide a real missing-schema situation).
+#   5. Below the cutoff — the same old-lineage shape but with a highest applied number
+#      BELOW BASELINE_THROUGH → refused (non-zero exit), and nothing is stamped.
 #
 # Runs the REAL `tsx scripts/migrate.ts` as a subprocess per scenario with a
 # per-scenario DATABASE_NAME. Drops every temp DB on exit (even on failure).
@@ -21,7 +24,11 @@ set -uo pipefail
 
 MCP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # script-relative: runs from any cwd
 MIG_DIR="$MCP_DIR/database/migrations"
-BASELINE_SQL="$MIG_DIR/000_baseline_schema.sql"
+# The runner's own baseline file (named config, kept in step with BASELINE_FILE in migrate.ts):
+# it supplies the schema a "pre-baseline" database already carries, and the ledger row to look for.
+BASELINE_FILE="${BASELINE_FILE:-000_baseline_through_132.sql}"
+BASELINE_THROUGH="${BASELINE_THROUGH:-132}"
+BASELINE_SQL="$MIG_DIR/$BASELINE_FILE"
 EXT_SQL="$MCP_DIR/database/init/00-extensions.sql"
 PGSUPER="sudo -u postgres"
 
@@ -37,7 +44,8 @@ DB_HEAL="th_mig_heal_${SFX}"
 DB_FRESH="th_mig_fresh_${SFX}"
 DB_BASED="th_mig_based_${SFX}"
 DB_BLANK="th_mig_blank_${SFX}"
-ALL_DBS=("$DB_HEAL" "$DB_FRESH" "$DB_BASED" "$DB_BLANK")
+DB_BELOW="th_mig_below_${SFX}"
+ALL_DBS=("$DB_HEAL" "$DB_FRESH" "$DB_BASED" "$DB_BLANK" "$DB_BELOW")
 
 PASS=0
 FAIL=0
@@ -107,7 +115,7 @@ count_applied() {
 baseline_stamped() {  # 1 if 000 stamped else 0
   local db="$1"
   $PGSUPER psql -d "$db" -tAc \
-    "SELECT count(*) FROM _aidis_migrations WHERE filename='000_baseline_schema.sql';" 2>/dev/null
+    "SELECT count(*) FROM _aidis_migrations WHERE filename='$BASELINE_FILE';" 2>/dev/null
 }
 
 assert() {  # assert "label" expected actual
@@ -133,7 +141,8 @@ mkdb "$DB_HEAL"
 asrole_psql "$DB_HEAL" -q -f "$BASELINE_SQL" >/dev/null 2>&1
 # ...then DROP the _aidis_migrations the baseline created and recreate it with
 # OLD-LINEAGE rows (renumbered filenames that don't match the current repo, and
-# crucially NOT 000_baseline_schema.sql).
+# crucially NOT the baseline file). The highest row reaches BASELINE_THROUGH: a database
+# below the cutoff is refused (scenario 5), not healed.
 asrole_psql "$DB_HEAL" -q <<'SQL' >/dev/null
 DROP TABLE IF EXISTS _aidis_migrations;
 CREATE TABLE _aidis_migrations (
@@ -146,7 +155,8 @@ CREATE TABLE _aidis_migrations (
 INSERT INTO _aidis_migrations (filename, migration_number) VALUES
   ('025_implement_feature_flag_cutover.sql', 25),
   ('019_old_lineage_thing.sql', 19),
-  ('001_create_projects_table.sql', 1);
+  ('001_create_projects_table.sql', 1),
+  ('132_old_lineage_tip.sql', 132);
 SQL
 echo "Seeded pre-baseline DB: $(count_applied "$DB_HEAL") old-lineage rows, baseline schema present, 000 NOT stamped (stamped=$(baseline_stamped "$DB_HEAL"))."
 
@@ -158,9 +168,11 @@ assert "S1 migrate did NOT throw (exit 0)" "0" "$RC1"
 if grep -q "🩹 Self-heal" "$LOG1"; then grn "PASS: S1 self-heal block fired"; PASS=$((PASS+1)); else red "FAIL: S1 self-heal did NOT fire"; FAIL=$((FAIL+1)); fi
 assert "S1 000_baseline now stamped" "1" "$(baseline_stamped "$DB_HEAL")"
 assert "S1 zero pending after run" "0" "$(pending_count "$DB_HEAL")"
-# 43 & 44 (the genuinely-new ones) must be applied:
-N44=$($PGSUPER psql -d "$DB_HEAL" -tAc "SELECT count(*) FROM _aidis_migrations WHERE filename IN ('043_add_must_change_password.sql','044_create_feedback_table.sql');")
-assert "S1 migrations 43+44 applied" "2" "$N44"
+# The old-lineage rows stay as they were, and the one migration above the cutoff (133) was applied:
+NHEAL=$($PGSUPER psql -d "$DB_HEAL" -tAc "SELECT count(*) FROM _aidis_migrations WHERE filename LIKE '133\_%';")
+assert "S1 the migration above the cutoff (133) applied" "1" "$NHEAL"
+NOLD=$($PGSUPER psql -d "$DB_HEAL" -tAc "SELECT count(*) FROM _aidis_migrations WHERE filename IN ('025_implement_feature_flag_cutover.sql','019_old_lineage_thing.sql','001_create_projects_table.sql','132_old_lineage_tip.sql');")
+assert "S1 old-lineage ledger rows left in place" "4" "$NOLD"
 
 # Idempotency: second run = clean no-op.
 LOG1B="/tmp/mig_heal_${SFX}_2.log"
@@ -178,7 +190,7 @@ mkdb "$DB_FRESH"   # empty, no _aidis_migrations
 assert "S2 starts with no _aidis_migrations" "-1" "$(count_applied "$DB_FRESH")"
 LOG2="/tmp/mig_fresh_${SFX}.log"
 run_migrate "$DB_FRESH" "$LOG2"; RC2=$?
-grep -E "Fresh database detected|Baseline schema installed|Stamped baseline|Seeded dual_write|pending|up to date|❌" "$LOG2" || true
+grep -E "Fresh database detected|Baseline schema installed|Stamped baseline|pending|up to date|❌" "$LOG2" || true
 assert "S2 migrate exit 0" "0" "$RC2"
 if grep -q "Fresh database detected" "$LOG2"; then grn "PASS: S2 fresh path taken"; PASS=$((PASS+1)); else red "FAIL: S2 fresh path NOT taken"; FAIL=$((FAIL+1)); fi
 if grep -q "🩹 Self-heal" "$LOG2"; then red "FAIL: S2 self-heal fired on FRESH db (should not)"; FAIL=$((FAIL+1)); else grn "PASS: S2 self-heal did NOT fire on fresh"; PASS=$((PASS+1)); fi
@@ -199,7 +211,7 @@ run_migrate "$DB_BASED" "$LOG3"; RC3=$?
 CNT3_AFTER=$(count_applied "$DB_BASED")
 grep -E "Self-heal|up to date|pending|❌" "$LOG3" || true
 assert "S3 migrate exit 0" "0" "$RC3"
-if grep -q "🩹 Self-heal" "$LOG3"; then red "FAIL: S3 self-heal fired on already-baselined (should be no-op)"; FAIL=$((FAIL+1)); else grn "PASS: S3 self-heal did NOT fire (000 already stamped)"; PASS=$((PASS+1)); fi
+if grep -q "🩹 Self-heal" "$LOG3"; then red "FAIL: S3 self-heal fired on already-baselined (should be no-op)"; FAIL=$((FAIL+1)); else grn "PASS: S3 self-heal did NOT fire (baseline already stamped)"; PASS=$((PASS+1)); fi
 assert "S3 applied count unchanged (no re-stamp)" "$CNT3_BEFORE" "$CNT3_AFTER"
 if grep -q "up to date" "$LOG3"; then grn "PASS: S3 up to date"; PASS=$((PASS+1)); else red "FAIL: S3 not up to date"; FAIL=$((FAIL+1)); fi
 
@@ -230,6 +242,25 @@ if grep -q "🩹 Self-heal" "$LOG4"; then red "FAIL: S4 self-heal FIRED on blank
 # state right after self-heal would have run by inspecting the log for its message
 # (already done above). The guard's contract is "does not auto-stamp via self-heal".
 grn "NOTE: S4 confirms guard — self-heal refused to stamp a schema-less DB."
+
+# ----------------------------------------------------------------------------
+hdr "SCENARIO 5: below the cutoff is refused and nothing is stamped"
+mkdb "$DB_BELOW"
+asrole_psql "$DB_BELOW" -q -f "$BASELINE_SQL" >/dev/null 2>&1
+asrole_psql "$DB_BELOW" -q <<'SQL' >/dev/null
+DELETE FROM _aidis_migrations;
+INSERT INTO _aidis_migrations (filename, migration_number) VALUES
+  ('001_create_projects_table.sql', 1),
+  ('110_old_lineage_below_cutoff.sql', 110);
+SQL
+CNT5_BEFORE=$(count_applied "$DB_BELOW")
+LOG5="/tmp/mig_below_${SFX}.log"
+run_migrate "$DB_BELOW" "$LOG5"; RC5=$?
+head -n 3 < <(grep -E "Refusing|Self-heal|Stamped|❌" "$LOG5") || true
+if [[ "$RC5" -ne 0 ]]; then grn "PASS: S5 migrate refused (exit $RC5)"; PASS=$((PASS+1)); else red "FAIL: S5 migrate exited 0 on a database below the cutoff"; FAIL=$((FAIL+1)); fi
+if grep -q "BASELINE_THROUGH (${BASELINE_THROUGH})" "$LOG5" && grep -q "highest applied migration is 110" "$LOG5"; then grn "PASS: S5 refusal names the cutoff and 110"; PASS=$((PASS+1)); else red "FAIL: S5 refusal text missing the cutoff or 110"; FAIL=$((FAIL+1)); fi
+assert "S5 ledger untouched (nothing stamped)" "$CNT5_BEFORE" "$(count_applied "$DB_BELOW")"
+assert "S5 baseline NOT stamped" "0" "$(baseline_stamped "$DB_BELOW")"
 
 # ----------------------------------------------------------------------------
 hdr "RESULTS"

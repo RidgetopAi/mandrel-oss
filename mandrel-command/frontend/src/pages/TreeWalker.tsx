@@ -27,7 +27,8 @@ import { WhyView } from './treewalker/WhyView';
 import { TimelineView } from './treewalker/TimelineView';
 import { MapView } from './treewalker/MapView';
 import { useTreeWalkerThread, useTreeWalkerBranches, useTreeWalkerTrunk, useTreeWalkerWhy } from './treewalker/hooks';
-import { URL_PARAMS, VIEW_REGISTRY, resolveViewId } from './treewalker/config';
+import { URL_PARAMS, VIEW_REGISTRY, resolveViewId, resolveSinceDays } from './treewalker/config';
+import { parseWith, type BranchSelection } from './treewalker/selection';
 import { usePageProject } from '../hooks/usePageProject';
 import { cx } from '../components/ui';
 import styles from './treewalker/TreeWalker.module.css';
@@ -51,6 +52,21 @@ const TreeWalker: React.FC = () => {
       },
       { replace: false },
     );
+  const extraIds = parseWith(searchParams.get(URL_PARAMS.with));
+  const sinceDays = resolveSinceDays(searchParams.get(URL_PARAMS.since));
+  // Anchor and extras are written together; both empty clears both (live resume anchor).
+  const setSelection = (sel: BranchSelection) =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (sel.anchor) next.set(URL_PARAMS.anchor, sel.anchor);
+        else next.delete(URL_PARAMS.anchor);
+        if (sel.extras.length > 0) next.set(URL_PARAMS.with, sel.extras.join(','));
+        else next.delete(URL_PARAMS.with);
+        return next;
+      },
+      { replace: false },
+    );
   const setAnchorId = (id: string | null) => setParam(URL_PARAMS.anchor, id);
   const [onlyProven, setOnlyProven] = useState(false);
 
@@ -64,9 +80,12 @@ const TreeWalker: React.FC = () => {
     project.projectId,
     project.scope,
   );
-  const branchRail = useTreeWalkerBranches(project.projectId, project.scope);
+  const branchRail = useTreeWalkerBranches(project.projectId, project.scope, { sinceDays });
   const trunkRead = useTreeWalkerTrunk(view === 'map', project.projectId, project.scope);
-  const whyRead = useTreeWalkerWhy(view === 'why' ? recordId : null, project.projectId, project.scope);
+  // Why explains the picked record; with none picked it explains the selected branch's
+  // spine (the anchor). An explicit record pick always wins; the URL keeps `record` as-is.
+  const whySubjectId = recordId ?? anchorId;
+  const whyRead = useTreeWalkerWhy(view === 'why' ? whySubjectId : null, project.projectId, project.scope);
 
   // Head-note label: the name of the project THIS PAGE selected — the same value the read
   // is scoped to. (an earlier task — no company fallback.)
@@ -84,12 +103,14 @@ const TreeWalker: React.FC = () => {
     <div className={styles.page}>
       <HeaderRow
         projectName={effectiveProjectName}
-        branches={branchRail.branches}
-        total={branchRail.total}
-        isLoading={branchRail.isLoading}
+        projectId={project.projectId}
+        scope={project.scope}
+        sinceDays={sinceDays}
+        onSinceChange={(days) => setParam(URL_PARAMS.since, String(days))}
         anchorId={anchorId}
+        extraIds={extraIds}
         currentLabel={graph?.anchor?.branchLabel}
-        onSelectBranch={setAnchorId}
+        onSelectionChange={setSelection}
         onlyProven={onlyProven}
         onToggleOnlyProven={() => setOnlyProven((v) => !v)}
         // A REAL navigation — re-anchor the walk on the trunk head (the project's newest
@@ -121,7 +142,7 @@ const TreeWalker: React.FC = () => {
       <div id="tw-view" role="tabpanel" aria-labelledby={`tw-tab-${view}`}>
         {view === 'why' ? (
           <WhyView
-            recordId={recordId}
+            recordId={whySubjectId}
             why={whyRead.data}
             unavailable={unavailable}
             isLoading={whyRead.isLoading}
@@ -131,6 +152,9 @@ const TreeWalker: React.FC = () => {
           <MapView
             branches={branchRail.branches}
             trunk={trunkRead.trunk}
+            anchorId={anchorId}
+            projectId={project.projectId}
+            scope={project.scope}
             sinceDays={branchRail.sinceDays}
             unbranched={branchRail.unbranched}
             unavailable={unavailable}

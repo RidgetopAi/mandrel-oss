@@ -4,8 +4,8 @@
  * `GET /api/decisions?answerStatus=open` and `POST /api/decisions/:id/answer` / `/discuss`
  * mirror the `decision_search` / `decision_answer` / `decision_discuss` gateway actions
  * EXACTLY — this router runs requests through the SAME validator
- * (`validateToolArguments`) and the SAME route handlers (`decisionsRoutes.handle*`) the MCP
- * surfaces use, so there is no second copy of the filtering/validation/refusal logic to
+ * (`validateToolArguments`) and the SAME pipeline (`routeExecutor`, with a 'rest' CallContext) the
+ * MCP surfaces use, so there is no second copy of the filtering/validation/refusal logic to
  * drift from the tool actions. This file only translates between REST shape
  * (query string / path param / JSON body) and the tool-call shape, and between the
  * `McpResponse` envelope and a plain REST JSON body.
@@ -15,7 +15,16 @@
  * serves and mutates real decision data; it does not get to be born unauthenticated.
  */
 import express, { Router, Request, Response } from 'express';
-import { decisionsRoutes } from '../routes/decisions.routes.js';
+import { execute, refuseUnbuiltCall, type ExecuteContext } from '../routes/execute.js';
+import { decisionsHandler } from '../handlers/decisions.js';
+import { isFullUuid } from '../utils/idResolver.js';
+import { buildTransportCall } from '../identity/buildTransportCall.js';
+import { restTransportFacts, credentialKindOf } from '../identity/transportFacts.js';
+import { CALL_CONTEXT_UNAVAILABLE_CODE, CALL_CONTEXT_UNAVAILABLE_STATUS } from '../config/callContextConfig.js';
+import { PROJECT_BINDING_HEADER } from '../config/projectBindingConfig.js';
+import { LOOP_ID_HEADER } from '../config/positionKeyConfig.js';
+import { declaredConnectionIdOf } from '../config/sessionConfig.js';
+import { tokenRoleOf, tokenPrincipalOf } from '../middleware/bearerAuth.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { deriveActor } from '../config/actorRegistry.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
@@ -26,6 +35,45 @@ const ACTOR_ID_HEADER = 'x-actor-id';
 
 function actorFor(req: Request): string | undefined {
   return deriveActor(undefined, req.header(ACTOR_ID_HEADER));
+}
+
+/**
+ * The RouteContext for one REST call, built exactly as the flat surface builds its own: a
+ * CallContext with entry 'rest', `identified` = the request DECLARED an X-Connection-ID, and
+ * `connectionId` = that declared id when present and ABSENT otherwise (so a header-less read
+ * resolves its project as it always did, and the identity guards see the call as unidentified).
+ */
+async function contextFor(req: Request, toolName: string, args: Record<string, unknown>): Promise<ExecuteContext | undefined> {
+  const actor = actorFor(req);
+  const declaredConnectionId = declaredConnectionIdOf(req.header('X-Connection-ID'));
+  const identified = declaredConnectionId !== undefined;
+  const call = await buildTransportCall('rest', () => restTransportFacts(req, actor), credentialKindOf(req), { toolName, args, identified });
+  if (call === undefined) return undefined;
+  return {
+    actor,
+    identified,
+    connectionId: declaredConnectionId,
+    declaredConnectionId,
+    projectBinding: req.header(PROJECT_BINDING_HEADER),
+    loopId: req.header(LOOP_ID_HEADER),
+    tokenRole: tokenRoleOf(req),
+    tokenPrincipal: tokenPrincipalOf(req),
+    call,
+  };
+}
+
+/**
+ * A FULL uuid resolves cross-project, so a caller of the REST route never needs to name a
+ * project for it. The identity guards, though, require a write to NAME one — so when the body
+ * names none, the decision row's own project is passed (the row the id already designates).
+ * A short id is passed through unchanged: it needs a project, and a caller that has none is
+ * refused by the guard instead of guessing through a shared slot.
+ */
+async function projectIdForWrite(decisionId: string, bodyProjectId: unknown): Promise<unknown> {
+  if (bodyProjectId !== undefined && bodyProjectId !== null && bodyProjectId !== '') return bodyProjectId;
+  if (!isFullUuid(decisionId)) return bodyProjectId;
+  const row = await decisionsHandler.getDecisionById(decisionId);
+  return row?.projectId ?? bodyProjectId;
 }
 
 /** Flatten an McpResponse's `content` blocks into one string, for the REST `message` field. */
@@ -48,6 +96,8 @@ function statusForCode(code: string | undefined): number {
     case 'DECISION_UNKNOWN_OPTION':
     case 'DECISION_OPEN_INVALID':
       return 400; // Bad Request — the payload itself is malformed.
+    case CALL_CONTEXT_UNAVAILABLE_CODE:
+      return CALL_CONTEXT_UNAVAILABLE_STATUS; // the caller's identity could not be established; nothing ran.
     default:
       return 400;
   }
@@ -56,7 +106,7 @@ function statusForCode(code: string | undefined): number {
 function sendToolResult(res: Response, resp: McpResponse): void {
   if (resp.isError) {
     const code = (resp.structuredContent as { code?: string } | undefined)?.code;
-    res.status(statusForCode(code)).json({
+    res.status(resp.transportStatus ?? statusForCode(code)).json({
       ok: false,
       error: code ?? 'error',
       message: textOf(resp),
@@ -103,7 +153,8 @@ export function createDecisionsRestRouter(): Router {
         includeArchived: req.query.includeArchived,
         projectId: req.query.projectId,
       });
-      const resp = await decisionsRoutes.handleSearch(args, { actor: actorFor(req) });
+      const ctx = await contextFor(req, 'decision_search', args);
+      const resp = ctx ? await execute('decision_search', args, ctx) : refuseUnbuiltCall('decision_search');
       if (resp.isError) {
         sendToolResult(res, resp);
         return;
@@ -127,9 +178,10 @@ export function createDecisionsRestRouter(): Router {
         decisionId: req.params.id,
         option: req.body?.option,
         note: req.body?.note,
-        projectId: req.body?.projectId,
+        projectId: await projectIdForWrite(String(req.params.id), req.body?.projectId),
       });
-      const resp = await decisionsRoutes.handleAnswer(args, { actor: actorFor(req) });
+      const ctx = await contextFor(req, 'decision_answer', args);
+      const resp = ctx ? await execute('decision_answer', args, ctx) : refuseUnbuiltCall('decision_answer');
       sendToolResult(res, resp);
     } catch (error) {
       res.status(400).json({ ok: false, error: 'validation_error', message: (error as Error).message });
@@ -144,9 +196,10 @@ export function createDecisionsRestRouter(): Router {
       const args = validateToolArguments('decision_discuss', {
         decisionId: req.params.id,
         note: req.body?.note,
-        projectId: req.body?.projectId,
+        projectId: await projectIdForWrite(String(req.params.id), req.body?.projectId),
       });
-      const resp = await decisionsRoutes.handleDiscuss(args, { actor: actorFor(req) });
+      const ctx = await contextFor(req, 'decision_discuss', args);
+      const resp = ctx ? await execute('decision_discuss', args, ctx) : refuseUnbuiltCall('decision_discuss');
       sendToolResult(res, resp);
     } catch (error) {
       res.status(400).json({ ok: false, error: 'validation_error', message: (error as Error).message });

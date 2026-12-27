@@ -125,3 +125,109 @@
   color: var(--tx);
   border-bottom-color: var(--teal);
 }
+
+/* ---- branch picker panel ---- */
+.branchPick {
+  position: relative;
+}
+.pickTrigger {
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pickPanel {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + var(--sp-1));
+  left: 0;
+  width: 460px;
+  max-width: 90vw;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-2);
+  background: var(--s2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.pickTop {
+  display: flex;
+  gap: var(--sp-2);
+}
+.pickTop > input {
+  flex: 1 1 auto;
+}
+.pickTop > select {
+  flex: 0 0 auto;
+  width: auto;
+}
+.pickHeading {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--tx-3);
+  margin: var(--sp-1) 0;
+}
+.pickList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pickRow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 3px 0;
+  font-size: 0.78rem;
+}
+.pickName {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: var(--tx-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pickName:hover,
+.pickNameOn {
+  color: var(--tx);
+}
+.pickNameOn {
+  font-weight: 600;
+}
+.pickPin {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--tx-4);
+  padding: 0 2px;
+}
+.pickPinOn {
+  color: var(--teal);
+}
+.pickMeta {
+  flex: 0 0 auto;
+  min-width: 3.2ch;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--tx-3);
+}
+.pickOpen {
+  font-size: 0.68rem;
+  color: var(--teal);
+}
+.pickLimit,
+.pickEmpty {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--tx-3);
+}

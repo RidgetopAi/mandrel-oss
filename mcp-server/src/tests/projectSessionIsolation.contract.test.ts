@@ -2,10 +2,10 @@
  * Per-Session Project Isolation Contract Test  (the executable fuse for an earlier change)
  *
  * ROOT BUG: `projectHandler.switchProject()` only mutated the in-memory
- * `sessionStates` map; it never updated the `sessions` DB row. So after an agent
+ * the retired RAM slot map; it never updated the `sessions` DB row. So after an agent
  * switched project, the session's stored `project_id` diverged from the project its
  * newly-stored contexts landed in (contexts resolve their project from
- * `getCurrentProjectId(connectionId)`, which DID move). That divergence is the
+ * `getCurrentProjectId()`, which DID move). That divergence is the
  * cross-project misattribution: the dashboard read the session's stale project_id
  * while the contexts lived under the new project.
  *
@@ -37,6 +37,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
 import { projectHandler } from '../handlers/project.js';
+import { inCtxScope, principalCtx } from './helpers/principalCtx.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 
 // Two independent connections (these are the keys the project handler / ActiveSessionStore use)
@@ -53,11 +54,11 @@ const P2_NAME = `iso-P2-${Date.now()}`;
 
 /**
  * Mirrors how context_store resolves a context's project: from the CALLING
- * connection's current project (getCurrentProjectId(connectionId)). This is the
+ * connection's current project (getCurrentProjectId()). This is the
  * value the session row must stay in sync with.
  */
 async function storeContextForConnection(connectionId: string): Promise<string> {
-  const projectId = await projectHandler.getCurrentProjectId(connectionId);
+  const projectId = await inCtxScope(principalCtx(connectionId), () => projectHandler.getCurrentProjectId());
   if (!projectId) throw new Error(`No current project for connection ${connectionId}`);
   const sessionId = ActiveSessionStore.get(connectionId);
   const res = await db.query(
@@ -116,11 +117,11 @@ describe('Per-session project isolation contract (an earlier change fuse)', () =
 
   test('switch syncs each connection\'s OWN session row, isolated from the other', async () => {
     // Connection A switches to P1 and stores a context.
-    await projectHandler.switchProject(projectP1Id, CONN_A);
+    await inCtxScope(principalCtx(CONN_A), () => projectHandler.switchProject(projectP1Id, CONN_A));
     const ctxAProject = await storeContextForConnection(CONN_A);
 
     // Connection B switches to P2 and stores a context.
-    await projectHandler.switchProject(projectP2Id, CONN_B);
+    await inCtxScope(principalCtx(CONN_B), () => projectHandler.switchProject(projectP2Id, CONN_B));
     const ctxBProject = await storeContextForConnection(CONN_B);
 
     // Read both session rows back from the DB.
@@ -143,16 +144,23 @@ describe('Per-session project isolation contract (an earlier change fuse)', () =
   });
 
   test('switching project on connection A does not clobber connection B\'s session', async () => {
+    // a session that already holds content is LEFT in its project on a switch
+    // (see projectSwitchSessionResume.contract.test.ts); only an empty one is re-pinned, which
+    // is what this fuse exercises. Test 1 stored contexts on both — clear them to start empty.
+    await db.query('DELETE FROM contexts WHERE session_id = ANY($1::uuid[])', [[sessionAId, sessionBId]]);
+    ActiveSessionStore.set(sessionAId, CONN_A);
+    ActiveSessionStore.set(sessionBId, CONN_B);
+
     // Pin B onto P2, A onto P1 first.
-    await projectHandler.switchProject(projectP2Id, CONN_B);
-    await projectHandler.switchProject(projectP1Id, CONN_A);
+    await inCtxScope(principalCtx(CONN_B), () => projectHandler.switchProject(projectP2Id, CONN_B));
+    await inCtxScope(principalCtx(CONN_A), () => projectHandler.switchProject(projectP1Id, CONN_A));
 
     const bBefore = (await db.query('SELECT project_id FROM sessions WHERE id = $1', [sessionBId])).rows[0];
     expect(bBefore.project_id).toBe(projectP2Id);
 
     // Now flip A to P2 as well. B must remain exactly as it was — A's UPDATE is
     // scoped to A's session id only, never a global UPDATE.
-    await projectHandler.switchProject(projectP2Id, CONN_A);
+    await inCtxScope(principalCtx(CONN_A), () => projectHandler.switchProject(projectP2Id, CONN_A));
 
     const aAfter = (await db.query('SELECT project_id FROM sessions WHERE id = $1', [sessionAId])).rows[0];
     const bAfter = (await db.query('SELECT project_id FROM sessions WHERE id = $1', [sessionBId])).rows[0];
@@ -161,7 +169,7 @@ describe('Per-session project isolation contract (an earlier change fuse)', () =
     expect(bAfter.project_id).toBe(projectP2Id);   // B unchanged (it was already P2)
 
     // And the inverse: flip A back to P1, B (on P2) must NOT follow.
-    await projectHandler.switchProject(projectP1Id, CONN_A);
+    await inCtxScope(principalCtx(CONN_A), () => projectHandler.switchProject(projectP1Id, CONN_A));
     const aFinal = (await db.query('SELECT project_id FROM sessions WHERE id = $1', [sessionAId])).rows[0];
     const bFinal = (await db.query('SELECT project_id FROM sessions WHERE id = $1', [sessionBId])).rows[0];
     expect(aFinal.project_id).toBe(projectP1Id);

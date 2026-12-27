@@ -408,6 +408,36 @@
           "total"
         ]
       },
+      "LatestSessionResponse": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "project_name": {
+                "type": "string"
+              },
+              "started_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true
+              }
+            },
+            "required": [
+              "project_id",
+              "project_name"
+            ]
+          }
+        },
+        "required": [
+          "session"
+        ]
+      },
       "ProjectStats": {
         "type": "object",
         "properties": {
@@ -474,6 +504,7 @@
                   "bug",
                   "refactor",
                   "test",
+                  "review",
                   "docs",
                   "devops"
                 ],
@@ -577,6 +608,7 @@
               "bug",
               "refactor",
               "test",
+              "review",
               "docs",
               "devops"
             ],
@@ -682,6 +714,7 @@
               "bug",
               "refactor",
               "test",
+              "review",
               "docs",
               "devops"
             ],
@@ -997,6 +1030,16 @@
           "updates"
         ]
       },
+      "DecisionStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "deprecated",
+          "superseded",
+          "under_review"
+        ],
+        "description": "Decision lifecycle status"
+      },
       "DecisionEntity": {
         "allOf": [
           {
@@ -1027,9 +1070,9 @@
                 "type": "string",
                 "enum": [
                   "active",
-                  "under_review",
+                  "deprecated",
                   "superseded",
-                  "deprecated"
+                  "under_review"
                 ]
               },
               "outcomeStatus": {
@@ -1172,9 +1215,9 @@
             "type": "string",
             "enum": [
               "active",
-              "under_review",
+              "deprecated",
               "superseded",
-              "deprecated"
+              "under_review"
             ],
             "default": "active"
           },
@@ -1216,9 +1259,9 @@
             "type": "string",
             "enum": [
               "active",
-              "under_review",
+              "deprecated",
               "superseded",
-              "deprecated"
+              "under_review"
             ]
           },
           "outcomeStatus": {
@@ -1247,228 +1290,6 @@
             }
           }
         }
-      },
-      "NamingEntry": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/BaseEntity"
-          },
-          {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "type": {
-                "type": "string",
-                "enum": [
-                  "variable",
-                  "function",
-                  "component",
-                  "class",
-                  "interface",
-                  "module",
-                  "file"
-                ]
-              },
-              "context": {
-                "type": "string"
-              },
-              "project_id": {
-                "type": "string",
-                "format": "uuid"
-              },
-              "project_name": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string",
-                "enum": [
-                  "active",
-                  "deprecated",
-                  "conflicted",
-                  "pending"
-                ]
-              },
-              "compliance_score": {
-                "type": "number"
-              },
-              "usage_count": {
-                "type": "number"
-              },
-              "created_by": {
-                "type": "string"
-              },
-              "updated_by": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "type",
-              "status",
-              "compliance_score",
-              "usage_count"
-            ]
-          }
-        ]
-      },
-      "NamingSearchResponse": {
-        "type": "object",
-        "properties": {
-          "entries": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NamingEntry"
-            }
-          },
-          "total": {
-            "type": "integer"
-          },
-          "limit": {
-            "type": "integer"
-          },
-          "page": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "entries",
-          "total"
-        ]
-      },
-      "RegisterNamingRequest": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "minLength": 2,
-            "maxLength": 100
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "variable",
-              "function",
-              "component",
-              "class",
-              "interface",
-              "module",
-              "file"
-            ]
-          },
-          "context": {
-            "type": "string",
-            "maxLength": 1000
-          },
-          "project_id": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        "required": [
-          "name",
-          "type"
-        ]
-      },
-      "UpdateNamingRequest": {
-        "type": "object",
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "active",
-              "deprecated",
-              "conflicted",
-              "pending"
-            ]
-          },
-          "context": {
-            "type": "string"
-          }
-        }
-      },
-      "NamingStats": {
-        "type": "object",
-        "properties": {
-          "total_names": {
-            "type": "integer"
-          },
-          "compliance": {
-            "type": "number"
-          },
-          "deprecated": {
-            "type": "integer"
-          },
-          "recent_activity": {
-            "type": "integer"
-          },
-          "by_type": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer"
-            }
-          },
-          "by_status": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer"
-            }
-          },
-          "by_project": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer"
-            }
-          },
-          "total_projects": {
-            "type": "integer"
-          }
-        }
-      },
-      "NamingSuggestion": {
-        "type": "object",
-        "properties": {
-          "suggested_name": {
-            "type": "string"
-          },
-          "confidence": {
-            "type": "number"
-          },
-          "reason": {
-            "type": "string"
-          },
-          "alternatives": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "required": [
-          "suggested_name",
-          "confidence"
-        ]
-      },
-      "NamingAvailabilityResponse": {
-        "type": "object",
-        "properties": {
-          "available": {
-            "type": "boolean"
-          },
-          "message": {
-            "type": "string"
-          },
-          "conflicts": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NamingEntry"
-            }
-          }
-        },
-        "required": [
-          "available"
-        ]
       },
       "SessionEntity": {
         "allOf": [
@@ -1526,6 +1347,45 @@
                 "type": "string",
                 "format": "date-time"
               },
+              "last_heartbeat_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Owner proof-of-life (session heartbeat); null = never heartbeated. Not content activity."
+              },
+              "last_explicit_heartbeat_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Latest EXPLICIT session heartbeat call (a daemon's promise). Connection-presence beats do not set it. null = never explicit; such a session is never LOST."
+              },
+              "expect_next_within_sec": {
+                "type": "integer",
+                "nullable": true,
+                "description": "Cadence declared by the latest explicit heartbeat (seconds until the next beat is due). LOST fires only after this + grace; null = declared nothing (plain lostAfterSec rule)."
+              },
+              "creation_reason": {
+                "type": "string",
+                "nullable": true,
+                "enum": [
+                  "explicit",
+                  "automatic-write",
+                  "reconnect",
+                  "connect"
+                ],
+                "description": "Why the session row exists. connect = minted when a client connected (MCP initialize with X-Actor-ID); null = not recorded"
+              },
+              "liveness": {
+                "type": "string",
+                "enum": [
+                  "live",
+                  "quiet",
+                  "lost",
+                  "dormant",
+                  "ended"
+                ],
+                "description": "Derived by config/sessionLiveness.ts from heartbeat + activity"
+              },
               "status": {
                 "type": "string",
                 "description": "Session status indicator"
@@ -1545,6 +1405,11 @@
                 "type": "string",
                 "nullable": true,
                 "description": "The stable principal that owns the session — the \"who\" dimension (operator, coordinator, builder-<id8>, tick, deploy-smoke, anonymous…). Null for pre-actor / header-less sessions. Attribution, not an authz boundary."
+              },
+              "actor_declared": {
+                "type": "string",
+                "nullable": true,
+                "description": "The actor as the client declared it (original case, migration 119) — display/link only; identity is `actor`. Null = not recorded or identical to `actor`."
               },
               "lines_added": {
                 "type": "integer"
@@ -1620,21 +1485,6 @@
             }
           }
         ]
-      },
-      "UpdateSession": {
-        "type": "object",
-        "properties": {
-          "title": {
-            "type": "string",
-            "maxLength": 255,
-            "description": "Session title"
-          },
-          "description": {
-            "type": "string",
-            "maxLength": 2000,
-            "description": "Session description"
-          }
-        }
       },
       "SessionStats": {
         "type": "object",
@@ -2942,7 +2792,8 @@
           "prefix",
           "createdAt",
           "lastUsedAt",
-          "expiresAt"
+          "expiresAt",
+          "role"
         ],
         "properties": {
           "id": {
@@ -2969,6 +2820,16 @@
             "type": "string",
             "format": "date-time",
             "nullable": true
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "full",
+              "worker",
+              "critic",
+              "read"
+            ],
+            "description": "Role scope enforced on punch build/verdict writes; read may call read operations only and every write is refused"
           }
         }
       },
@@ -3196,20 +3057,12 @@
       "description": "System health and monitoring"
     },
     {
-      "name": "Validation",
-      "description": "Schema validation and testing"
-    },
-    {
       "name": "Contexts",
       "description": "Knowledge context management"
     },
     {
       "name": "Decisions",
       "description": "Technical decision tracking"
-    },
-    {
-      "name": "Naming",
-      "description": "Naming registry and governance"
     },
     {
       "name": "Sessions",
@@ -3303,6 +3156,17 @@
                     "type": "integer",
                     "minimum": 1,
                     "nullable": true
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "full",
+                      "worker",
+                      "critic",
+                      "read"
+                    ],
+                    "default": "full",
+                    "description": "Role scope. worker may write punch build evidence but not verdicts or moves to evidence/merged; critic may write verdicts but not build; read may call read operations only, and every write is refused.\n"
                   }
                 }
               }
@@ -3337,7 +3201,7 @@
             }
           },
           "400": {
-            "description": "Invalid name or expiry"
+            "description": "Invalid name, expiry or role"
           },
           "403": {
             "description": "Not an admin"
@@ -3790,6 +3654,27 @@
               "type": "string"
             },
             "description": "Comma-separated tags filter"
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "Exact match on metadata.source (browse mode, no free-text query)"
+          },
+          {
+            "in": "query",
+            "name": "unread",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "description": "When 'true', only rows with no metadata.readAt (browse mode)"
           },
           {
             "in": "query",
@@ -4351,13 +4236,7 @@
             "in": "query",
             "name": "status",
             "schema": {
-              "type": "string",
-              "enum": [
-                "active",
-                "under_review",
-                "superseded",
-                "deprecated"
-              ]
+              "$ref": "#/components/schemas/DecisionStatus"
             },
             "description": "Filter decisions by lifecycle status"
           },
@@ -5376,408 +5255,6 @@
         }
       }
     },
-    "/naming": {
-      "get": {
-        "summary": "Search naming registry entries",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "query",
-            "name": "query",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "type",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "variable",
-                "function",
-                "component",
-                "class",
-                "interface",
-                "module",
-                "file"
-              ]
-            }
-          },
-          {
-            "in": "query",
-            "name": "status",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "active",
-                "deprecated",
-                "conflicted",
-                "pending"
-              ]
-            }
-          },
-          {
-            "in": "query",
-            "name": "project_id",
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          {
-            "in": "query",
-            "name": "created_by",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "date_from",
-            "schema": {
-              "type": "string",
-              "format": "date-time"
-            }
-          },
-          {
-            "in": "query",
-            "name": "date_to",
-            "schema": {
-              "type": "string",
-              "format": "date-time"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "schema": {
-              "type": "integer",
-              "default": 20
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "schema": {
-              "type": "integer",
-              "default": 0
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Entries retrieved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "$ref": "#/components/schemas/NamingSearchResponse"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/naming/stats": {
-      "get": {
-        "summary": "Retrieve naming registry statistics",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "query",
-            "name": "project_id",
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Statistics returned",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "$ref": "#/components/schemas/NamingStats"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/naming/check/{name}": {
-      "get": {
-        "summary": "Check naming entry availability",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "type",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "variable",
-                "function",
-                "component",
-                "class",
-                "interface",
-                "module",
-                "file"
-              ]
-            },
-            "description": "Optional type hint for the suggestion engine"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Availability result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "$ref": "#/components/schemas/NamingAvailabilityResponse"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/naming/suggest/{name}": {
-      "get": {
-        "summary": "Provide naming suggestions",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Suggestions returned",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/NamingSuggestion"
-                          }
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/naming/register": {
-      "post": {
-        "summary": "Register a new naming entry",
-        "tags": [
-          "Naming"
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RegisterNamingRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Naming entry registered",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "$ref": "#/components/schemas/NamingEntry"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/naming/{id}": {
-      "get": {
-        "summary": "Get naming entry by ID",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Entry retrieved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "$ref": "#/components/schemas/NamingEntry"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "summary": "Update naming entry",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateNamingRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Entry updated"
-          }
-        }
-      },
-      "delete": {
-        "summary": "Delete naming entry",
-        "tags": [
-          "Naming"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Entry deleted"
-          }
-        }
-      }
-    },
     "/openapi.json": {
       "get": {
         "summary": "Get OpenAPI specification",
@@ -5791,30 +5268,6 @@
               "application/json": {
                 "schema": {
                   "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/projects/watchable": {
-      "get": {
-        "summary": "Get projects with root_directory for mandrel-watcher",
-        "description": "Returns projects that have a local path configured. Used by the mandrel-watcher daemon, which must authenticate: the response carries project names and absolute host filesystem paths.\n",
-        "tags": [
-          "Projects"
-        ],
-        "responses": {
-          "200": {
-            "description": "Watchable projects retrieved successfully"
-          },
-          "401": {
-            "description": "Authentication required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
                 }
               }
             }
@@ -6044,61 +5497,32 @@
         }
       }
     },
-    "/projects/{id}/set-primary": {
-      "post": {
-        "summary": "Set project as primary/default",
-        "tags": [
-          "Projects"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "description": "Project ID"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Project set as primary successfully",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiSuccessResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Project not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/projects/clear-primary": {
-      "post": {
-        "summary": "Clear the primary/default flag from all projects",
+    "/projects/sessions/latest": {
+      "get": {
+        "summary": "Get the project of the most recent session",
+        "description": "Returns at most ONE row — the most recent session's project within the caller's accessible projects — with no per-row counts. Used by the app-wide ambient-project fallback instead of fetching every session.\n",
         "tags": [
           "Projects"
         ],
         "responses": {
           "200": {
-            "description": "Primary flag cleared successfully",
+            "description": "Latest session retrieved (`session` is null when none qualifies)",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiSuccessResponse"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiSuccessResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/LatestSessionResponse"
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -6518,83 +5942,7 @@
         }
       }
     },
-    "/sessions/assign": {
-      "post": {
-        "summary": "(REMOVED) Assign session to project - use project_switch MCP tool instead",
-        "tags": [
-          "Sessions"
-        ],
-        "deprecated": true,
-        "responses": {
-          "410": {
-            "description": "Endpoint removed - sessions auto-inherit project from project_switch"
-          }
-        }
-      }
-    },
     "/sessions/{id}": {
-      "put": {
-        "summary": "Update session metadata",
-        "tags": [
-          "Sessions"
-        ],
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateSession"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Session updated successfully",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiSuccessResponse"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "data": {
-                          "type": "object",
-                          "properties": {
-                            "session": {
-                              "$ref": "#/components/schemas/SessionEntity"
-                            }
-                          }
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid session data"
-          },
-          "404": {
-            "description": "Session not found"
-          }
-        }
-      },
       "get": {
         "summary": "Get detailed session information",
         "tags": [
@@ -6929,11 +6277,83 @@
               "minimum": 1
             },
             "description": "Only branches active inside this many days are listed."
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Case-insensitive literal substring of the branch display name. Searches all time (ignores sinceDays); total counts every match before the cap. Blank = no search."
+          },
+          {
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated spine ids (full uuid or 8+ hex short id). Returns exactly those top-level branches of the caller's project, any age (ignores sinceDays and q). Unknown, foreign or non-drawer ids are absent. More than MANDREL_TW_BRANCH_IDS_MAX ids is a 400."
           }
         ],
         "responses": {
           "200": {
             "description": "Branch list retrieved"
+          }
+        }
+      }
+    },
+    "/treewalker/branches/{spineId}/pin": {
+      "put": {
+        "summary": "Pin a branch for the current user (listed first at any age)",
+        "description": "Idempotent. The spine must be a live top-level drawer inside the caller's project scope; anything else (a section, another project's spine, an unknown id) is the same 404. At most MANDREL_TW_PINS_MAX pins per user per project; over it, 409.\n",
+        "tags": [
+          "TreeWalker"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "spineId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Branch pinned"
+          },
+          "404": {
+            "description": "Not a top-level branch in the caller's scope"
+          },
+          "409": {
+            "description": "Pin limit reached"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Unpin a branch for the current user",
+        "description": "Idempotent; unpinning a branch that is not pinned succeeds.",
+        "tags": [
+          "TreeWalker"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "spineId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Branch unpinned"
           }
         }
       }

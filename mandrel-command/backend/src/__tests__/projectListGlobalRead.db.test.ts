@@ -75,13 +75,13 @@ describeDb('GET /api/projects — the option list every ProjectSelect reads', ()
   let userToken: string;
 
   const cleanup = async () => {
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_USER],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_USER],
     ]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_USER]]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[U_ADMIN, U_USER]]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_DEFAULT, P_OTHER]]);
   };
 
@@ -95,13 +95,13 @@ describeDb('GET /api/projects — the option list every ProjectSelect reads', ()
       [P_DEFAULT, `projlist-${MARK_A}`, P_OTHER, `projlist-${MARK_B}`]
     );
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active)
        VALUES ($1,'projlistadmin','projlistadmin@x.test','$2b$04$notarealhashnotarealhashno','admin',true),
               ($2,'projlistuser','projlistuser@x.test','$2b$04$notarealhashnotarealhashno','user',true)`,
       [U_ADMIN, U_USER]
     );
     await pool.query(
-      'INSERT INTO user_project_access (user_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
+      'INSERT INTO project_members (user_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
       [U_USER, P_DEFAULT]
     );
 

@@ -19,6 +19,7 @@
  * that prefix also holds `TaskColumnPage` (`{tasks,total}`) entries —
  * `patchTaskListEntry` (taskListCache.ts) is shape-aware so this rewrite works on both.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import React from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useUpdateTask } from './hooks';
@@ -43,13 +44,13 @@ export function useBoardStatusDrag(): BoardStatusDrag {
     (id: string, status: TaskStatus) => {
       // Stop any in-flight list read from landing on top of the optimistic write and
       // resurrecting the old column for a moment.
-      qc.cancelQueries({ queryKey: ['tasks', 'list'] });
+      qc.cancelQueries({ queryKey: queryKeys.tasks.lists() });
 
       const snapshot = qc.getQueriesData<TaskListCacheEntry>({
-        queryKey: ['tasks', 'list'],
+        queryKey: queryKeys.tasks.lists(),
       }) as TaskListSnapshot;
 
-      qc.setQueriesData<TaskListCacheEntry>({ queryKey: ['tasks', 'list'] }, (entry) =>
+      qc.setQueriesData<TaskListCacheEntry>({ queryKey: queryKeys.tasks.lists() }, (entry) =>
         patchTaskListEntry(entry, id, (t) => ({ ...t, status })),
       );
 

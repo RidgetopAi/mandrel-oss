@@ -42,7 +42,7 @@
 #      default, so there is nothing to contradict. POSTGRES_PASSWORD is the live example.
 #   2. A BARE LITERAL declaration (`MANDREL_FOO: "false"`, no `${...}`). Unconscripted on
 #      purpose — the same shape is how genuinely fixed infrastructure is declared
-#      (NODE_ENV, MCP_HTTP_PORT, REDIS_HOST) and conscripting those would recreate a
+#      (NODE_ENV, MCP_HTTP_PORT, DATABASE_HOST) and conscripting those would recreate a
 #      curated allow-list. A literal that SHOULD have been a flag is invisible here.
 #   3. Nested/derived interpolation (`${A:-${B:-x}}`), and a default containing `}`.
 #      The extractor takes the whole remainder to the final `}`; a nested form would be
@@ -59,7 +59,10 @@
 #      regex which stops matching FAILS CLOSED (section 3 reds on "no match"), so a
 #      refactor that moves the default breaks this test loudly instead of quietly.
 #      It also means a SECOND reader of the same var with a DIFFERENT default is only
-#      caught if a row names it (MANDREL_EMBEDDER has two rows for exactly this reason).
+#      caught if a row names it. (MANDREL_EMBEDDER keeps two rows although both readers now
+#      take EMBEDDER_DEFAULTS.key from packages/contracts: a reader that goes back to its own
+#      literal stops matching that declaration's rows only if a row names the reader, and
+#      embedderCodeDefaultAgreement.unit.test.ts pins the readers' source.)
 #   7. A code default that is DERIVED at runtime rather than written as a literal
 #      (AIDIS_LOCK_FILE -> path.join(process.cwd(), …)) cannot be compared at all. Those
 #      are EXEMPT rows and each carries a written reason.
@@ -155,7 +158,7 @@ DEFAULT_CONTRACT=(
   # SSL is parsed as a positive match on the string 'true', so ABSENT resolves to
   # off — which agrees with the compose 'false' — but there is no literal token in
   # the source to extract, so this cannot be a CODE row without inventing one.
-  "mcp-server~DATABASE_SSL~DATABASE_SSL~EXEMPT~~~parsed as (… ?? '').toLowerCase()==='true' (databasePool.ts:88) — absent means off, but no literal default token exists to compare"
+  "mcp-server~DATABASE_SSL~DATABASE_SSL~EXEMPT~~~parsed as (… ?? '').toLowerCase()==='true' (config/database.ts) — absent means off, but no literal default token exists to compare"
   "mcp-server~LOG_LEVEL~LOG_LEVEL~CODE~mcp-server/src/utils/logger.ts~process\\.env\\.LOG_LEVEL \\|\\| '([^']*)'~"
   # ---------------------------------------------------------------------------
   # READ THIS BEFORE DELETING THIS DECLARATION. It looks dead and is NOT.
@@ -250,9 +253,10 @@ DEFAULT_CONTRACT=(
   # once again pre-empts the code. Probe 4d below is that exact mutation.
   # ---------------------------------------------------------------------------
   "mcp-server~MANDREL_PROJECT_SCOPE_GUARD~MANDREL_PROJECT_SCOPE_GUARD~PASSTHROUGH~~~soak over, guard enforcing: compose states no opinion so the code's fail-closed default (enforce) is reached; empty->enforce proved in projectScopeGuardPassthrough.contract.test.ts"
-  # Embedder selection — the wire added by this branch. TWO readers, one per service,
-  # each with its own literal default; both rows must agree with the same compose value.
-  "mcp-server~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~mcp-server/src/config/embeddingConfig.ts~envStr\\('MANDREL_EMBEDDER', *'([^']*)'\\)~"
+  # Embedder selection — the wire added by this branch. TWO readers, one per service, both
+  # defaulting to EMBEDDER_DEFAULTS.key in @mandrel/contracts; both rows read that one
+  # declaration and must agree with the same compose value.
+  "mcp-server~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~packages/contracts/src/embedderGeometry.ts~EMBEDDER_DEFAULTS = Object\\.freeze\\(\\{ key: '([^']*)' \\}~"
   # Ollama endpoint for the gemma embedder. ONE reader: only the
   # mcp-server embeds; the Command backend has no row because it has no reader.
   "mcp-server~MANDREL_OLLAMA_ENDPOINT~MANDREL_OLLAMA_ENDPOINT~CODE~mcp-server/src/config/embeddingConfig.ts~envStr\\('MANDREL_OLLAMA_ENDPOINT', *'([^']*)'\\)~"
@@ -282,7 +286,7 @@ DEFAULT_CONTRACT=(
   "mandrel-command-backend~DATABASE_USER~POSTGRES_USER~CODE~mandrel-command/backend/src/config/environment.ts~process\\.env\\.DATABASE_USER \\|\\| '([^']*)'~"
   "mandrel-command-backend~DATABASE_SSL~DATABASE_SSL~EXEMPT~~~parsed as (… ?? '').toLowerCase()==='true' (connection.ts:27) — absent means off, but no literal default token exists to compare"
   "mandrel-command-backend~MCP_AUTH_TOKEN~MCP_AUTH_TOKEN~PASSTHROUGH~~~real credential; empty means 'send no Authorization header', which is exactly environment.ts:140's own default"
-  "mandrel-command-backend~MANDREL_AGENT_TOKEN~MANDREL_AGENT_TOKEN~PASSTHROUGH~~~real credential (inbound); empty means the agent path is CLOSED and POST /api/git/push-stats falls back to user-JWT auth, which is exactly environment.ts's own default"
+  "mandrel-command-backend~MANDREL_AGENT_TOKEN~MANDREL_AGENT_TOKEN~PASSTHROUGH~~~real credential (inbound); empty means the agent path is CLOSED and the task-attachment routes fall back to user-JWT auth, which is exactly environment.ts's own default"
   # No literal code default: environment.ts:122-127 throws in production and generates
   # a random dev secret otherwise. The compose value is a placeholder that every live
   # tenant overrides in its env file.
@@ -296,7 +300,7 @@ DEFAULT_CONTRACT=(
   # LESS query logging on customer instances) and the row became an ordinary CODE row.
   # That is the intended lifecycle of an exception here: visible, justified, temporary.
   "mandrel-command-backend~DB_LOG_LEVEL~DB_LOG_LEVEL~CODE~mandrel-command/backend/src/config/logger.ts~level: process\\.env\\.DB_LOG_LEVEL \\|\\| '([^']*)'~"
-  "mandrel-command-backend~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~mandrel-command/backend/src/config/embeddingColumn.ts~process\\.env\\.MANDREL_EMBEDDER \\|\\| '([^']*)'~"
+  "mandrel-command-backend~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~packages/contracts/src/embedderGeometry.ts~EMBEDDER_DEFAULTS = Object\\.freeze\\(\\{ key: '([^']*)' \\}~"
 
   # --- one-compose fold: declarations moved from the 7 gitignored
   # --- per-tenant overrides into the tracked base, so they enter this contract ----
@@ -313,7 +317,12 @@ DEFAULT_CONTRACT=(
   "mcp-server~MANDREL_TOOLLIST_MODE~MANDREL_TOOLLIST_MODE~CODE~mcp-server/src/config/toolSurfaceConfig.ts~envEnum\\('MANDREL_TOOLLIST_MODE', TOOLLIST_MODES, '([^']*)'\\)~"
   "mcp-server~MANDREL_ACTOR_COMPOSITE_ENABLED~MANDREL_ACTOR_COMPOSITE_ENABLED~CODE~mcp-server/src/config/actorIdentityConfig.ts~COMPOSITE_ENABLED_DEFAULT = (true|false)~"
   "mcp-server~MANDREL_ANCHOR_STRICT_SESSION_KEYING~MANDREL_ANCHOR_STRICT_SESSION_KEYING~CODE~mcp-server/src/config/reliableThreadingConfig.ts~ANCHOR_STRICT_SESSION_KEYING_DEFAULT = (true|false)~"
-  "mcp-server~MANDREL_ACTOR_PROJECT_STATE_ENABLED~MANDREL_ACTOR_PROJECT_STATE_ENABLED~CODE~mcp-server/src/config/actorProjectStateConfig.ts~ACTOR_PROJECT_STATE_ENABLED_DEFAULT = (true|false)~"
+  # pins the fallback the env read actually uses (taskStageConfig.ts PUNCH_RULES_CONFIG).
+  "mcp-server~MANDREL_PUNCH_RULES~MANDREL_PUNCH_RULES~CODE~mcp-server/src/config/taskStageConfig.ts~envPunchRules\\('MANDREL_PUNCH_RULES', '([^']*)'\\)~"
+  # DIVERGES, deliberately: the bundled install and the fleet emit one JSON
+  # object per console line for the log shipper; the code default stays `text` so a bare
+  # `node` start keeps the human-readable line. The regex pins the code side.
+  "mcp-server~MANDREL_LOG_FORMAT~MANDREL_LOG_FORMAT~DIVERGES~mcp-server/src/config/logFormatConfig.ts~envEnum\\('MANDREL_LOG_FORMAT', LOG_FORMATS, '([^']*)'\\)~text"
 
   # --- BRANCH MODEL ---------------------------------------
   # BRANCH-1 declared limbs + BRANCH-2 terminality.
@@ -395,7 +404,12 @@ DEFAULT_CONTRACT=(
 # Floor 75 -> 76 (round 2): the belief extra-exclusion-prefix passthrough.
 # Floor 76 -> 77: the SUBQ_API_KEY passthrough. Raised because the
 # population GREW by one.
-DEFAULT_CONTRACT_FLOOR=77
+# Floor 77 -> 78: the MANDREL_PUNCH_RULES declaration with its CODE row.
+# Floor 78 -> 79: the MANDREL_LOG_FORMAT DIVERGES row.
+# Floor 80 -> 78: the two rows for the retired scope-resolution and actor-project-state settings are
+# deleted with their settings, so the floor drops by those two rows.
+# Floor 78 -> 80 -> 78: the two project-access CODE rows were added, then deleted with their settings.
+DEFAULT_CONTRACT_FLOOR=78
 
 # =============================================================================
 # THE CHECKER — written to a temp file so the mutation probes in section 4 can run
@@ -712,8 +726,8 @@ probe_compose() { # <label> <sed expression> <expected substring in the RED outp
 }
 
 # 4a. THE HEADLINE CASE: a compose default silently contradicting its code default.
-probe_compose "compose default flipped (MANDREL_EMBEDDER minilm -> gemma)" \
-  's|\${MANDREL_EMBEDDER:-minilm}|${MANDREL_EMBEDDER:-gemma}|' \
+probe_compose "compose default flipped (MANDREL_EMBEDDER gemma -> minilm)" \
+  's|\${MANDREL_EMBEDDER:-gemma}|${MANDREL_EMBEDDER:-minilm}|' \
   "COMPOSE DEFAULT CONTRADICTS THE CODE"
 
 # 4b. A boolean posture flag flipped in compose only — the "hardening never reached
@@ -744,7 +758,7 @@ probe_compose "hardcoded default reintroduced with the RIGHT value (passthrough 
 
 # 4e. A new defaulted declaration with no contract row.
 probe_compose "new undeclared flag (a defaulted declaration with no row)" \
-  's|^\( *\)MANDREL_EMBEDDER: "\${MANDREL_EMBEDDER:-minilm}"|&\n\1MANDREL_PROBE_NEW_FLAG: "${MANDREL_PROBE_NEW_FLAG:-nope}"|' \
+  's|^\( *\)MANDREL_EMBEDDER: "\${MANDREL_EMBEDDER:-gemma}"|&\n\1MANDREL_PROBE_NEW_FLAG: "${MANDREL_PROBE_NEW_FLAG:-nope}"|' \
   "NO contract row"
 
 # 4f. A PASSTHROUGH that stops being a passthrough — an empty default replaced by a
@@ -767,22 +781,22 @@ fi
 # 4h. MUTATE THE **CODE** SIDE, not the compose side. This is the direction the whole
 #     test exists for: someone hardens a code default and the fleet never gets it.
 CODE_DIR="$TMPD/code-mutant"
-mkdir -p "$CODE_DIR/mcp-server/src/config"
-cp "$REPO_DIR_REAL/mcp-server/src/config/embeddingConfig.ts" "$CODE_DIR/mcp-server/src/config/"
-sed -i "s|envStr('MANDREL_EMBEDDER', *'minilm')|envStr('MANDREL_EMBEDDER', 'gemma')|g" \
-  "$CODE_DIR/mcp-server/src/config/embeddingConfig.ts"
-if diff -q "$REPO_DIR_REAL/mcp-server/src/config/embeddingConfig.ts" \
-           "$CODE_DIR/mcp-server/src/config/embeddingConfig.ts" >/dev/null; then
+mkdir -p "$CODE_DIR/packages/contracts/src"
+cp "$REPO_DIR_REAL/packages/contracts/src/embedderGeometry.ts" "$CODE_DIR/packages/contracts/src/"
+sed -i "s|EMBEDDER_DEFAULTS = Object.freeze({ key: 'gemma' }|EMBEDDER_DEFAULTS = Object.freeze({ key: 'minilm' }|g" \
+  "$CODE_DIR/packages/contracts/src/embedderGeometry.ts"
+if diff -q "$REPO_DIR_REAL/packages/contracts/src/embedderGeometry.ts" \
+           "$CODE_DIR/packages/contracts/src/embedderGeometry.ts" >/dev/null; then
   fail "[code-side mutation] the sed did not land — probe proves nothing"
 else
-  pass "[code-side mutation] mutation LANDED in embeddingConfig.ts (minilm -> gemma)"
+  pass "[code-side mutation] mutation LANDED in embedderGeometry.ts (gemma -> minilm)"
   # Only the mutated file needs to exist under the fake root; every other row's file
   # will be unreadable there, which is itself a RED — so narrow the rows to the one
   # under test, keeping the probe's signal unambiguous.
   ONE_ROW="$TMPD/one-row.txt"
-  printf '%s\n' "mcp-server~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~mcp-server/src/config/embeddingConfig.ts~envStr\\('MANDREL_EMBEDDER', *'([^']*)'\\)~" >"$ONE_ROW"
+  printf '%s\n' "mcp-server~MANDREL_EMBEDDER~MANDREL_EMBEDDER~CODE~packages/contracts/src/embedderGeometry.ts~EMBEDDER_DEFAULTS = Object\\.freeze\\(\\{ key: '([^']*)' \\}~" >"$ONE_ROW"
   ONE_COMPOSE="$TMPD/one-compose.yml"
-  printf 'services:\n  mcp-server:\n    environment:\n      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-minilm}"\n' >"$ONE_COMPOSE"
+  printf 'services:\n  mcp-server:\n    environment:\n      MANDREL_EMBEDDER: "${MANDREL_EMBEDDER:-gemma}"\n' >"$ONE_COMPOSE"
   # control for THIS probe: same single row against the UNMUTATED tree -> GREEN
   if run_checker "$ONE_COMPOSE" "$REPO_DIR_REAL" "$ONE_ROW" >/dev/null; then
     pass "[code-side mutation] single-row control against the real tree is GREEN"

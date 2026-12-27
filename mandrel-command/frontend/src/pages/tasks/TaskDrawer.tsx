@@ -546,7 +546,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                     `Builder` / `builder (P3 Insight)` stop being three actors — but an
                     unlisted value like 'Operator + Coordinator' stays perfectly legal, because
                     `tasks.assigned_to` is free-form and nothing rejects it. The cap is the
-                    COLUMN's, via config/fieldLimits — the same number the zod schema reads. */}
+                    COLUMN's, via config/fieldLimits. */}
                 <Combobox
                   value={content.assigned_to}
                   onChange={(v) => set('assigned_to', v)}

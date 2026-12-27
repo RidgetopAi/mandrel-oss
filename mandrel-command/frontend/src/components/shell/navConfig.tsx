@@ -35,6 +35,9 @@
  * distinct from the Decisions "why ledger" screen. Carries a live open-count badge
  * (Sidebar.tsx), rendered by item id rather than as static config (the count is a
  * network read, not a compile-time value). 14 entries now (11 content + 3 utility).
+ *
+ * REPORTS IS THE FOURTH ADDITION: agent-sent reports, newest first, with an unread
+ * badge (Sidebar.tsx ReportsBadge). 15 entries now (12 content + 3 utility).
  */
 import type React from 'react';
 import {
@@ -46,6 +49,7 @@ import {
   PunchIcon,
   DecisionsIcon,
   DecisionInboxIcon,
+  ReportsIcon,
   AnalyticsIcon,
   TreeWalkerIcon,
   ProjectsIcon,
@@ -97,6 +101,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: 'punch', label: 'Punch List', to: '/punch', icon: PunchIcon },
       { id: 'decisions', label: 'Decisions', to: '/decisions', icon: DecisionsIcon },
       { id: 'decision-inbox', label: 'Decision Inbox', to: '/decisions/inbox', icon: DecisionInboxIcon },
+      { id: 'reports', label: 'Reports', to: '/reports', icon: ReportsIcon },
     ],
   },
   {

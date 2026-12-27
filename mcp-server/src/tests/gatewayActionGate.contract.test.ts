@@ -33,7 +33,10 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
+import { principalCtx } from './helpers/principalCtx.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 
 const STAMP = Date.now();
@@ -72,12 +75,12 @@ afterAll(async () => {
 describe('ACTION-gate keyed on the RESOLVED opId (mutation-probe)', () => {
   test('P1: gateway context.store creates + attributes a session (gate keyed on context_store)', async () => {
     ActiveSessionStore.clear(CONN_STORE);
-    await dispatchGateway('project', { action: 'switch', project: projId }, { connectionId: CONN_STORE });
+    await dispatchGateway('project', { action: 'switch', project: projId }, principalCtx(CONN_STORE));
 
     const resp = await dispatchGateway(
       'context',
       { action: 'store', content: 'gateway action-gate probe', type: 'completion' },
-      { connectionId: CONN_STORE },
+      principalCtx(CONN_STORE),
     );
     expect(resp.isError).not.toBe(true);
 
@@ -93,13 +96,13 @@ describe('ACTION-gate keyed on the RESOLVED opId (mutation-probe)', () => {
 
   test('P2: passive gateway context.search creates ZERO sessions', async () => {
     ActiveSessionStore.clear(CONN_PASSIVE);
-    await dispatchGateway('project', { action: 'switch', project: projId }, { connectionId: CONN_PASSIVE });
+    await dispatchGateway('project', { action: 'switch', project: projId }, principalCtx(CONN_PASSIVE));
     const before = await sessionRowsForProject();
 
     const resp = await dispatchGateway(
       'context',
       { action: 'search', query: 'nothing here' },
-      { connectionId: CONN_PASSIVE },
+      principalCtx(CONN_PASSIVE),
     );
     expect(resp.isError).not.toBe(true);
 
@@ -109,10 +112,10 @@ describe('ACTION-gate keyed on the RESOLVED opId (mutation-probe)', () => {
 
   test('P3: gateway session.start does NOT pre-spawn via the gate (exactly one session)', async () => {
     ActiveSessionStore.clear(CONN_SESSION);
-    await dispatchGateway('project', { action: 'switch', project: projId }, { connectionId: CONN_SESSION });
+    await dispatchGateway('project', { action: 'switch', project: projId }, principalCtx(CONN_SESSION));
     const before = await sessionRowsForProject();
 
-    const resp = await dispatchGateway('session', { action: 'start' }, { connectionId: CONN_SESSION });
+    const resp = await dispatchGateway('session', { action: 'start' }, principalCtx(CONN_SESSION));
     expect(resp.isError).not.toBe(true);
 
     // session_start opens exactly ONE session; a pre-spawn would have created a second row

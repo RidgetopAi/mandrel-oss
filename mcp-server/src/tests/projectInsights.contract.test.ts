@@ -58,7 +58,7 @@ import { Pool } from 'pg';
 
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { SmartSearchHandler } from '../handlers/smartSearch.js';
 import {
   HEALTH_LEVEL_NO_DATA,

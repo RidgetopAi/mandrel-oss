@@ -84,7 +84,7 @@ function populated(): DaySummaryData {
     decisions: [{ title: 'Session identity: one normalized actor per session.', id: DEC_ID }],
     tasksCompleted: {
       count: 9,
-      items: [{ title: 'Thread actor through callMcpEndpoint', id: TASK_ID }],
+      items: [{ title: 'Thread actor through the proxy seam', id: TASK_ID }],
     },
     byActor: [
       { actor: 'coordinator', count: 6 },

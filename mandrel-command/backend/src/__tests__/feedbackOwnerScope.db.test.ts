@@ -15,7 +15,7 @@
  * =============================================================================
  * The first fix scoped on `username`, which is a RECYCLABLE HANDLE, so it was still a
  * leak. `req.user` is DB-DERIVED, not JWT-derived: `authenticateToken` re-reads the row
- * from `admin_users` on every request, so a username change takes effect on the next
+ * from `principals` on every request, so a username change takes effect on the next
  * call with no re-login and no new token. Any authenticated user may rewrite their own
  * username through `PUT /api/users/profile` (authenticateToken only; the sole constraint
  * is that the name is not currently taken). Vacate a username, claim it from another
@@ -26,7 +26,7 @@
  * =============================================================================
  * THE DECISION THIS ENCODES
  * =============================================================================
- * OWN-ROWS-ONLY, keyed on `feedback.user_id` -> `admin_users.id` (migration 077): a
+ * OWN-ROWS-ONLY, keyed on `feedback.user_id` -> `principals.id` (migration 077): a
  * gen_random_uuid() primary key that no endpoint rewrites and that is never reissued.
  * There is deliberately NO admin bypass: a feedback inbox, if we ever want one, is a
  * separate endpoint designed for that job, not a role check bolted onto a leaking list.
@@ -144,7 +144,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
       [NAME_A, NAME_B, NAME_EMPTY, NAME_VICTIM, NAME_VICTIM_NEW, NAME_ATTACKER, NAME_LABEL],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [ALL_IDS]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [ALL_IDS]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [ALL_IDS]);
   };
 
   beforeAll(async () => {
@@ -159,7 +159,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
     const seededHash = await AuthService.hashPassword(SEEDED_PASSWORD);
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active) VALUES
         ($1,$6,'fba@x.test',$13,'user',true),
         ($2,$7,'fbb@x.test',$13,'user',true),
         ($3,$8,'fbc@x.test',$13,'user',true),
@@ -301,7 +301,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
   // This is not hypothetical. Measured on the live fleet 2026-08-09, per tenant
   // container, with:
   //   docker exec mandrel-<t>-postgres psql -U mandrel -d mandrel -tAc \
-  //     "SELECT count(*) FROM feedback f LEFT JOIN admin_users u ON u.username=f.username
+  //     "SELECT count(*) FROM feedback f LEFT JOIN principals u ON u.username=f.username
   //      WHERE u.id IS NULL;"
   // the operator tenant returns 3 and the contoso tenant returns 0 — feedback lives in
   // per-tenant databases and the username->id join resolves differently in each. The
@@ -333,7 +333,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
       expect(rows[0].user_id).toBeNull();
       expect(rows[0].message).toBe(`unowned ${MARK_ORPHAN}`);
       // and the label really does name a LIVE account — otherwise the next test is vacuous
-      const live = await pool.query('SELECT id FROM admin_users WHERE username = $1', [
+      const live = await pool.query('SELECT id FROM principals WHERE username = $1', [
         rows[0].username,
       ]);
       expect(live.rows.map((r) => r.id)).toEqual([U_LABEL]);
@@ -360,7 +360,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
 
       // 2. the victim renames themselves away through the REAL profile endpoint,
       //    vacating the handle. No admin involved; no re-login; the same token stays
-      //    valid because authenticateToken re-reads admin_users on every request.
+      //    valid because authenticateToken re-reads principals on every request.
       const vacate = await request(app)
         .put('/api/users/profile')
         .set('Authorization', `Bearer ${tokens.victim}`)
@@ -378,7 +378,7 @@ describeDb('GET /api/feedback returns only the caller\'s own submissions', () =>
       // the attack landed: the attacker's row now carries the victim's old handle, and
       // the victim's feedback row still carries it as its stale label.
       const { rows } = await pool.query(
-        'SELECT id, username FROM admin_users WHERE id = ANY($1::uuid[]) ORDER BY id',
+        'SELECT id, username FROM principals WHERE id = ANY($1::uuid[]) ORDER BY id',
         [[U_VICTIM, U_ATTACKER]]
       );
       expect(rows.map((r) => r.username)).toEqual([NAME_VICTIM_NEW, NAME_VICTIM]);

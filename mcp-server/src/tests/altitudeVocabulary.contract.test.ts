@@ -45,6 +45,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
 import { ALTITUDES, RESPONSE_FORMAT_TO_ALTITUDE } from '../config/altitudeConfig.js';
 import { AIDIS_TOOL_DEFINITIONS } from '../config/toolDefinitions.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `altitude-conn-${STAMP}`;
@@ -78,7 +79,7 @@ let ctxId: string;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /** The two channels, separately — because the whole point is that they move together. */
@@ -115,7 +116,7 @@ describe('ONE volume vocabulary — altitude, on every read tool, in both channe
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
     // Several rows so a list response is a LIST — a one-row list can hide a per-row defect.
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) {

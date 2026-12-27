@@ -1,45 +1,20 @@
 /**
- * `tasks.stage` <-> `tasks.status` SYNC Contract Test (migration 101, 
- * Punch List lane A).
+ * `tasks.stage` <-> `tasks.status` SYNC contract test, run against the live trigger.
  *
- * Asserts the trigger's four required cases, plus the FIRING-ORDER property this migration's
- * header claims: a stage='merged' write must stamp `closed_at` AND `completed_at` in the SAME
- * statement, which only happens if migrations 098/099's triggers see the FINAL status this
- * trigger computed — i.e. tasks_stage_status_sync genuinely runs BEFORE them, not merely that
- * the two migrations' triggers happen to agree by luck.
+ * Asserts the trigger's four required cases, plus the FIRING-ORDER property: a stage='merged'
+ * write must stamp `closed_at` AND `completed_at` in the SAME statement, which only happens if the
+ * completed_at / closed_at triggers see the FINAL status this trigger computed — i.e.
+ * tasks_stage_status_sync genuinely runs BEFORE them.
  *
- * Extended for migration 103: 101 minted `blocked` into
- * stage `ready` (a NON-pickable row landing in the picker's pick lane) at two sites — the
- * one-time backfill and rule (a)'s bare-INSERT branch — and left stage untouched when a task
- * was cancelled, contradicting its own column comment ("or NULL for a cancelled task"). 103
- * fixes both mint sites to target `draft`, makes a cancel ALWAYS null the stage, backfills the
- * rows 101 already polluted, and preserves the blocked/claimed carve-out. The cases below pin:
- * the new mint target (never `ready`), the cancel-nulls-stage fix at both the SQL and TOOL
- * surface, the carve-out control (blocking a claimed task must still resume at `claimed`), and
- * the data migration.
+ * Also pins: a blocked task is never minted into `ready` (a non-pickable row in the pick lane),
+ * a cancel always nulls the stage (SQL and tool surface), blocking a claimed task still resumes
+ * at `claimed`, and a stage derived from status=todo is `draft`, never `ready`.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { db } from '../config/database.js';
 import { tasksRoutes } from '../routes/tasks.routes.js';
 import { validateToolArguments } from '../middleware/validation.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-// src/tests/ -> mcp-server/database/migrations/103_stage_never_mints_ready_for_blocked.sql
-// Read (not re-typed) so the mutation probe "delete the data migration -> (7) goes RED"
-// actually exercises the shipped file, not a hand-copied restatement of it.
-const MIGRATION_103 = resolve(
-  __dirname, '../../database/migrations/103_stage_never_mints_ready_for_blocked.sql',
-);
-const MIGRATION_103_SQL = readFileSync(MIGRATION_103, 'utf8');
-// Migration 107: todo derives draft, not ready. Same read-from-disk rule.
-const MIGRATION_107 = resolve(
-  __dirname, '../../database/migrations/107_todo_derives_draft_not_ready.sql',
-);
-const MIGRATION_107_SQL = readFileSync(MIGRATION_107, 'utf8');
 
 const STAMP = Date.now();
 const PROJ_NAME = `task-stage-sync-${STAMP}`;
@@ -85,9 +60,6 @@ beforeAll(async () => {
     `INSERT INTO projects (name, description) VALUES ($1, 'stage sync contract') RETURNING id`,
     [PROJ_NAME]);
   projectId = p.rows[0].id;
-  // Install migration 107's trigger body (idempotent CREATE OR REPLACE) so the suite measures
-  // the shipped file even on a DB that has not yet had it applied.
-  await db.query(MIGRATION_107_SQL);
 });
 
 afterAll(async () => {
@@ -95,7 +67,7 @@ afterAll(async () => {
   await db.query(`DELETE FROM projects WHERE id = $1`, [projectId]);
 });
 
-describe('migration 101 — tasks_stage_status_sync', () => {
+describe('tasks_stage_status_sync', () => {
   test('CASE 1: stage=merged sets status=completed AND closed_at (firing-order proof)', async () => {
     const id = await makeTask('todo');
     await db.query(`UPDATE tasks SET stage = 'merged' WHERE id = $1`, [id]);
@@ -186,7 +158,7 @@ describe('migration 101 — tasks_stage_status_sync', () => {
   });
 });
 
-describe('migration 103 — blocked never mints ready; cancel clears stage', () => {
+describe('blocked never mints ready; cancel clears stage', () => {
   const PROJ_NAME_2 = `task-stage-sync-b-${STAMP}`;
   let projectId2: string;
 
@@ -265,58 +237,13 @@ describe('migration 103 — blocked never mints ready; cancel clears stage', () 
     expect(resumedRow.stage).not.toBe('ready');
     expect(resumedRow.status).toBe('in_progress');
   });
-
-  // ── (7) BACKFILL ────────────────────────────────────────────────────────────────────────
-  test('(7) backfill moves every stage=ready/status=blocked row to draft, and nothing else', async () => {
-    // Seed the polluted signature directly (bypasses the mint path via an explicit UPDATE,
-    // which rule (a)'s carve-out still honors verbatim on an UPDATE — see case (5) above).
-    const polluted1 = await makeTask('todo', 'ready');
-    await db.query(`UPDATE tasks SET status = 'blocked', stage = 'ready' WHERE id = $1`, [polluted1]);
-    const polluted2 = await makeTask('todo', 'ready');
-    await db.query(`UPDATE tasks SET status = 'blocked', stage = 'ready' WHERE id = $1`, [polluted2]);
-    expect((await readRow(polluted1)).stage).toBe('ready');
-    expect((await readRow(polluted2)).stage).toBe('ready');
-
-    // Controls: rows in OTHER (stage, status) pairs that must NOT be touched by the backfill.
-    const controlClaimed = await makeTask('in_progress', 'claimed');
-    const controlDraftBlocked = await makeTask('blocked'); // already draft via the mint fix
-    const controlReadyTodo = await makeTask('todo', 'ready');
-
-    const before = await db.query(
-      `SELECT count(*)::int AS n FROM tasks WHERE stage = 'ready' AND status = 'blocked'`,
-    );
-    expect(before.rows[0].n).toBeGreaterThanOrEqual(2);
-
-    // Execute the ACTUAL migration 103 FILE (read from disk above, byte-for-byte what
-    // migrate.ts runs via `db.query(migration.content)`) — NOT a hand-typed restatement of
-    // its SQL. A mutant that deletes migration 103's PART 1 data migration changes what this
-    // call executes, so the assertions below go RED for that mutant; a restated UPDATE
-    // (the prior version of this test) would stay GREEN regardless of what the shipped file
-    // contains, which is exactly the hollowness the walkthrough critic flagged.
-    await db.query(MIGRATION_103_SQL);
-
-    const after = await db.query(
-      `SELECT count(*)::int AS n FROM tasks WHERE stage = 'ready' AND status = 'blocked'`,
-    );
-    expect(after.rows[0].n).toBe(0);
-
-    expect((await readRow(polluted1)).stage).toBe('draft');
-    expect((await readRow(polluted2)).stage).toBe('draft');
-    expect((await readRow(controlClaimed)).stage).toBe('claimed');
-    expect((await readRow(controlDraftBlocked)).stage).toBe('draft');
-    expect((await readRow(controlReadyTodo)).stage).toBe('ready');
-  });
 });
 
-describe('migration 107 — a stage derived from status=todo is draft, never ready', () => {
+describe('a stage derived from status=todo is draft, never ready', () => {
   const COMPLETE_PUNCH = {
     doneWhen: [{ text: 'it works', owner: 'lane', proof: 'a test' }],
     proofKind: 'test',
   };
-
-  // The 103 describe above re-runs migration 103's file, which restores 103's trigger body
-  // (todo->ready). Re-apply 107 on top, exactly as the migration runner orders them.
-  beforeAll(async () => { await db.query(MIGRATION_107_SQL); });
 
   async function createViaTool(args: Record<string, unknown>) {
     return viaPublicTool(
@@ -374,34 +301,5 @@ describe('migration 107 — a stage derived from status=todo is draft, never rea
     const row = await readRow(id);
     expect(row.stage).toBe('ready');
     expect(row.status).toBe('todo');
-  });
-
-  // ── (4) data repair ────────────────────────────────────────────────────────────────────
-  test('(4) migration 107 moves ready rows lacking doneWhen to draft, spares those with it, and is idempotent', async () => {
-    const insertReady = async (metadata: unknown) => (await db.query(
-      `INSERT INTO tasks (project_id, title, type, priority, status, stage, metadata)
-       VALUES ($1, 'repair seed', 'general', 'medium', 'todo', 'ready', $2::jsonb) RETURNING id`,
-      [projectId, JSON.stringify(metadata)])).rows[0].id as string;
-
-    const noPunch = await insertReady({});
-    const punchNoDone = await insertReady({ punch: { proofKind: 'test' } });
-    const complete = await insertReady({ punch: COMPLETE_PUNCH });
-    const claimed = await makeTask('in_progress', 'claimed');
-    for (const id of [noPunch, punchNoDone, complete]) expect((await readRow(id)).stage).toBe('ready');
-
-    await db.query(MIGRATION_107_SQL);
-    expect((await readRow(noPunch)).stage).toBe('draft');
-    expect((await readRow(punchNoDone)).stage).toBe('draft');
-    expect((await readRow(complete)).stage).toBe('ready');
-    expect((await readRow(claimed)).stage).toBe('claimed');
-
-    // Second run: nothing left matching the signature, so the repair UPDATE moves 0 rows.
-    const left = await db.query(
-      `SELECT count(*)::int AS n FROM tasks
-        WHERE stage = 'ready' AND (metadata #>> '{punch,doneWhen}') IS NULL`);
-    expect(left.rows[0].n).toBe(0);
-    await db.query(MIGRATION_107_SQL);
-    expect((await readRow(noPunch)).stage).toBe('draft');
-    expect((await readRow(complete)).stage).toBe('ready');
   });
 });

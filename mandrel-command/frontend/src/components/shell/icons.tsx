@@ -111,6 +111,14 @@ export const DecisionInboxIcon: React.FC<IconProps> = (p) => (
   </Glyph>
 );
 
+/** Reports nav icon — a page with text lines. */
+export const ReportsIcon: React.FC<IconProps> = (p) => (
+  <Glyph {...p}>
+    <path d="M6 3h8l4 4v14H6z" />
+    <path d="M14 3v4h4M9 12h6M9 16h6" />
+  </Glyph>
+);
+
 // ── Insight ───────────────────────────────────────────────────────────────────
 export const AnalyticsIcon: React.FC<IconProps> = (p) => (
   <Glyph {...p}>

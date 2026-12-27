@@ -48,7 +48,7 @@ import app from '../server';
 import { AuthService } from '../services/auth';
 import { db } from '../database/connection';
 import { API_TOKEN_CONFIG, API_TOKEN_GOLDEN_VECTOR } from '../config/apiTokens';
-import { hashApiToken } from '../services/apiTokens';
+import { hashApiToken, validateTokenRole } from '../services/apiTokens';
 import { logger, securityLogger, dbLogger, requestLogger } from '../config/logger';
 
 // Dedicated `b0bf..` prefix: this suite shares ONE database with the others.
@@ -73,7 +73,7 @@ describeDb('Settings → API tokens (/api/api-tokens)', () => {
   const cleanup = async () => {
     await pool.query('DELETE FROM api_tokens WHERE user_id = ANY($1::uuid[])', [USERS]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [USERS]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [USERS]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [USERS]);
   };
 
   const rawRow = async (id: string) =>
@@ -86,7 +86,7 @@ describeDb('Settings → API tokens (/api/api-tokens)', () => {
       const username = `tokuser${i}`;
       const role = id === U_PLAIN ? 'user' : 'admin';
       await pool.query(
-        `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+        `INSERT INTO principals (id, username, email, password_hash, role, is_active)
          VALUES ($1,$2,$3,'$2b$04$notarealhashnotarealhashno',$4,true)`,
         [id, username, `${username}@x.test`, role]
       );
@@ -234,6 +234,51 @@ describeDb('Settings → API tokens (/api/api-tokens)', () => {
     });
   });
 
+  describe('role scope (migration 114, an earlier decision D6)', () => {
+    it('defaults to full when no role is given, and the stored row says full', async () => {
+      const res = await as(U_A).create({ name: 'default role' });
+      expect(res.status).toBe(201);
+      plaintexts.push(res.body.data.plaintext);
+      expect(res.body.data.token.role).toBe('full');
+      expect((await rawRow(res.body.data.token.id)).role).toBe('full');
+    });
+
+    it.each(['worker', 'critic', 'read', 'full'])('creating a %s token stores that role and the list shows it', async (role) => {
+      const res = await as(U_A).create({ name: `role ${role}`, role });
+      expect(res.status).toBe(201);
+      plaintexts.push(res.body.data.plaintext);
+      expect(res.body.data.token.role).toBe(role);
+      expect((await rawRow(res.body.data.token.id)).role).toBe(role);
+      const listed = (await as(U_A).get()).body.data.tokens.find((t: { id: string }) => t.id === res.body.data.token.id);
+      expect(listed.role).toBe(role);
+    });
+
+    it.each(['god', 7, ['critic']])('an unknown role %j is rejected (400) and inserts nothing', async (role) => {
+      const before = (await pool.query('SELECT count(*)::int n FROM api_tokens WHERE user_id = $1', [U_B])).rows[0].n;
+      const res = await as(U_B).create({ name: 'bad role', role });
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/role must be one of full, worker, critic, read/);
+      expect((await pool.query('SELECT count(*)::int n FROM api_tokens WHERE user_id = $1', [U_B])).rows[0].n).toBe(before);
+    });
+
+    it.each(['WORKER', 'READ', ' read', '', ' critic', 'admin', 'root'])('validateTokenRole rejects %j (exact, case-sensitive match)', (role) => {
+      expect(validateTokenRole(role).ok).toBe(false);
+    });
+
+    it('validateTokenRole accepts read', () => {
+      expect(validateTokenRole('read')).toEqual({ ok: true, value: 'read' });
+    });
+
+    it('the database itself refuses a role outside the set', async () => {
+      await expect(
+        pool.query(
+          `INSERT INTO api_tokens (user_id, name, token_hash, display_prefix, role) VALUES ($1,'raw bad',$2,'mdl_rawbad00','root')`,
+          [U_B, sha('raw-bad-role')]
+        )
+      ).rejects.toThrow(/api_tokens_role_check/);
+    });
+  });
+
   describe('list — own tokens only, never the secret', () => {
     it('A sees exactly A\'s tokens with the exact key set; B sees none of them', async () => {
       const resA = await as(U_A).get();
@@ -248,7 +293,7 @@ describeDb('Settings → API tokens (/api/api-tokens)', () => {
         .sort();
       expect(resA.body.data.tokens.map((t: { id: string }) => t.id).sort()).toEqual(dbIds);
       for (const t of resA.body.data.tokens) {
-        expect(Object.keys(t).sort()).toEqual(['createdAt', 'expiresAt', 'id', 'lastUsedAt', 'name', 'prefix']);
+        expect(Object.keys(t).sort()).toEqual(['createdAt', 'expiresAt', 'id', 'lastUsedAt', 'name', 'prefix', 'role']);
       }
 
       const resB = await as(U_B).get();

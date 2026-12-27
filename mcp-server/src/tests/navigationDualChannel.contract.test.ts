@@ -22,7 +22,7 @@ import Ajv from 'ajv';
 
 import { AIDIS_TOOL_DEFINITIONS } from '../config/toolDefinitions.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 

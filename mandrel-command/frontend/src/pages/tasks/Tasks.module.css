@@ -1111,3 +1111,12 @@
 .newTaskBtn {
   margin-left: auto;
 }
+
+.listFoot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+}

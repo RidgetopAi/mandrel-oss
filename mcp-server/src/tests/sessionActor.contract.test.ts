@@ -5,7 +5,6 @@
  * Locks the Phase 1 additive behavior:
  *   - actor is STAMPED on a new session from a DECLARED actor (bridge/MCP surface),
  *     normalized to a stable slug, with metadata (actor_kind, actor_is_anonymous);
- *   - actor is STAMPED from an auth-derived principal via the REST handler path;
  *   - when NO actor is derivable, the session is stamped with the flagged `anonymous`
  *     actor AND the sessions_created_anonymous_actor counter increments (coverage is
  *     measurable) + metadata.actor_is_anonymous is true;
@@ -17,7 +16,6 @@
 import { describe, expect, beforeAll, afterAll, it } from 'vitest';
 import { db } from '../config/database.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
-import { SessionAnalyticsHandler } from '../handlers/sessionAnalytics/analytics/SessionAnalyticsHandler.js';
 import { monitoring } from '../utils/monitoring.js';
 import { projectHandler } from '../handlers/project.js';
 
@@ -59,21 +57,6 @@ describe('Session ACTOR stamping (Phase 1, additive)', () => {
     expect(row.actor).toBe('builder-abc');
     expect(row.metadata.actor).toBe('builder-abc');
     expect(row.metadata.actor_kind).toBe('agent'); // builder- prefix → agent
-    expect(row.metadata.actor_is_anonymous).toBe(false);
-  });
-
-  it('stamps an AUTH-derived actor via the REST handler path', async () => {
-    const result = await SessionAnalyticsHandler.startSession(
-      testProjectId, undefined, undefined, undefined, undefined, undefined, undefined,
-      'operator', // actor as derived by the REST controller (auth sub)
-    );
-    expect(result.success).toBe(true);
-    const sessionId = result.data!.session_id;
-    createdSessionIds.push(sessionId);
-
-    const row = await sessionRow(sessionId);
-    expect(row.actor).toBe('operator');
-    expect(row.metadata.actor_kind).toBe('human');
     expect(row.metadata.actor_is_anonymous).toBe(false);
   });
 

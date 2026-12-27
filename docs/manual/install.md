@@ -6,7 +6,7 @@ Mandrel itself on the host with `npm run dev:*` is a different thing; see
 
 ## Prerequisites
 
-You need a container runtime **with the compose plugin**. Nothing else: PostgreSQL, Redis, Node and
+You need a container runtime **with the compose plugin**. Nothing else: PostgreSQL, Node and
 the embedding model all run inside containers.
 
 ### Linux
@@ -49,7 +49,7 @@ In order:
    `POSTGRES_PASSWORD`, a generated `MCP_AUTH_TOKEN` (the bearer token your agent uses), the
    `MCP_ALLOWED_HOSTS` list (`localhost,127.0.0.1`) and a generated dashboard admin login. Re-running
    keeps every value already in `.env`.
-3. Builds and starts the stack from `docker-compose.yml`: PostgreSQL with pgvector, Redis, the MCP
+3. Builds and starts the stack from `docker-compose.yml`: PostgreSQL with pgvector, the MCP
    server and the dashboard (backend and frontend). It waits until every service is healthy
    (up to 900 seconds; `MANDREL_INSTALL_TIMEOUT` changes that).
 4. Runs `scripts/validate-install.sh`.
@@ -82,13 +82,12 @@ What the host ports are, and the `.env` setting that moves each:
 | 3000 | dashboard | `MANDREL_DASHBOARD_HOST_PORT` |
 | 5000 | dashboard backend (REST API) | `MANDREL_DASHBOARD_API_HOST_PORT` |
 | none | PostgreSQL | `MANDREL_POSTGRES_HOST_PORT` |
-| none | Redis | `MANDREL_REDIS_HOST_PORT` |
 
-All of them are bound to `127.0.0.1` only; nothing is exposed to your network. PostgreSQL and
-Redis have no fixed host port unless you set one: the installed stack never reaches them from
-the host, and a database or Redis you already run on 5432 or 6379 never conflicts. Host tools
-(psql, redis-cli, services run from source) need one: set the setting above. (Docker still gives each a
-random `127.0.0.1` port; `docker compose port postgres 5432` shows it.) `install.sh` prints the
+All of them are bound to `127.0.0.1` only; nothing is exposed to your network. PostgreSQL has
+no fixed host port unless you set one: the installed stack never reaches it from the host, and
+a database you already run on 5432 never conflicts. Host tools (psql, services run from source)
+need one: set the setting above. (Docker still gives it a random `127.0.0.1` port;
+`docker compose port postgres 5432` shows it.) `install.sh` prints the
 MCP endpoint and dashboard URL on whichever ports are in use.
 
 ## Verify
@@ -101,7 +100,7 @@ MCP endpoint and dashboard URL on whichever ports are in use.
 
 It runs everything inside the containers (no host `psql`, `curl` or `node` needed). A good run prints
 `[ok]` lines for the container runtime, `.env`, `MCP_AUTH_TOKEN`, PostgreSQL, the extensions
-`vector`, `pg_trgm`, `pgcrypto` and `uuid-ossp`, Redis, the MCP server's `/health`, and
+`vector`, `pg_trgm`, `pgcrypto` and `uuid-ossp`, the MCP server's `/health`, and
 `embeddings are real`, and ends with `All checks passed.` A failed check prints `[FAIL]` and a
 `hint:` line naming the next thing to look at.
 
@@ -147,7 +146,7 @@ docker compose ps
 docker compose logs --tail=100 mcp-server
 ```
 
-The service names are `postgres`, `redis`, `mcp-server`, `mandrel-command-backend` and
+The service names are `postgres`, `mcp-server`, `mandrel-command-backend` and
 `mandrel-command-frontend`. A slow machine on first build may only need a longer wait:
 `MANDREL_INSTALL_TIMEOUT=1800 ./install.sh`. Re-running `install.sh` is safe.
 

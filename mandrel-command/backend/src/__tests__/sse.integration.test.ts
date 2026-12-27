@@ -491,7 +491,7 @@ describeStreaming('SSE Integration Tests', () => { // db-gate-exempt: see the de
       req.on('data', (chunk: Buffer) => {
         const data = chunk.toString();
         
-        if (data.includes(': keep-alive')) {
+        if (data.includes('event: heartbeat')) {
           heartbeatReceived = true;
           req.abort();
           expect(heartbeatReceived).toBe(true);

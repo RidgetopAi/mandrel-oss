@@ -72,6 +72,8 @@ import {
 } from '../config/handoffCarriedFieldsConfig.js';
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import { currentBranchName } from './branchNames.js';
+import { readCarriedSpineLabel } from '../repos/carriedSpineLabelRepo.js';
 import {
   isUuidOrShortId,
   resolveMintEndpoint,
@@ -401,6 +403,8 @@ export interface ResolvedSpine {
   kind: ResolvableEntity;
   /** A short human handle: a title for a task/decision, a type+snippet for a context. */
   title: string;
+  /** The spine's stored branch name (branch_names), or null/absent when unnamed. */
+  branchName?: string | null;
 }
 
 /**
@@ -433,17 +437,7 @@ export async function resolveCarriedSpine(
       // resolver: `archived_at` is not the resolver's business — it resolves ids, it does
       // not decide what a caller considers live. The table name is chosen from the fixed
       // SPINE_KINDS vocabulary and is never user input; $1 is BOUND.
-      const row = kind === 'context'
-        ? (await pool.query(
-            'SELECT context_type AS kind_label, content AS body FROM contexts' +
-              ' WHERE id = $1 AND archived_at IS NULL',
-            [id],
-          )).rows[0]
-        : (await pool.query(
-            `SELECT title AS kind_label, NULL AS body FROM ${kind === 'task' ? 'tasks' : 'technical_decisions'}` +
-              ' WHERE id = $1 AND archived_at IS NULL',
-            [id],
-          )).rows[0];
+      const row = await readCarriedSpineLabel(pool, kind, id);
       // Archived, or resolved-then-vanished (a delete racing the render). Either way it is
       // NOT a record the reader can stand on, so it reports as unresolved rather than as a
       // live spine — the render then says so in band.
@@ -451,7 +445,7 @@ export async function resolveCarriedSpine(
       const title = kind === 'context'
         ? `${row.kind_label}: ${String(row.body ?? '').replace(/\s+/g, ' ').trim()}`
         : String(row.kind_label ?? '').replace(/\s+/g, ' ').trim();
-      return { kind, title };
+      return { kind, title, branchName: await currentBranchName(projectId, id, pool) };
     } catch {
       // AmbiguousIdError -> never first-match (see the header): treat as unresolved.
       // IdNotFoundError  -> this kind does not have it; try the next.

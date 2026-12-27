@@ -47,12 +47,6 @@ export function isProjectActive(project: ProjectEntity, now: number = Date.now()
   return now - last <= PROJECTS_CONFIG.dormantAfterMs;
 }
 
-/** True when the project carries the real `metadata.is_primary` flag. */
-export function isPrimaryProject(project: ProjectEntity): boolean {
-  const meta = project.metadata as Record<string, unknown> | undefined;
-  return meta?.is_primary === true || meta?.is_primary === 'true';
-}
-
 /**
  * The accent palette for ACTIVE, non-primary project dots. Deterministic per project
  * (stable hash of id) so a card keeps its colour across renders. Primary → teal;
@@ -66,8 +60,8 @@ function hashId(id: string): number {
   return h;
 }
 
-export function projectDotVar(project: ProjectEntity, active: boolean): string {
-  if (isPrimaryProject(project)) return '--teal';
+export function projectDotVar(project: ProjectEntity, active: boolean, primary = false): string {
+  if (primary) return '--teal';
   if (!active) return '--tx-4';
   return ACTIVE_DOT_PALETTE[hashId(project.id) % ACTIVE_DOT_PALETTE.length];
 }

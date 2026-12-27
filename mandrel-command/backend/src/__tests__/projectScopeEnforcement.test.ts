@@ -599,8 +599,8 @@ describe('authorizeProjectPathParam — the router-level door', () => {
         ? Object.keys(route.methods).map((method) => ({ method, path: route.path }))
         : []
     );
-    // Empty-population trap: /:id GET/PUT/DELETE, set-primary, insights, sessions.
-    expect(idRoutes.length).toBeGreaterThanOrEqual(6);
+    // Empty-population trap: /:id GET/PUT/DELETE, insights, sessions.
+    expect(idRoutes.length).toBeGreaterThanOrEqual(5);
     for (const { method, path } of idRoutes) {
       ProjectAccessService.userHasProjectAccess.mockReset();
       ProjectAccessService.userHasProjectAccess.mockResolvedValue(false);

@@ -17,7 +17,7 @@
  *              tokens is reachable).
  *   authz      better-auth says yes but no linked row → 403; linked row deactivated → 403;
  *              linked row role=user → signs in, but API tokens are 403; the role comes from
- *              admin_users, never from better-auth. Unauthenticated → 401. An `mdl_` API
+ *              principals, never from better-auth. Unauthenticated → 401. An `mdl_` API
  *              token is not a dashboard credential → 401.
  *   states     no-match → 401; rate-limited → 429; could-not-check → 503 (never 401). A
  *              non-email identifier never reaches better-auth.
@@ -77,7 +77,7 @@ describeDb('ONE LOGIN: the dashboard signs in through better-auth', () => {
   const cleanup = async () => {
     await pool.query('DELETE FROM api_tokens WHERE user_id = ANY($1::uuid[])', [USERS]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [USERS]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [USERS]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [USERS]);
     await pool.query('DELETE FROM "user" WHERE id = ANY($1::text[])', [BA_USERS]);
   };
 
@@ -107,7 +107,7 @@ describeDb('ONE LOGIN: the dashboard signs in through better-auth', () => {
     }
     const legacyHash = await AuthService.hashPassword(LEGACY_PW);
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, auth_user_id) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, auth_user_id) VALUES
          ($1, '8aca-legacy', '8aca-legacy@x.test', $2,   'admin', true,  NULL),
          ($3, '8aca-owner',  $4,                   NULL, 'admin', true,  $5),
          ($6, '8aca-gone',   '8aca-gone@x.test',   NULL, 'admin', false, $7),
@@ -183,7 +183,7 @@ describeDb('ONE LOGIN: the dashboard signs in through better-auth', () => {
       expect((await login(`${BA_GONE}@customer.test`, 'right')).status).toBe(403);
     });
 
-    it('the ROLE comes from admin_users: a linked role=user row signs in but cannot hold tokens', async () => {
+    it('the ROLE comes from principals: a linked role=user row signs in but cannot hold tokens', async () => {
       const sess = await baSession(BA_PLAIN);
       signIn.mockResolvedValueOnce({ kind: 'ok', authUserId: BA_PLAIN, email: `${BA_PLAIN}@customer.test`, authSessionId: sess });
       const r = await login(`${BA_PLAIN}@customer.test`, 'right');
@@ -285,7 +285,7 @@ describeDb('ONE LOGIN: the dashboard signs in through better-auth', () => {
         .send({ currentPassword: 'anything', newPassword: 'New-Passw0rd!x' });
       expect(r.status).toBe(409);
       expect(r.body.code).toBe('SIGN_IN_MANAGED');
-      const row = (await pool.query('SELECT password_hash FROM admin_users WHERE id = $1', [U_OWNER])).rows[0];
+      const row = (await pool.query('SELECT password_hash FROM principals WHERE id = $1', [U_OWNER])).rows[0];
       expect(row.password_hash).toBeNull();
     });
 
@@ -297,7 +297,7 @@ describeDb('ONE LOGIN: the dashboard signs in through better-auth', () => {
         .send({ email: 'elsewhere@x.test', currentPassword: 'anything' });
       expect(r.status).toBe(409);
       expect(r.body.code).toBe('SIGN_IN_MANAGED');
-      const row = (await pool.query('SELECT email FROM admin_users WHERE id = $1', [U_OWNER])).rows[0];
+      const row = (await pool.query('SELECT email FROM principals WHERE id = $1', [U_OWNER])).rows[0];
       expect(row.email).toBe(OWNER_EMAIL);
     });
   });

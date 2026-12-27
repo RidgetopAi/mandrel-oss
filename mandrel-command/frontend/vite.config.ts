@@ -2,6 +2,17 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import { createRequire } from 'node:module';
+
+// The ONE worker-cap reader shared by all three runner configs. Lives in
+// mandrel-command/shared/ (inside the Docker build context's tree) and is loaded
+// LAZILY, only when a test runner loads this config: the frontend image builds with only
+// frontend/ copied in, so a production `vite build` must never touch it.
+type MaxWorkersHelper = { resolveMaxWorkers: (env?: Record<string, string | undefined>) => number | undefined };
+const loadMaxWorkers = (): number | undefined =>
+  (createRequire(import.meta.url)('../shared/testMaxWorkers.cjs') as MaxWorkersHelper).resolveMaxWorkers();
+
+const workerCap = (n: number | undefined) => (n === undefined ? {} : { maxWorkers: n, minWorkers: n });
 
 /**
  * THE ONE DIRECTORY VITE LOADS `.env*` FILES FROM.
@@ -144,6 +155,10 @@ export default defineConfig(({ mode }) => {
       // Mirror the source layout; only *.test.ts(x) are tests.
       include: ['src/**/*.test.{ts,tsx}'],
       css: false,
+      // MANDREL_TEST_MAX_WORKERS: unset -> undefined -> vitest default; invalid -> throws at config load.
+      // minWorkers defaults to the core count in vitest 1.x, so a cap below it must lower the floor too
+      // or tinypool throws 'minThreads and maxThreads must not conflict'.
+      ...workerCap(mode === 'test' ? loadMaxWorkers() : undefined),
     },
   };
 });

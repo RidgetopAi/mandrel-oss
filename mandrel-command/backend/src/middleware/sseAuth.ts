@@ -5,6 +5,7 @@ import { logger } from '../config/logger';
 import { AuthenticatedRequest } from '../types/auth';
 import { ProjectAccessService } from '../services/projectAccess';
 import { markAuthenticator } from './authz';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 /**
  * ─── SSE CONNECT TICKETS ────────────────────────────────────────────────
@@ -384,7 +385,7 @@ export const extractSseProjectContext = async (
     // The authorized-project SET for the no-project-named case. Deny-by-default for
     // everyone who is not an admin; a DB failure here is a 500, never "and therefore
     // everything" (C1).
-    if (user.role === 'admin') {
+    if (roleReachesEveryProject(user.role)) {
       (req as unknown as SseScopedRequest).sseAuthorizedProjectIds = null;
     } else {
       try {

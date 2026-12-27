@@ -121,7 +121,7 @@ export interface ProjectSourceSpec {
  *
  * `body.project_id` (SNAKE case) is in the list above because the same sweep found it is
  * the scope field for `POST /api/tasks` (controllers/task.ts:124), the task bulk update
- * (task.ts:632), context/session updates and `POST /api/git/push-stats` — and
+ * (task.ts:632) and context/session updates — and
  * validation/schemas.ts declares it on seven request bodies. The list originally carried
  * only the camelCase `projectId` because that is the spelling the ONE known defect used.
  * Measured, not remembered: a live probe writing `{"project_id": "<ungranted>"}` reached

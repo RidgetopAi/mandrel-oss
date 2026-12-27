@@ -6,6 +6,7 @@
  * signal) so a card owns its own loading/error. Create writes through the same client. NO
  * axios/generated clients here.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { ProjectEntity, CreateProjectRequest } from '../../api/generated';
@@ -35,7 +36,7 @@ export interface ProjectInsightsData {
 /** GET /api/projects — the portfolio list (real per-project vital signs). */
 export function useProjectList() {
   return useQuery<ProjectEntity[]>({
-    queryKey: ['projects', 'list'],
+    queryKey: queryKeys.projects.lists(),
     queryFn: () => api.projects.list(),
     staleTime: PROJECTS_CONFIG.listStaleMs,
   });
@@ -47,7 +48,7 @@ export function useProjectList() {
  */
 export function useProjectInsights(id: string | null | undefined) {
   return useQuery<ProjectInsightsData>({
-    queryKey: ['projects', 'insights', id],
+    queryKey: queryKeys.projects.insights(id),
     queryFn: () => api.projects.insights(id as string) as Promise<ProjectInsightsData>,
     enabled: Boolean(id),
     staleTime: PROJECTS_CONFIG.insightsStaleMs,
@@ -60,7 +61,7 @@ export function useCreateProject() {
   return useMutation({
     mutationFn: (payload: CreateProjectRequest) => api.projects.create(payload),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['projects', 'list'] });
+      qc.invalidateQueries({ queryKey: queryKeys.projects.lists() });
     },
   });
 }

@@ -5,7 +5,8 @@
  * - Request/response correlation tracking with unique IDs
  * - Performance monitoring with timing and metrics
  * - Error handling with stack traces and context
- * - Log rotation with size and age limits
+ * - Log rotation at a size threshold; rotated files gzip-compressed and kept by age
+ *   (MANDREL_LOG_RETENTION_DAYS) under a byte ceiling (MANDREL_LOG_RETENTION_MAX_MB)
  * - Environment-based log level configuration
  * - MCP-specific logging optimizations
  * 
@@ -20,6 +21,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentLogFormat } from '../config/logFormatConfig.js';
+import { logRetentionDays, logRetentionMaxMb } from '../config/logRetentionConfig.js';
+import { rotateAndPrune, megabytesToBytes } from './logRetention.js';
 
 export type LogLevel = 'error' | 'warn' | 'info' | 'debug' | 'trace';
 
@@ -63,7 +68,6 @@ export interface LoggerConfig {
   level: LogLevel;
   logDir: string;
   maxFileSize: number; // in bytes
-  maxFiles: number;
   enableConsole: boolean;
   enableFile: boolean;
   enablePerformanceLogging: boolean;
@@ -72,27 +76,60 @@ export interface LoggerConfig {
 }
 
 /**
- * Correlation ID management for request tracing
+ * Per-request correlation id store. run() is the ONLY way in — no setter —
+ * mirroring effectiveProjectScope's scopeStore, but SEPARATE from it: this one is opened once
+ * per HTTP request by the app-wide middleware (so it covers auth, body parsing and transport
+ * logs), not per tool call.
  */
+const correlationStore = new AsyncLocalStorage<{ readonly correlationId: string }>();
+
+/** Run `fn` with `id` as the ambient correlation id for everything it awaits. */
+export function runWithCorrelationId<T>(id: string, fn: () => T): T {
+  return correlationStore.run({ correlationId: id }, fn);
+}
+
+/**
+ * Correlation ID helpers. Nothing here holds process-wide state: generate() just mints an id.
+ */
+
+/** Key words that mark a value as sensitive (case-insensitive substring match on the key). */
+const SENSITIVE_KEY_WORDS = ['password', 'token', 'secret', 'key', 'auth'] as const;
+const REDACTED = '[REDACTED]';
+
+function sanitizeValue(value: any, seen: WeakSet<object>): any {
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  let out: any;
+  if (Array.isArray(value)) {
+    out = value.map(item => sanitizeValue(item, seen));
+  } else {
+    out = {};
+    for (const key of Object.keys(value)) {
+      const lower = key.toLowerCase();
+      out[key] = SENSITIVE_KEY_WORDS.some(w => lower.includes(w))
+        ? REDACTED
+        : sanitizeValue(value[key], seen);
+    }
+  }
+  seen.delete(value);
+  return out;
+}
+
 export class CorrelationIdManager {
-  private static currentCorrelationId: string | null = null;
-
+  /** Mint a fresh id. Does NOT change the ambient id of the running request. */
   static generate(): string {
-    const id = randomUUID();
-    this.currentCorrelationId = id;
-    return id;
+    return randomUUID();
   }
 
+  /** The ambient request id, or undefined outside any request. */
+  static current(): string | undefined {
+    return correlationStore.getStore()?.correlationId;
+  }
+
+  /** The ambient request id; outside a request, a fresh un-stored id (never a stale one). */
   static get(): string {
-    return this.currentCorrelationId || this.generate();
-  }
-
-  static set(id: string): void {
-    this.currentCorrelationId = id;
-  }
-
-  static clear(): void {
-    this.currentCorrelationId = null;
+    return correlationStore.getStore()?.correlationId ?? randomUUID();
   }
 }
 
@@ -148,35 +185,16 @@ class LogRotator {
     }
   }
 
-  static rotateFile(filePath: string, maxFiles: number): void {
-    if (!fs.existsSync(filePath)) return;
-
-    const dir = path.dirname(filePath);
-    const ext = path.extname(filePath);
-    const baseName = path.basename(filePath, ext);
-
-    // Rotate existing files
-    for (let i = maxFiles - 1; i > 0; i--) {
-      const oldFile = path.join(dir, `${baseName}.${i}${ext}`);
-      const newFile = path.join(dir, `${baseName}.${i + 1}${ext}`);
-      
-      if (fs.existsSync(oldFile)) {
-        if (i === maxFiles - 1) {
-          fs.unlinkSync(oldFile); // Delete the oldest
-        } else {
-          fs.renameSync(oldFile, newFile);
-        }
-      }
-    }
-
-    // Rotate the current file
-    const rotatedFile = path.join(dir, `${baseName}.1${ext}`);
-    fs.renameSync(filePath, rotatedFile);
+  static rotateFile(filePath: string): void {
+    rotateAndPrune(filePath, {
+      retentionDays: logRetentionDays(),
+      maxBytes: megabytesToBytes(logRetentionMaxMb()),
+    });
   }
 
-  static checkAndRotate(filePath: string, maxSize: number, maxFiles: number): void {
+  static checkAndRotate(filePath: string, maxSize: number): void {
     if (this.shouldRotate(filePath, maxSize)) {
-      this.rotateFile(filePath, maxFiles);
+      this.rotateFile(filePath);
     }
   }
 }
@@ -193,7 +211,6 @@ export class Logger {
       level: (process.env.AIDIS_LOG_LEVEL || process.env.LOG_LEVEL || 'info') as LogLevel,
       logDir: process.env.AIDIS_LOG_DIR || process.env.LOG_DIR || path.resolve(process.cwd(), 'logs'),
       maxFileSize: parseInt(process.env.AIDIS_LOG_MAX_SIZE || process.env.LOG_MAX_SIZE || '10485760'), // 10MB
-      maxFiles: parseInt(process.env.AIDIS_LOG_MAX_FILES || process.env.LOG_MAX_FILES || '10'),
       enableConsole: (process.env.AIDIS_LOG_CONSOLE || process.env.LOG_CONSOLE || 'true') !== 'false',
       enableFile: (process.env.AIDIS_LOG_FILE || process.env.LOG_FILE || 'true') !== 'false',
       enablePerformanceLogging: (process.env.AIDIS_PERFORMANCE_LOGGING || process.env.PERFORMANCE_LOGGING || 'false') === 'true',
@@ -228,7 +245,7 @@ export class Logger {
 
     try {
       // Check and rotate if needed
-      LogRotator.checkAndRotate(this.logFilePath, this.config.maxFileSize, this.config.maxFiles);
+      LogRotator.checkAndRotate(this.logFilePath, this.config.maxFileSize);
 
       const formatted = this.formatLogEntry(entry);
       fs.appendFileSync(this.logFilePath, formatted);
@@ -239,6 +256,12 @@ export class Logger {
 
   private writeToConsole(entry: LogEntry): void {
     if (!this.config.enableConsole) return;
+
+    if (currentLogFormat() === 'json') {
+      const line = JSON.stringify(entry);
+      (entry.level === 'error' ? console.error : entry.level === 'warn' ? console.warn : console.log)(line);
+      return;
+    }
 
     const timestamp = entry.timestamp;
     const level = entry.level.toUpperCase().padEnd(5);
@@ -283,7 +306,7 @@ export class Logger {
       timestamp: new Date().toISOString(),
       level,
       message,
-      correlationId: CorrelationIdManager.get(),
+      correlationId: CorrelationIdManager.current(),
       ...metadata
     };
 
@@ -368,27 +391,14 @@ export class Logger {
     });
   }
 
-  // Utility method to sanitize sensitive data from args
+  // Utility method to sanitize sensitive data from args. JSON console lines carry
+  // `request.args`, so redaction applies at ANY depth (objects and arrays) and never mutates
+  // the caller's object: a copy is built as it walks.
   private sanitizeArgs(args: any): any {
-    if (!args || typeof args !== 'object') return args;
-
-    const sensitiveKeys = ['password', 'token', 'secret', 'key', 'auth'];
-    const sanitized = { ...args };
-
-    for (const key of Object.keys(sanitized)) {
-      if (sensitiveKeys.some(sensitive => key.toLowerCase().includes(sensitive))) {
-        sanitized[key] = '[REDACTED]';
-      }
-    }
-
-    return sanitized;
+    return sanitizeValue(args, new WeakSet<object>());
   }
 
   // Context methods
-  setCorrelationId(id: string): void {
-    CorrelationIdManager.set(id);
-  }
-
   getCorrelationId(): string {
     return CorrelationIdManager.get();
   }

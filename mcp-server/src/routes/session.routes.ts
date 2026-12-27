@@ -28,6 +28,7 @@
  * connection's work.
  */
 
+import { resolveSession } from '../services/session/domain/lifecycle/resolveSession.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
 import { SessionManagementHandler } from '../handlers/sessionAnalytics/management/SessionManagementHandler.js';
 import { SessionRepo, SessionPinRepo } from '../services/session/infra/db/index.js';
@@ -43,13 +44,26 @@ import { normalizeActor } from '../config/actorRegistry.js';
 // The caller echo now lives in services/callerEcho.ts so mandrel_ping shares this exact
 // derivation rather than growing a second one.
 import { callerEcho, renderCallerEcho } from '../services/callerEcho.js';
-import { SESSION_CONFIG } from '../config/sessionConfig.js';
+import { SESSION_CONFIG, isActorFamilyMode } from '../config/sessionConfig.js';
+import { sessionConnectionKey } from '../services/session/domain/lifecycle/sessionConnectionKey.js';
+import {
+  SESSION_ACTIVITY_DETAIL_MAX,
+  SESSION_ACTIVITY_SOURCE,
+  isSessionActivityKind,
+  SESSION_ACTIVITY_KINDS,
+  type SessionActivityError,
+} from '../config/sessionActivityConfig.js';
+import { runSessionActivity, runSessionPin } from '../services/sessionOpsUow.js';
+import type { SessionPin } from '../services/session/infra/db/SessionPinRepo.js';
+import { db } from '../config/database.js';
 import { projectHandler } from '../handlers/project.js';
 import { resolveEntityId, AmbiguousIdError, IdNotFoundError, ambiguousIdMessage } from '../utils/idResolver.js';
-import { formatMcpError } from '../utils/mcpFormatter.js';
-import type { McpResponse } from '../utils/mcpFormatter.js';
+import { formatMcpError, type McpResponse } from '../utils/mcpFormatter.js';
+import { opCall } from '../services/callerOpCall.js';
 import type { RouteContext } from './index.js';
 import { logger } from '../utils/logger.js';
+import type { CallContext } from '../identity/callContext.js';
+import { readSessionProjectRows, readSessionProjectAndEndRows, readTaskExistsRows } from '../repos/sessionRouteReadsRepo.js';
 
 /**
  * Resolve a project NAME-**or-ID** to its canonical {id,name}. Returns the resolved project,
@@ -122,6 +136,28 @@ async function identityOf(sessionId: string): Promise<SessionIdentity | null> {
   return row ? buildSessionIdentity(row) : null;
 }
 
+/**
+ * End the actor's resolver-selected open sessions that are NOT in `projectId`, until the
+ * resolver yields a session in `projectId` (or nothing). Bounded by
+ * SESSION_CONFIG.startProjectMismatchMaxEnds. Returns the ended ids.
+ */
+async function endActorSessionsOutsideProject(actor: string | undefined, projectId: string, call?: CallContext): Promise<string[]> {
+  const ended: string[] = [];
+  for (let i = 0; i < SESSION_CONFIG.startProjectMismatchMaxEnds; i++) {
+    const resolved = await resolveSession(actor, undefined, undefined, sessionConnectionKey());
+    if (!resolved.sessionId) break;
+    const rows = await readSessionProjectRows(db, resolved.sessionId);
+    if (rows.length === 0 || rows[0].project_id === projectId) break;
+    await (call ? SessionTracker.endSession(resolved.sessionId, call) : SessionTracker.endSession(resolved.sessionId));
+    ended.push(resolved.sessionId);
+    logger.info(
+      `🔁 session_start: ended actor '${actor ?? 'anonymous'}' session ${resolved.sessionId.substring(0, 8)}... ` +
+        `(project mismatch with explicit start project)`
+    );
+  }
+  return ended;
+}
+
 class SessionRoutes {
   /**
    * session_start — resolve/open the caller's session (optional title/goal/project).
@@ -167,17 +203,28 @@ class SessionRoutes {
       // the actor's OWN working session and would finalize it, destroying attribution). Gated on
       // resolverMode==='actor', the SAME switch getActiveSession/the write path key on; the
       // legacy/shadow path below is left untouched and byte-identical.
-      if (SESSION_CONFIG.resolverMode === 'actor') {
+      if (isActorFamilyMode(SESSION_CONFIG.resolverMode)) {
         // Inherit the connection's current project when none was given (mirror the legacy default
         // so a manual start with no project matches the auto-start default).
         if (!projectId && connectionId) {
           try {
             // PROJECT-SCOPE: effective — the new session must be pinned to the project this
             // connection's writes land in; for a bound client that is the binding.
-            projectId = (await projectHandler.getCurrentProjectId(connectionId)) ?? undefined;
+            projectId = (await projectHandler.getCurrentProjectId()) ?? undefined;
           } catch {
             projectId = undefined;
           }
+        }
+
+        // EXPLICIT PROJECT: the caller named a project, so the session returned
+        // must be IN it. The resolver is project-blind (pin → newest-open), so before resolving
+        // we END any open session of this actor that lives in a different project. Chosen over
+        // refusing because it is what clients already do by hand (end + start), keeps start
+        // idempotent for the same project, and finalizes the old session cleanly rather than
+        // leaving two open sessions for one actor.
+        let endedMismatched: string[] = [];
+        if (resolvedProjectName !== undefined && projectId) {
+          endedMismatched = await endActorSessionsOutsideProject(context?.actor, projectId, context?.call);
         }
 
         // The ONE resolver: explicit id → pin → newest-open, else advisory-locked create keyed by
@@ -191,14 +238,11 @@ class SessionRoutes {
           // (that row keeps the reason it was born with — a resolve must not rewrite history).
           // If it CREATES, the session exists because the caller explicitly asked for one.
           creationReason: 'explicit',
+          // title/goal are written to the resolved/created row in the same write (updateDetails COALESCEs, so an
+          // undefined field never wipes an existing value); with a call that write is one unit with the event.
+          ...(title !== undefined || goal !== undefined ? { details: { title, sessionGoal: goal } } : {}),
+          ...(context?.call ? { call: context.call, endedPrior: endedMismatched.length } : {}),
         });
-
-        // Apply the caller-supplied title/goal to the resolved/created row. updateDetails COALESCEs,
-        // so an undefined field never wipes an existing value (covers both the fresh-create case —
-        // where createForActorLocked wrote no title — and the resolve-existing case uniformly).
-        if (title !== undefined || goal !== undefined) {
-          await SessionRepo.updateDetails(sessionId, title, undefined, goal);
-        }
 
         const session = await summarizeSession(sessionId);
         const titleSuffix = title ? ` ("${title}")` : '';
@@ -210,7 +254,7 @@ class SessionRoutes {
             {
               type: 'text',
               text:
-                `✅ Session ready: ${sessionId.substring(0, 8)}...${titleSuffix}${projectSuffix} (resolved per actor).\n` +
+                `✅ Session ready: ${sessionId.substring(0, 8)}...${titleSuffix}${projectSuffix} (resolved per ${sessionConnectionKey() ? 'actor + connection' : 'actor'}).\n` +
                 `${formatRecordRef(sessionId)}`,
             },
           ],
@@ -219,19 +263,19 @@ class SessionRoutes {
             action: 'started',
             sessionId,
             // Actor mode never finalizes a prior session — the whole point of the converge fix.
-            endedSessionId: null,
+            endedSessionId: endedMismatched[0] ?? null,
             session: session ?? { id: sessionId },
           },
         };
       }
 
-      // End this connection's current session (if any) via the full finalize path.
+      // End this connection's current session (if any) via the full finalize path (the session_end unit with a call).
       // Actor threaded so actor-mode resolves the CALLER's current session (the auditor A); ignored
       // in legacy/shadow (connection-keyed).
       const priorSessionId = await SessionTracker.getActiveSession(connectionId, { actor: context?.actor });
       let endedSessionId: string | undefined;
       if (priorSessionId) {
-        await SessionTracker.endSession(priorSessionId);
+        await (context?.call ? SessionTracker.endSession(priorSessionId, context.call) : SessionTracker.endSession(priorSessionId));
         endedSessionId = priorSessionId;
         logger.info(
           `🔁 session_start: finalized prior session ${priorSessionId.substring(0, 8)}... before opening a new one` +
@@ -244,13 +288,14 @@ class SessionRoutes {
       if (!projectId && connectionId) {
         try {
           // PROJECT-SCOPE: effective — same inheritance rule as the actor-mode branch above.
-          projectId = (await projectHandler.getCurrentProjectId(connectionId)) ?? undefined;
+          projectId = (await projectHandler.getCurrentProjectId()) ?? undefined;
         } catch {
           projectId = undefined;
         }
       }
 
-      // Open the new session for THIS connection. title/goal persist to the session row.
+      // Open the new session for THIS connection (title/goal persist to the row). With a call the start commits with one event.
+      const startUnit: [call?: CallContext, endedPrior?: number] = context?.call ? [context.call, endedSessionId ? 1 : 0] : [];
       const newSessionId = await SessionTracker.startSession(
         projectId,
         title,
@@ -260,9 +305,10 @@ class SessionRoutes {
         undefined, // aiModel
         undefined, // sessionType (defaults)
         connectionId,
-        undefined, // actor (legacy mode is connection-keyed; the actor is stamped downstream)
+        context?.actor, // stamp the caller so the new session IS the actor's open session (a NULL-actor row left the ended P session looking like the actor's last)
         // W3: the user invoked session_start — this session exists explicitly.
-        'explicit'
+        'explicit',
+        ...startUnit
       );
 
       const session = await summarizeSession(newSessionId);
@@ -322,7 +368,13 @@ class SessionRoutes {
 
       // Snapshot the summary BEFORE finalize (endSession evicts in-memory counts).
       const session = await summarizeSession(activeSessionId);
-      const finalData = await SessionTracker.endSession(activeSessionId);
+      const finalData = await (context?.call ? SessionTracker.endSession(activeSessionId, context.call) : SessionTracker.endSession(activeSessionId));
+      // RE-READ AFTER FINALIZE. The pre-finalize snapshot above carries
+      // ended_at NULL, so returning it told the caller the session had not ended. The row
+      // endSession just wrote is the source of truth: report ITS ended_at, as ISO.
+      const finalized = (await summarizeSession(activeSessionId)) ?? session;
+      const endedAtRaw = finalized?.ended_at ?? null;
+      const endedAt = endedAtRaw ? new Date(endedAtRaw).toISOString() : null;
 
       logger.info(
         `🏁 session_end: finalized session ${activeSessionId.substring(0, 8)}...` +
@@ -345,7 +397,8 @@ class SessionRoutes {
           ok: true,
           action: 'ended',
           sessionId: activeSessionId,
-          session: session ?? { id: activeSessionId },
+          endedAt,
+          session: finalized ? { ...finalized, ended_at: endedAt } : { id: activeSessionId, ended_at: endedAt },
         },
       };
     } catch (error) {
@@ -382,7 +435,7 @@ class SessionRoutes {
               `❓ why: ${reason}\n` +
               `${renderCallerEcho(caller)}\n` +
               `💡 The next content-producing write (context_store / task_create / ` +
-              `decision_record) will create one automatically, or call session_start to open ` +
+              `decision_record) will create one automatically, or call ${opCall('session_start')} to open ` +
               `one explicitly.`,
           },
         ],
@@ -398,9 +451,9 @@ class SessionRoutes {
 
       if (!activeSessionId) {
         return noSession(
-          SESSION_CONFIG.resolverMode === 'actor'
+          isActorFamilyMode(SESSION_CONFIG.resolverMode)
             ? `no open session is pinned to, or owned by, actor '${caller.actor ?? 'anonymous'}' ` +
-                `(resolver mode: actor)`
+                `(resolver mode: ${SESSION_CONFIG.resolverMode})`
             : `no open session is bound to connection ` +
                 `'${connectionId ?? 'none (header-less transport)'}' and none was re-attachable ` +
                 `within the re-attach window (resolver mode: ${SESSION_CONFIG.resolverMode})`,
@@ -449,6 +502,179 @@ class SessionRoutes {
   }
 
   /**
+   * session_heartbeat — the owner's proof-of-life.
+   *
+   * Resolves the caller's session EXACTLY as session_status does (getActiveSession), then
+   * stamps `sessions.last_heartbeat_at` via SessionRepo.recordHeartbeat. It is NOT content
+   * activity (last_activity_at untouched), it never starts a session (PASSIVE — not in
+   * ACTION_TOOLS) and never reopens an ended one. Failure is a NAMED error code, never a
+   * silent ok:
+   *   expect_next_out_of_range — expectNextWithinSec not an integer in 1..expectNextMaxSec
+ *   no_open_session — nothing resolves for this caller (nothing was written)
+   *   session_ended   — the resolved session has ended (row unchanged)
+   *   session_not_found — the resolved id has no row
+   */
+  async handleHeartbeat(args: any, context?: RouteContext): Promise<McpResponse> {
+    try {
+      // CADENCE: optional declared next-beat interval; latest explicit beat wins,
+      // a beat without it clears it. Out of range -> named refusal, nothing written.
+      const rawExpect = args?.expectNextWithinSec;
+      let expectNext: number | null = null;
+      if (rawExpect !== undefined && rawExpect !== null) {
+        if (!Number.isInteger(rawExpect) || rawExpect < 1 || rawExpect > SESSION_CONFIG.expectNextMaxSec) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `❌ session heartbeat refused [expect_next_out_of_range]: expectNextWithinSec must be an integer in 1..${SESSION_CONFIG.expectNextMaxSec} (got ${JSON.stringify(rawExpect)}).` }],
+            structuredContent: { ok: false, action: 'heartbeat', error: 'expect_next_out_of_range', reason: `expectNextWithinSec must be an integer in 1..${SESSION_CONFIG.expectNextMaxSec}`, sessionId: null },
+          } as McpResponse;
+        }
+        expectNext = rawExpect;
+      }
+      const connectionId = context?.connectionId;
+      const sessionId = await SessionTracker.getActiveSession(connectionId, { actor: context?.actor });
+      const refuse = (code: 'no_open_session' | 'session_ended' | 'session_not_found', why: string, sid: string | null): McpResponse => ({
+        isError: true,
+        content: [{ type: 'text', text: `❌ session heartbeat refused [${code}]: ${why}` }],
+        structuredContent: { ok: false, action: 'heartbeat', error: code, reason: why, sessionId: sid },
+      } as McpResponse);
+
+      if (!sessionId) {
+        return refuse(
+          'no_open_session',
+          'no open session resolves for this caller; a heartbeat never starts a session. ' +
+            `Start one (${opCall('session_start')}, or any content write) first.`,
+          null,
+        );
+      }
+      const res = await SessionRepo.recordHeartbeat(sessionId, 'explicit', expectNext);
+      if (res.result !== 'recorded') {
+        return res.result === 'ended'
+          ? refuse('session_ended', `session ${sessionId} has ended; a heartbeat never reopens it.`, sessionId)
+          : refuse('session_not_found', `session ${sessionId} has no row.`, sessionId);
+      }
+      return {
+        content: [{ type: 'text', text: `♥ heartbeat recorded for session ${sessionId.substring(0, 8)}...` }],
+        structuredContent: {
+          ok: true,
+          action: 'heartbeat',
+          sessionId,
+          lastHeartbeatAt: res.heartbeatAt.toISOString(),
+          expectNextWithinSec: expectNext,
+        },
+      };
+    } catch (error) {
+      return formatMcpError(error as Error, 'session_heartbeat');
+    }
+  }
+
+  /**
+   * session_activity — write a handoff/event onto the caller's OPEN session
+   * (Sessions live 3a).
+   *
+   * Resolves the caller's session EXACTLY like heartbeat (getActiveSession; PASSIVE — never
+   * starts a session, never reopens an ended one) and stores one row via ActivityRepo. Unlike
+   * the heartbeat it IS content activity (activity_count / last_activity_at advance). Every
+   * refusal is a NAMED code in structuredContent.error and writes NOTHING:
+   *   no_open_session | session_ended | session_not_found | unknown_kind | detail_too_long
+   *   | to_session_not_found | to_session_other_project | to_session_ambiguous
+   *   | task_not_found | task_ambiguous
+   */
+  async handleActivity(args: any, context?: RouteContext): Promise<McpResponse> {
+    const refuse = (code: SessionActivityError | 'to_session_ambiguous', why: string, sid: string | null = null): McpResponse => ({
+      isError: true,
+      content: [{ type: 'text', text: `❌ session activity refused [${code}]: ${why}` }],
+      structuredContent: { ok: false, action: 'activity', error: code, reason: why, sessionId: sid },
+    } as McpResponse);
+    try {
+      const kind = args?.kind;
+      const detail = args?.detail;
+      // Belt-and-braces behind the zod layer: a direct caller (routeExecutor) must get the
+      // SAME named refusal, never a half-written row.
+      if (!isSessionActivityKind(kind)) {
+        return refuse('unknown_kind', `kind ${JSON.stringify(kind)} is not one of: ${SESSION_ACTIVITY_KINDS.join(', ')}.`);
+      }
+      if (typeof detail !== 'string' || detail.length === 0) {
+        return refuse('detail_too_long', 'detail is required (a non-empty string).');
+      }
+      if (detail.length > SESSION_ACTIVITY_DETAIL_MAX) {
+        return refuse('detail_too_long', `detail is ${detail.length} chars; the limit is ${SESSION_ACTIVITY_DETAIL_MAX}.`);
+      }
+
+      const sessionId = await SessionTracker.getActiveSession(context?.connectionId, { actor: context?.actor });
+      if (!sessionId) {
+        return refuse(
+          'no_open_session',
+          `no open session resolves for this caller; an activity write never starts a session. Start one (${opCall('session_start')}, or any content write) first.`,
+        );
+      }
+      const own = await readSessionProjectAndEndRows(db, sessionId);
+      if (own.length === 0) return refuse('session_not_found', `session ${sessionId} has no row.`, sessionId);
+      if (own[0].ended_at) {
+        return refuse('session_ended', `session ${sessionId} has ended; an activity write never reopens it.`, sessionId);
+      }
+      const projectId: string = own[0].project_id;
+
+      // toSessionId: must resolve to an EXISTING session in the SAME project.
+      let toSessionId: string | null = null;
+      if (args.toSessionId) {
+        try {
+          toSessionId = await resolveEntityId('session', args.toSessionId); // unscoped: other-project is a distinct, named refusal
+        } catch (e) {
+          if (e instanceof IdNotFoundError) return refuse('to_session_not_found', `toSessionId ${args.toSessionId} matches no session.`, sessionId);
+          if (e instanceof AmbiguousIdError) return refuse('to_session_ambiguous', ambiguousIdMessage(e, 'session_activity'), sessionId);
+          throw e;
+        }
+        const to = await readSessionProjectRows(db, toSessionId);
+        if (to.length === 0) return refuse('to_session_not_found', `toSessionId ${toSessionId} matches no session.`, sessionId);
+        if (to[0].project_id !== projectId) {
+          return refuse('to_session_other_project', `toSessionId ${toSessionId} belongs to a different project; links never cross projects.`, sessionId);
+        }
+      }
+
+      // taskId: resolved like every other id arg (short id -> full, project-scoped), then
+      // existence-checked so a typo never lands on the timeline as a dangling reference.
+      let taskId: string | null = null;
+      if (args.taskId) {
+        try {
+          taskId = await resolveEntityId('task', args.taskId, projectId);
+        } catch (e) {
+          if (e instanceof IdNotFoundError) return refuse('task_not_found', `taskId ${args.taskId} matches no task in this project.`, sessionId);
+          if (e instanceof AmbiguousIdError) return refuse('task_ambiguous', ambiguousIdMessage(e, 'session_activity'), sessionId);
+          throw e;
+        }
+        if ((await readTaskExistsRows(db, taskId)).length === 0) return refuse('task_not_found', `taskId ${taskId} matches no task.`, sessionId);
+      }
+
+      const onBehalfOf: string | null = args.onBehalfOf ?? null;
+      const row = await runSessionActivity(db, {
+        sessionId, projectId, kind, toSessionId,
+        data: { source: SESSION_ACTIVITY_SOURCE, detail, taskId, onBehalfOf, recordedBy: context?.actor ?? null },
+      }, context?.call);
+      if (!row) {
+        return refuse('session_ended', `session ${sessionId} ended before the write; nothing was recorded.`, sessionId);
+      }
+
+      return {
+        content: [{ type: 'text', text: `📝 session activity recorded [${kind}] on session ${sessionId.substring(0, 8)}...` }],
+        structuredContent: {
+          ok: true,
+          action: 'activity',
+          sessionId,
+          activityId: row.id,
+          kind,
+          detail,
+          taskId,
+          onBehalfOf,
+          toSessionId,
+          occurredAt: new Date(row.occurredAt).toISOString(),
+        },
+      };
+    } catch (error) {
+      return formatMcpError(error as Error, 'session_activity');
+    }
+  }
+
+  /**
    * session_get — read-only identity for ONE session, by full UUID or 8+-hex short id
    * (Amp-orb eval W3).
    *
@@ -461,7 +687,7 @@ class SessionRoutes {
    * pick between ambiguous candidates). An id that resolves to nothing produces an EXPLICIT
    * not-found naming the id — never an empty record.
    */
-  async handleGet(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleGet(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       const rawId: string = args.sessionId;
 
@@ -471,12 +697,10 @@ class SessionRoutes {
       // project selected.
       let scopeProjectId: string | undefined;
       try {
-        const connId = context?.connectionId || 'default-session';
-        await projectHandler.initializeSession(connId);
         // PROJECT-SCOPE: effective — session_get declares no project param, so this read IS
         // the whole of its scoping. It must agree with session_list, which the gate pins to
         // the binding (the exact pair the Amp evaluator saw disagree).
-        scopeProjectId = (await projectHandler.getCurrentProjectId(connId)) ?? undefined;
+        scopeProjectId = (await projectHandler.getCurrentProjectId()) ?? undefined;
       } catch {
         scopeProjectId = undefined;
       }
@@ -537,7 +761,7 @@ class SessionRoutes {
             `❌ Session NOT FOUND — cannot resolve session '${rawId}'${resolvedNote}.\n` +
             `❓ There is no session row with that id. It was never created, it belongs to a ` +
             `different Mandrel instance, or it was deleted.\n` +
-            `💡 Use session_list to enumerate the sessions this instance actually has.`,
+            `💡 Use ${opCall('session_list')} to enumerate the sessions this instance actually has.`,
         },
       ],
       structuredContent: { ok: true, found: false, identity: null, requestedId: rawId },
@@ -553,7 +777,7 @@ class SessionRoutes {
    * The limit is CLAMPED against the configured ceiling and the clamp is REPORTED — a caller
    * never gets a silently-truncated page it believes is complete.
    */
-  async handleList(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleList(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       // ── project scope ────────────────────────────────────────────────────────────────────
       let projectId: string | null = null;
@@ -567,18 +791,16 @@ class SessionRoutes {
         projectLabel = 'ALL projects (allProjects:true)';
       } else {
         try {
-          const connId = context?.connectionId || 'default-session';
-          await projectHandler.initializeSession(connId);
           // PROJECT-SCOPE: effective — session_list's DEFAULT scope (the `project` arg branch
           // above is rung 1, and the gate materialises the binding into it).
-          projectId = (await projectHandler.getCurrentProjectId(connId)) ?? null;
+          projectId = (await projectHandler.getCurrentProjectId()) ?? null;
         } catch {
           projectId = null;
         }
         if (!projectId) {
           return formatMcpError(
             'session_list is project-scoped and no project could be resolved for this ' +
-              'connection. Pass `project` (name or id), set one with project_switch, or pass ' +
+              `connection. Pass \`project\` (name or id), set one with ${opCall('project_switch')}, or pass ` +
               '`allProjects: true` to list across every project.',
             'session_list',
           );
@@ -708,7 +930,7 @@ class SessionRoutes {
       }
 
       if (action === 'clear') {
-        const removed = await SessionPinRepo.clearPin(actor);
+        const removed = (await runSessionPin(db, { action: 'clear', actor }, context?.call)) === true;
         return {
           content: [
             {
@@ -749,7 +971,7 @@ class SessionRoutes {
         );
       }
 
-      const pin = await SessionPinRepo.setPin(actor, targetSessionId);
+      const pin = (await runSessionPin(db, { action: 'set', actor, sessionId: targetSessionId }, context?.call)) as SessionPin;
       logger.info(
         `📌 session_pin: actor '${actor}' pinned session ${targetSessionId.substring(0, 8)}...` +
           `${connectionId ? ` (connection: ${connectionId})` : ''}`

@@ -34,7 +34,9 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { resolveGatewayAction } from '../config/gatewayResolver.js';
 import { validationSchemas, validateToolArguments } from '../middleware/validation.js';
 

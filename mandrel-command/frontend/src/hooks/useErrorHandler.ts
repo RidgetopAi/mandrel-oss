@@ -5,7 +5,7 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { message } from 'antd';
-import type { ApiError } from '../api/mandrelApiClient';
+import type { ApiError } from '../api/request';
 import { reportError } from '../services/errorReporter';
 import { logger } from '../utils/logger';
 

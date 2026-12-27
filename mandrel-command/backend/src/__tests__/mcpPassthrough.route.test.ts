@@ -125,7 +125,8 @@ describe('POST /api/mcp/tools/:toolName — the authenticated read passthrough',
       'mandrel_ping',
       { arguments: { message: 'hi' } },
       'the-user',
-      undefined // global tool - forwarded UNBOUND (ambient scope rule)
+      undefined, // global tool - forwarded UNBOUND (ambient scope rule)
+      'user' // the logged-in user's id, for the delegation header
     );
     // No project ref in the args → the grant table is not consulted on this door.
     expect(ProjectAccessService.userHasProjectAccess).not.toHaveBeenCalled();

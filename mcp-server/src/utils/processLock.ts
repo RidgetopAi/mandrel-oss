@@ -10,6 +10,63 @@ const LOCK_FILE = process.env.AIDIS_LOCK_FILE || path.join(process.cwd(), 'aidis
 // LOCK_FILE so the AIDIS_LOCK_FILE override still fully governs the location.
 const LOCK_FILE_TMP_SUFFIX = '.tmp';
 
+/** Discriminant carried on every error acquire() throws deliberately. */
+export type LockFailureKind = 'HELD' | 'IO';
+
+/** A live process (verified by pid and, where available, start-time) owns the lock. */
+export class LockHeldError extends Error {
+  readonly kind: LockFailureKind = 'HELD';
+  constructor(readonly pid: number) {
+    super(`AIDIS is already running with PID ${pid}. Only one instance allowed.`);
+    this.name = 'LockHeldError';
+  }
+}
+
+/** A filesystem call on the lock file threw (ENOSPC, EACCES, EROFS, ...). */
+export class LockIoError extends Error {
+  readonly kind: LockFailureKind = 'IO';
+  constructor(
+    readonly operation: string,
+    readonly code: string,
+    readonly lockPath: string,
+    cause: unknown,
+  ) {
+    super(
+      `Failed to ${operation} lock file ${lockPath} (code=${code}): ` +
+        `${(cause as { message?: string } | null)?.message ?? String(cause)}`,
+    );
+    this.name = 'LockIoError';
+  }
+}
+
+/**
+ * Turn an error thrown by acquire() into the startup log message. Discriminates on the
+ * error's class/kind field, never on message text, so a plain Error whose text happens to
+ * contain "already running" is NOT reported as a held lock.
+ */
+export function describeLockFailure(error: unknown): string {
+  if (error instanceof LockHeldError) {
+    return `Cannot start: Another AIDIS instance is already running (PID ${error.pid})`;
+  }
+  if (error instanceof LockIoError) {
+    return (
+      `Cannot start: could not ${error.operation} the process lock file ${error.lockPath} ` +
+      `(code=${error.code}) — filesystem error, not a second instance`
+    );
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return `Cannot start: process lock acquisition failed: ${message}`;
+}
+
+/** Run one filesystem call on the lock file, mapping any throw to LockIoError. */
+function lockIo<T>(operation: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error: any) {
+    throw new LockIoError(operation, error?.code ?? 'none', LOCK_FILE, error);
+  }
+}
+
 /**
  * Parse the raw contents of a lock file into a usable PID.
  *
@@ -168,10 +225,10 @@ class ProcessLock {
    * Throws error if another instance is already running
    */
   acquire(): void {
-    try {
+    {
       // Check if lock file exists
-      if (fs.existsSync(LOCK_FILE)) {
-        const raw = fs.readFileSync(LOCK_FILE, 'utf8');
+      if (lockIo('check', () => fs.existsSync(LOCK_FILE))) {
+        const raw = lockIo('read', () => fs.readFileSync(LOCK_FILE, 'utf8'));
         const existing = parseLockFile(raw);
 
         if (existing === null) {
@@ -181,18 +238,16 @@ class ProcessLock {
           logger.warn(
             `Removing invalid/corrupt lock file (contents: ${JSON.stringify(raw)})`,
           );
-          fs.unlinkSync(LOCK_FILE);
+          lockIo('remove', () => fs.unlinkSync(LOCK_FILE));
         } else if (this.isLockHolderAlive(existing.pid, existing.startTime)) {
           // A real, live process (verified by pid AND start-time when available) owns
           // the lock → refuse to start.
-          throw new Error(
-            `AIDIS is already running with PID ${existing.pid}. Only one instance allowed.`,
-          );
+          throw new LockHeldError(existing.pid);
         } else {
           // Holder is not alive — dead pid, OR a recycled pid (same number, different
           // start-time, the container PID-namespace-reset case) → stale lock, reclaim.
           logger.warn(`Removing stale lock file for PID ${existing.pid}`);
-          fs.unlinkSync(LOCK_FILE);
+          lockIo('remove', () => fs.unlinkSync(LOCK_FILE));
         }
       }
 
@@ -232,8 +287,6 @@ class ProcessLock {
         });
       }
 
-    } catch (error) {
-      throw new Error(`Failed to acquire process lock: ${error}`);
     }
   }
 
@@ -357,10 +410,7 @@ class ProcessLock {
       } catch {
         // Ignore cleanup failure — the throw below is the signal that matters.
       }
-      throw new Error(
-        `Failed to write lock file atomically at ${LOCK_FILE} ` +
-          `(code=${error?.code ?? 'none'}): ${error?.message ?? error}`,
-      );
+      throw new LockIoError('write', error?.code ?? 'none', LOCK_FILE, error);
     }
   }
 

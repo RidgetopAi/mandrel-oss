@@ -29,6 +29,12 @@ export const sseConfig = {
     import.meta.env.VITE_SSE_INVALIDATION_DEBOUNCE_MS,
     300
   ),
+  /**
+   * How long (ms) a reconnect open waits for the server's replay frame before the roots
+   * held back for SSE_REPLAY_COVERED_ENTITIES are invalidated anyway. Override with
+   * VITE_SSE_REPLAY_WAIT_TIMEOUT_MS.
+   */
+  replayWaitTimeoutMs: parseNonNegativeInt(import.meta.env.VITE_SSE_REPLAY_WAIT_TIMEOUT_MS, 5_000),
 } as const;
 
 export type SseConfig = typeof sseConfig;

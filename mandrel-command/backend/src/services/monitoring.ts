@@ -646,25 +646,10 @@ class MonitoringService {
     };
   }
 
-  getAllMonitoredServices(): ServiceStatus[] {
-    return Array.from(this.services.values());
-  }
-
-  getAlertRules(): AlertRule[] {
-    return Array.from(this.alertRules.values());
-  }
-
   getRecentAlerts(limit = 50): Array<{ rule: AlertRule; timestamp: Date; value: number }> {
     return this.alertHistory
       .slice(-limit)
       .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
-  }
-
-  updateAlertRule(ruleId: string, updates: Partial<AlertRule>) {
-    const rule = this.alertRules.get(ruleId);
-    if (rule) {
-      this.alertRules.set(ruleId, { ...rule, ...updates });
-    }
   }
 
   startServiceMonitoring(intervalMs = 30000) {
@@ -701,15 +686,6 @@ class MonitoringService {
     this.monitoringInterval.unref?.();
   }
 
-  stopServiceMonitoring() {
-    if (this.monitoringInterval) {
-      clearInterval(this.monitoringInterval);
-      this.monitoringInterval = null;
-    }
-    this.isServiceMonitoringActive = false;
-    logger.info('Service monitoring stopped');
-  }
-
   private async runServiceMonitoringCycle() {
     try {
       const services = await this.checkAllServices();
@@ -720,9 +696,6 @@ class MonitoringService {
     }
   }
 
-  isServiceMonitoringRunning(): boolean {
-    return this.isServiceMonitoringActive;
-  }
 }
 
 // Singleton instance

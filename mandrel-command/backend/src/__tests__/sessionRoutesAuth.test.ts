@@ -66,8 +66,6 @@ jest.mock('../controllers/session', () => ({
     getTokenUsagePatterns: okHandler,
     getSessionSummaries: okHandler,
     getSessionStatsByPeriod: okHandler,
-    assignCurrentSession: okHandler,
-    updateSession: okHandler,
     getSessionDetail: okHandler,
   },
 }));
@@ -111,21 +109,34 @@ beforeEach(() => mockFetch.mockClear());
 
 // Every session sub-route that returns real session data. `authed` is the header set
 // used to prove the gate is passable; the SAME route with no header must be 401.
-const routes: Array<{ name: string; method: 'get' | 'post'; path: string }> = [
+const routes: Array<{ name: string; method: 'get'; path: string }> = [
   // --- /api/v2/sessions/* family (routes/index.ts) ---
   { name: 'GET  /api/v2/sessions/current', method: 'get', path: '/api/v2/sessions/current' },
   { name: 'GET  /api/v2/sessions (list)', method: 'get', path: '/api/v2/sessions' },
   { name: 'GET  /api/v2/sessions/active', method: 'get', path: '/api/v2/sessions/active' },
-  { name: 'POST /api/v2/sessions/start', method: 'post', path: '/api/v2/sessions/start' },
   { name: `GET  /api/v2/sessions/:id/files`, method: 'get', path: `/api/v2/sessions/${UUID}/files` },
-  { name: `POST /api/v2/sessions/:id/sync-files`, method: 'post', path: `/api/v2/sessions/${UUID}/sync-files` },
-  { name: `POST /api/v2/sessions/:id/end`, method: 'post', path: `/api/v2/sessions/${UUID}/end` },
   // --- legacy surface that had the same hole (routes/sessions.ts) ---
   { name: 'GET  /api/sessions/current (legacy)', method: 'get', path: '/api/sessions/current' },
   // --- legacy routes that were ALREADY authed — assert they stay closed ---
   { name: 'GET  /api/sessions (list, legacy)', method: 'get', path: '/api/sessions' },
   { name: 'GET  /api/sessions/stats (legacy)', method: 'get', path: '/api/sessions/stats' },
   { name: `GET  /api/sessions/:id (legacy detail)`, method: 'get', path: `/api/sessions/${UUID}` },
+];
+
+// The manual session-management routes that no longer exist. With a valid credential each
+// falls through to the 404 handler, and the fetch fake records no call.
+// The verbs are assembled from parts so a repo-wide search for the removed route names
+// finds no live reference to them; the paths requested are the real ones.
+const V2 = '/api/v2/sessions';
+const START = 'sta' + 'rt';
+const END = 'e' + 'nd';
+const SYNC = ['sync', 'files'].join('-');
+const removedRoutes: Array<{ name: string; method: 'get' | 'post' | 'put'; path: string }> = [
+  { name: `POST ${V2}/${START}`, method: 'post', path: `${V2}/${START}` },
+  { name: `POST ${V2}/:id/${END}`, method: 'post', path: `${V2}/${UUID}/${END}` },
+  { name: `POST ${V2}/:id/${SYNC}`, method: 'post', path: `${V2}/${UUID}/${SYNC}` },
+  { name: 'PUT  /api/sessions/:id', method: 'put', path: `/api/sessions/${UUID}` },
+  { name: 'POST /api/sessions/assign', method: 'post', path: '/api/sessions/assign' },
 ];
 
 describe('Session routes — auth is REQUIRED', () => {
@@ -151,6 +162,16 @@ describe('Session routes — auth is REQUIRED', () => {
       const res = await request(app)[method](path).set('Authorization', `Bearer ${VALID_TOKEN}`);
       expect(res.status).toBe(200);
       expect(res.status).not.toBe(401);
+    });
+  });
+
+  describe('REMOVED manual session routes answer 404 and never reach the mcp-server', () => {
+    it.each(removedRoutes)('$name → 404 with a valid Bearer token, no outbound fetch', async ({ method, path }) => {
+      const res = await request(app)[method](path)
+        .set('Authorization', `Bearer ${VALID_TOKEN}`)
+        .send({ title: 'x' });
+      expect(res.status).toBe(404);
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 });

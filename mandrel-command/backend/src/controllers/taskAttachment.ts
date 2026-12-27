@@ -6,10 +6,12 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../types/auth';
 import { logger } from '../config/logger';
-import { normalizeActor } from '../config/sessionActor';
+import { AGENT_CREDENTIAL_ACTOR, normalizeActor } from '../config/sessionActor';
 import { parseAttachmentKind, parseBulkAttachmentIds } from '../validation/taskAttachment';
 import {
   AttachmentMetadata,
+  AttachmentOpRefusedError,
+  AttachmentTaskNotFoundError,
   AttachmentTooLargeError,
   AttachmentTypeRejectedError,
   TaskAttachmentService,
@@ -49,6 +51,16 @@ export function buildContentDisposition(filename: string): string {
   return `inline; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
+/** A refused op's own 4xx is passed through; anything else (a 200 in-band refusal, a 5xx) is a 502. */
+function refusalStatus(error: AttachmentOpRefusedError): number {
+  return error.status >= 400 && error.status < 500 ? error.status : 502;
+}
+
+function sendRefusal(res: Response, error: AttachmentOpRefusedError): void {
+  logger.warn('Attachment op refused by mcp-server', { tool: error.tool, status: error.status, message: error.message });
+  res.status(refusalStatus(error)).json({ success: false, error: error.message });
+}
+
 function toResponseShape(meta: AttachmentMetadata) {
   return {
     id: meta.id,
@@ -61,6 +73,15 @@ function toResponseShape(meta: AttachmentMetadata) {
     createdAt: meta.createdAt,
     url: `/api/attachments/${meta.id}`,
   };
+}
+
+/**
+ * The ONE place the controller decides which actor a delegated attachment op is
+ * attributed to. An agent-credential request carries no `req.user` by design, so it is
+ * attributed to the named service actor; a user request keeps its normalized username.
+ */
+function delegationActor(req: AuthenticatedRequest): string | undefined {
+  return req.agentAuthenticated ? AGENT_CREDENTIAL_ACTOR : normalizeActor(req.user?.username);
 }
 
 export class TaskAttachmentController {
@@ -97,17 +118,26 @@ export class TaskAttachmentController {
         filename: file.originalname,
         clientMime: file.mimetype,
         data: file.buffer,
-        createdBy: normalizeActor(req.user?.username),
+        actor: delegationActor(req),
+        delegatedUser: req.user?.id,
       });
 
       res.status(201).json({ success: true, data: toResponseShape(meta) });
     } catch (error) {
+      if (error instanceof AttachmentTaskNotFoundError) {
+        res.status(404).json({ success: false, error: 'Task not found' });
+        return;
+      }
       if (error instanceof AttachmentTooLargeError) {
         res.status(413).json({ code: 'ATTACHMENT_TOO_LARGE', maxBytes: error.maxBytes });
         return;
       }
       if (error instanceof AttachmentTypeRejectedError) {
         res.status(415).json({ code: 'ATTACHMENT_TYPE_REJECTED', allowed: error.allowed });
+        return;
+      }
+      if (error instanceof AttachmentOpRefusedError) {
+        sendRefusal(res, error);
         return;
       }
       logger.error('Upload task attachment error', { error });
@@ -169,7 +199,7 @@ export class TaskAttachmentController {
   /** GET /attachments/:attachmentId */
   static async getBytes(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const attachment = await TaskAttachmentService.getWithData(req.params.attachmentId);
+      const attachment = await TaskAttachmentService.getWithData(req.params.attachmentId, delegationActor(req), req.user?.id);
       if (!attachment) {
         res.status(404).json({ success: false, error: 'Attachment not found' });
         return;
@@ -182,6 +212,10 @@ export class TaskAttachmentController {
       });
       res.status(200).send(attachment.data);
     } catch (error) {
+      if (error instanceof AttachmentOpRefusedError) {
+        sendRefusal(res, error);
+        return;
+      }
       logger.error('Get task attachment bytes error', { error });
       res.status(500).json({
         success: false,
@@ -193,13 +227,17 @@ export class TaskAttachmentController {
   /** DELETE /attachments/:attachmentId */
   static async remove(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const removed = await TaskAttachmentService.remove(req.params.attachmentId);
+      const removed = await TaskAttachmentService.remove(req.params.attachmentId, delegationActor(req), req.user?.id);
       if (!removed) {
         res.status(404).json({ success: false, error: 'Attachment not found' });
         return;
       }
       res.status(204).send();
     } catch (error) {
+      if (error instanceof AttachmentOpRefusedError) {
+        sendRefusal(res, error);
+        return;
+      }
       logger.error('Delete task attachment error', { error });
       res.status(500).json({
         success: false,

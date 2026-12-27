@@ -38,7 +38,9 @@ DEAD_DB_PORT="${CBDS_DEAD_DB_PORT:-1}"
 MARKER="${CBDS_MARKER:-Database connection (failed|established)}"
 MODULE_ERR='Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND'
 
-[[ -x "$BACKEND/node_modules/.bin/nodemon" || -x "$ROOT/mandrel-command/node_modules/.bin/nodemon" ]] || { echo "CANNOT MEASURE: backend deps not installed (run npm run setup)"; exit 2; }
+# `npm run` puts node_modules/.bin of the package dir and of every ancestor on PATH; the root
+# workspace install hoists nodemon to the repo root's node_modules.
+[[ -x "$BACKEND/node_modules/.bin/nodemon" || -x "$ROOT/mandrel-command/node_modules/.bin/nodemon" || -x "$ROOT/node_modules/.bin/nodemon" ]] || { echo "CANNOT MEASURE: backend deps not installed (run npm run setup)"; exit 2; }
 command -v curl >/dev/null || { echo "CANNOT MEASURE: curl missing"; exit 2; }
 if curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/"; then
   echo "CANNOT MEASURE: something already answers on port $PORT"; exit 2

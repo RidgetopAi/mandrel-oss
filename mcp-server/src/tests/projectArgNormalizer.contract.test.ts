@@ -67,6 +67,7 @@ import {
   resolveProjectBinding,
 } from '../services/projectBinding.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const PROJECT_NAME = `arg-normalizer-${STAMP}`;
@@ -83,7 +84,7 @@ async function viaTool(
   projectBinding?: string
 ): Promise<any> {
   const validated = validateToolArguments(tool, rawArgs);
-  return routeExecutor(tool, validated, { connectionId: conn, projectBinding } as any);
+  return routeExecutor(tool, validated, { ...principalCtx(conn), projectBinding } as any);
 }
 
 const responseText = (r: any): string => r?.content?.map((c: any) => c.text).join('\n') ?? '';
@@ -184,7 +185,7 @@ describe('an earlier change — a project NAME in an explicit scope arg still mi
     const uuid = await storeTaggedAndReadGraph('id-uuid', { projectId }, `n2-${STAMP}`);
     // THE OMITTED ARM MUST BE BOUND FIRST. "No scope argument" means "use the
     // connection's CURRENT project" — that is the third form this test claims is identical.
-    // On an UNBOUND connection it means something else entirely: `initializeSession`'s
+    // On an UNBOUND connection it means something else entirely: the retired ambient fallback's
     // Priority-4 `projects[0]`, ordered by `updated_at DESC`, i.e. whichever project the
     // ambient database touched last. Measured with one decoy project carrying a future
     // `updated_at`: this case stored into the DECOY, minted no tag edge, and failed with

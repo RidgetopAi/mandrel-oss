@@ -1,5 +1,5 @@
 /**
- * PUNCH CONTRACT GOLDEN — NO DB, NO network.
+ * PUNCH CONTRACT GOLDEN — the stage-to-status check reads the live trigger on the test database; the rest is pure.
  *
  * The reference loop (loop/) carries its own copy of the punch vocabulary because it is a client
  * of the public tool API and must not import from mcp-server. Both packages are pinned to the one
@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { db } from '../config/database.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import {
@@ -41,7 +42,7 @@ describe('punch contract golden: claim and top-level punch rules (mcp-server hal
       touches: ['a'],
       dependsOn: [],
     };
-    const loopOwned = ['branch', 'sha', 'lane', 'verdict', 'dispatchFailures'];
+    const loopOwned = ['branch', 'sha', 'lane', 'dispatchFailures'];
     const offered = {
       ...Object.fromEntries(golden.topLevelPunchKeys.map((k: string) => [k, valid[k]])),
       ...Object.fromEntries(loopOwned.map((k) => [k, 'v'])),
@@ -50,13 +51,37 @@ describe('punch contract golden: claim and top-level punch rules (mcp-server hal
     expect(Object.keys(parsed.punch).sort()).toEqual([...golden.topLevelPunchKeys].sort());
   });
 
-  it('stage to status derivation in migration 101 equals the golden', () => {
-    const sql = readFileSync(
-      fileURLToPath(new URL('../../database/migrations/101_task_stage.sql', import.meta.url)),
-      'utf8',
-    );
-    for (const [stage, status] of Object.entries<string>(golden.stageStatus)) {
-      expect(sql, `${stage} -> ${status}`).toMatch(new RegExp(`WHEN '${stage}'\\s+THEN '${status}'`));
+  // Since v0.78.0 (P2b server-side punch merge rules) `build` and `verdict` are ACCEPTED punch keys on
+  // purpose (validation.ts punch param); their shapes are validated on write by punchMergeRuleConfig.
+  it('build and verdict sent through the punch argument are kept, not stripped', () => {
+    const build = { sha: 'abc' };
+    const verdict = { result: 'pass' };
+    const parsed = validateToolArguments('task_update', { taskId: 'a'.repeat(8), punch: { build, verdict } });
+    expect(parsed.punch.build).toEqual(build);
+    expect(parsed.punch.verdict).toEqual(verdict);
+  });
+
+});
+
+describe('punch contract golden: stage to status derivation (live trigger)', () => {
+  it('a task inserted at each stage derives the golden status', async () => {
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      const project = await client.query(`INSERT INTO projects (name) VALUES ($1) RETURNING id`, [
+        `punch-golden-${Date.now()}`,
+      ]);
+      for (const [stage, status] of Object.entries<string>(golden.stageStatus)) {
+        const row = await client.query(
+          `INSERT INTO tasks (project_id, title, type, priority, status, stage)
+           VALUES ($1, $2, 'general', 'medium', 'todo', $3) RETURNING status`,
+          [project.rows[0].id, `golden ${stage}`, stage],
+        );
+        expect(row.rows[0].status, `${stage} -> ${status}`).toBe(status);
+      }
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
     }
   });
 });

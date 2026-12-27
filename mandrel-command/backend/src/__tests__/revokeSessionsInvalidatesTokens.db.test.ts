@@ -2,29 +2,13 @@
  * revokeSessionsInvalidatesTokens.db.test.ts — SECURITY gate for
  * `POST /api/users/revoke-sessions`.
  *
- * THE DEFECT THIS GUARDS
- *   The route used to perform ONLY an analytics write:
- *
- *       UPDATE sessions SET status='inactive', ended_at=… WHERE user_id=$1 AND status='active'
- *
- *   `sessions` is the WORK/ANALYTICS table. Nothing in the authentication path reads
- *   it: `authenticateToken` -> `AuthService.validateSession(tokenId)` gates on
- *   `auth_tokens` (`expires_at > NOW() AND invalidated_at IS NULL`). So the route
- *   closed some analytics rows and answered
- *
- *       "All sessions revoked successfully. Please log in again."
- *
- *   while every issued JWT stayed ACCEPTED for the rest of its 24h TTL. The UI
- *   affordance is "Revoke all sessions… / Sign out everywhere — useful if a device
- *   was lost", and the frontend then clears only the LOCAL token and redirects to
- *   /login — so the user SEES a logout and believes the lost device was cut off.
- *   A stolen token kept full access. Live on all 7 tenant containers.
- *
- * THE FIX BEING GUARDED
- *   `AuthService.invalidateAllUserSessions(userId)` (the write to
- *   `auth_tokens.invalidated_at`) is the PRIMARY action and runs FIRST; if it throws,
- *   the response must NOT claim success. The analytics `sessions` UPDATE stays, but
- *   as clearly-labelled bookkeeping that can never stand in for the security action.
+ * WHAT THE ROUTE DOES
+ *   One database write: `AuthService.invalidateAllUserSessions(userId)`, which sets
+ *   `auth_tokens.invalidated_at`. That column is the only thing the auth gate reads:
+ *   `authenticateToken` -> `AuthService.validateSession(tokenId)` gates on
+ *   `auth_tokens` (`expires_at > NOW() AND invalidated_at IS NULL`). The route ends
+ *   LOGINS; it does not touch the `sessions` table (work/analytics rows), which the
+ *   idle reaper closes.
  *
  * WHY THESE TESTS HAVE TEETH
  *   - Nothing here re-implements the rule. The observable is a SIDE EFFECT measured
@@ -36,8 +20,10 @@
  *     itself must still verify cryptographically (`verifyJWT` returns a payload) and
  *     the middleware's reason must be the session gate, not "malformed"/"expired"/
  *     "user missing". A 401 obtained by breaking the token would be a false green.
- *   - The fail-closed test forces the PRIMARY action to reject and asserts the
- *     response never carries the reassuring message — the exact shape of the bug.
+ *   - The fail-closed test forces the credential invalidation to reject and asserts
+ *     the response never carries the reassuring message.
+ *   - The work-session test seeds an active `sessions` row and requires the revoke to
+ *     leave it exactly as it was.
  *
  * RUN (throwaway DB — provision FIRST):
  *   bash scripts/provision-test-db.sh ci_revoke_e6c30326
@@ -67,6 +53,7 @@ describeDb('POST /api/users/revoke-sessions — really revokes credentials (DB i
   let username: string;
   const password = 'ProbePassw0rd!e6c3f00d';
   const seededUserIds: string[] = [];
+  const seededUsernames: string[] = [];
 
   beforeAll(async () => {
     app = express();
@@ -81,10 +68,11 @@ describeDb('POST /api/users/revoke-sessions — really revokes credentials (DB i
     userId = uuidv4();
     username = `revoketest_${userId.slice(0, 8)}`;
     seededUserIds.push(userId);
+    seededUsernames.push(username);
 
     const hash = await AuthService.hashPassword(password);
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'admin', true, false)`,
       [userId, username, `${username}@example.com`, hash]
     );
@@ -97,8 +85,8 @@ describeDb('POST /api/users/revoke-sessions — really revokes credentials (DB i
   afterAll(async () => {
     if (seededUserIds.length) {
       await db.query(`DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])`, [seededUserIds]);
-      await db.query(`DELETE FROM sessions WHERE user_id = ANY($1::uuid[])`, [seededUserIds]);
-      await db.query(`DELETE FROM admin_users WHERE id = ANY($1::uuid[])`, [seededUserIds]);
+      await db.query(`DELETE FROM sessions WHERE actor = ANY($1::text[])`, [seededUsernames]);
+      await db.query(`DELETE FROM principals WHERE id = ANY($1::uuid[])`, [seededUserIds]);
     }
     await db.end();
   });
@@ -215,13 +203,13 @@ describeDb('POST /api/users/revoke-sessions — really revokes credentials (DB i
     expect((await profile(token)).status).toBe(200);
   });
 
-  it('still closes the analytics sessions rows (the pre-existing consumer keeps working)', async () => {
+  it('leaves the caller\'s work sessions exactly as they were (revoke ends logins, not work)', async () => {
     const token = await login();
     const sid = uuidv4();
     await db.query(
-      `INSERT INTO sessions (id, agent_type, user_id, status, started_at, last_activity_at)
+      `INSERT INTO sessions (id, agent_type, actor, status, started_at, last_activity_at)
        VALUES ($1, 'revoke-test', $2, 'active', NOW(), NOW())`,
-      [sid, userId]
+      [sid, username]
     );
 
     expect((await revoke(token)).status).toBe(200);
@@ -230,7 +218,7 @@ describeDb('POST /api/users/revoke-sessions — really revokes credentials (DB i
       `SELECT status, ended_at FROM sessions WHERE id = $1`,
       [sid]
     );
-    expect(row.rows[0].status).toBe('inactive');
-    expect(row.rows[0].ended_at).not.toBeNull();
+    expect(row.rows[0].status).toBe('active');
+    expect(row.rows[0].ended_at).toBeNull();
   });
 });

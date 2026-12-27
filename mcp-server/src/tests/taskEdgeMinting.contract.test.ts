@@ -32,7 +32,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { execFileSync } from 'child_process';
 import {
@@ -41,7 +41,10 @@ import {
   parseBooleanFlag,
   taskEdgeMintFlagSummary,
 } from '../config/tagEdgeConfig.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
+import { principalCtx } from './helpers/principalCtx.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
 
 const STAMP = Date.now();
@@ -54,7 +57,7 @@ const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /** Create a task through the FLAT surface and return its id. */
@@ -86,7 +89,7 @@ describe('task-source edge minting', () => {
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     // Referents for the tags to point at.
     anchorTask = (await createTask({ title: 'the referenced task', type: 'feature' })).id;
@@ -113,7 +116,7 @@ describe('task-source edge minting', () => {
   // again rather than re-baselining every count around a second mechanism.
   // Auto-open's own behaviour is contracted in autoOpenPositions.contract.test.ts.
   beforeEach(async () => {
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
   });
 
 
@@ -276,7 +279,7 @@ describe('task-source edge minting', () => {
           type: 'feature',
           tags: [`decision:${id8(anchorDecision)}`],
         },
-        { connectionId: CONN },
+        principalCtx(CONN),
       );
       const id = resp?.structuredContent?.task?.id;
       expect(id, `gateway create returned no id: ${JSON.stringify(resp).slice(0, 300)}`).toBeTruthy();
@@ -392,7 +395,7 @@ describe('task-source edge minting', () => {
         expect(resp.structuredContent.task.mintedBySource.positional).toBeGreaterThan(0);
       } finally {
         (cfg.TASK_EDGE_MINT_CONFIG as { enabled: boolean }).enabled = original;
-        await routeExecutor('branch_close', {}, { connectionId: CONN });
+        await routeExecutor('branch_close', {}, principalCtx(CONN));
       }
     });
 

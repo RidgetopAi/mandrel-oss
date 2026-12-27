@@ -36,7 +36,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import {
   TASK_NOTES_CONFIG,
   TASK_NOTE_LOG_KEY,
@@ -238,6 +238,11 @@ describe('the REPLACE is still a replace — but it is recoverable now', () => {
     expect(md?.[TASK_DESCRIPTION_HISTORY_KEY]).toBeUndefined();
   });
 
+  // One task_update per history slot, plus the one that overflows it. Under the gate's loaded
+  // box a single update costs ~3s, so the vitest default 10s cannot hold a loop of max+1 of them.
+  const PER_UPDATE_BUDGET_MS = 10_000;
+  const BOUNDED_HISTORY_TIMEOUT_MS = (TASK_NOTES_CONFIG.maxDescriptionHistory + 1) * PER_UPDATE_BUDGET_MS;
+
   test('description history is bounded too', async () => {
     const id = await makeTask();
     const max = TASK_NOTES_CONFIG.maxDescriptionHistory;
@@ -248,5 +253,5 @@ describe('the REPLACE is still a replace — but it is recoverable now', () => {
     expect(history).toHaveLength(max);
     // The most recently destroyed text is the one you are most likely to want back.
     expect(history[history.length - 1].description).toBe(`v${max}`);
-  });
+  }, BOUNDED_HISTORY_TIMEOUT_MS);
 });

@@ -29,6 +29,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
+import { fetchBackfillTasks } from '../repos/taskEdgeBackfillRepo.js';
 import { mintEdge } from '../services/links.js';
 import {
   runTaskEdgeBackfill,
@@ -273,6 +274,33 @@ describe('task-edge backfill (an earlier task Q5)', () => {
         await edgeCountFor([TASK_EDGE_CREATED_BY.taskTags], projectA),
         'write-path edge survives'
       ).toBe(1);
+    });
+  });
+
+  // ── FETCH SCOPE: the project filter binds both arms of the tags/dependencies OR ──
+  describe('fetch project scoping', () => {
+    test('a project-scoped fetch returns that project\'s tagged and dependent tasks and no other project\'s', async () => {
+      const depA = await legacyTask(projectA, 'scope A dep target');
+      const depB = await legacyTask(projectB, 'scope B dep target');
+      const aTagged = await legacyTask(projectA, 'scope A tags only', { tags: ['scope-tag'] });
+      const aDeps = await legacyTask(projectA, 'scope A deps only', { dependencies: [depA] });
+      const bTagged = await legacyTask(projectB, 'scope B tags only', { tags: ['scope-tag'] });
+      const bDeps = await legacyTask(projectB, 'scope B deps only', { dependencies: [depB] });
+
+      const rowsA = await fetchBackfillTasks(db, { projectId: projectA });
+      const idsA = rowsA.map((r) => r.id);
+      expect(idsA).toContain(aTagged);
+      expect(idsA).toContain(aDeps);
+      expect(idsA).not.toContain(bTagged);
+      expect(idsA).not.toContain(bDeps);
+      expect(rowsA.filter((r) => r.project_id !== projectA)).toEqual([]);
+
+      const rowsB = await fetchBackfillTasks(db, { projectId: projectB });
+      const idsB = rowsB.map((r) => r.id);
+      expect(idsB).toContain(bTagged);
+      expect(idsB).toContain(bDeps);
+      expect(idsB).not.toContain(aTagged);
+      expect(rowsB.filter((r) => r.project_id !== projectB)).toEqual([]);
     });
   });
 });

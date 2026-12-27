@@ -27,7 +27,7 @@ import {
   resolveArtifactRef,
   readMetadataArtifactRefs,
   type ArtifactRef,
-} from '../services/artifactRef.js';
+} from '../config/artifactRef.js';
 import {
   ARTIFACT_REF_CONFIG,
   ARTIFACT_TYPE_PROFILES,

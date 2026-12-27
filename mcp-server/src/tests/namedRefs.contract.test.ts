@@ -47,6 +47,7 @@ import {
   isValidRefTag,
   normalizeRefSlug,
 } from '../utils/refs.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `named-refs-conn-${STAMP}`;
@@ -74,7 +75,7 @@ async function storeWithCreatedAt(content: string, tags: string[], createdAtIso:
   const resp = await routeExecutor(
     'context_store',
     { content, type: 'handoff', tags },
-    { connectionId: CONN }
+    principalCtx(CONN)
   );
   const id = parseContextId(resp);
   await db.query('UPDATE contexts SET created_at = $1 WHERE id = $2', [createdAtIso, id]);
@@ -121,7 +122,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
       `INSERT INTO projects (name, description) VALUES ($1, 'named-refs contract') RETURNING id`,
       [PROJ_NAME]
     )).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
 
   afterAll(async () => {
@@ -145,7 +146,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
     const resp = await routeExecutor(
       'context_store',
       { content: 'clean ref store', type: 'completion', tags: ['ref:cp-gaps', 'audit'] },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const id = parseContextId(resp);
     expect(await tagsOf(id)).toEqual(['ref:cp-gaps', 'audit']);
@@ -158,7 +159,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
       // Not `handoff` — same reason as the test above: the subject here is
       // ref normalization + its warning, not the handoff resume-pointer guarantee.
       { content: 'typo ref store', type: 'completion', tags: ['ref:My Resume', 'keep'] },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const id = parseContextId(resp);
     // Stored row carries the NORMALIZED ref, untouched non-ref tag preserved.
@@ -178,7 +179,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
     const resp = await routeExecutor(
       'context_search',
       { tags: ['ref:resume'], limit: 10 },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const text = responseText(resp);
 
@@ -215,7 +216,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
       // carry `ref:resume`, which is a different feature than "a PINNED ref resolves to its
       // single thread".
       { content: pinMarker, type: 'completion', tags: [pinTag, 'audit'] },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const pinId = parseContextId(storeResp);
     // Valid ref slug → stored verbatim (this is also the pinned single context).
@@ -224,7 +225,7 @@ describe('named refs: write-boundary + resolution (real DB)', () => {
     const resp = await routeExecutor(
       'context_search',
       { tags: [pinTag], limit: 10 },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const text = responseText(resp);
     expect(text).toContain(pinMarker);

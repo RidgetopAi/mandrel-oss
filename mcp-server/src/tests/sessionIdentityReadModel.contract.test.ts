@@ -36,8 +36,10 @@ import { describe, test, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { randomUUID } from 'crypto';
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { sessionRoutes } from '../routes/session.routes.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
@@ -53,6 +55,7 @@ import {
   type SessionIdentityRow,
 } from '../services/session/domain/identity/sessionIdentity.js';
 import { bindConnectionToProject as bindProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 let projectId: string;
@@ -75,8 +78,8 @@ function track(id: string): string {
  * rule written per-file is a rule that can be weakened in one copy without the others
  * noticing (CLASSES.md C3).
  */
-async function bindConnectionToProject(connectionId: string): Promise<void> {
-  await bindProject(connectionId, projectName);
+async function bindConnectionToProject(connectionId: string, actor: string): Promise<void> {
+  await bindProject(connectionId, projectName, actor);
 }
 
 /** The text channel of an McpResponse (what a human/agent actually reads). */
@@ -128,21 +131,21 @@ describe('A. ACCEPTANCE — after ONE write, session_status verifies session/act
     const actor = `orb-accept-${STAMP}`;
     const connectionId = `accept-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
+    await bindConnectionToProject(connectionId, actor);
 
     // THE ONE WRITE — through the real public tool surface (routeExecutor runs the action gate
     // exactly as the MCP server does). No session_start; the gate must mint the session.
     const write = await routeExecutor(
       'task_create',
       { title: `identity-acceptance-${STAMP}`, projectId },
-      { connectionId, actor },
+      principalCtx(connectionId, actor),
     );
     expect(write.isError).not.toBe(true);
     const taskId = (write as any).structuredContent?.task?.id ?? (write as any).structuredContent?.id;
     if (taskId) createdTaskIds.push(taskId);
 
     // THE VERIFICATION — one tool call, zero SQL.
-    const status = await routeExecutor('session_status', {}, { connectionId, actor });
+    const status = await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
     const sc: any = status.structuredContent;
     expect(sc.ok).toBe(true);
     expect(sc.active).toBe(true);
@@ -192,22 +195,22 @@ describe('A. ACCEPTANCE — after ONE write, session_status verifies session/act
     const actor = `orb-explicit-${STAMP}`;
     const connectionId = `explicit-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
+    await bindConnectionToProject(connectionId, actor);
 
     const started = await routeExecutor(
       'session_start',
       { title: 'explicit open', goal: 'prove the reason discriminates' },
-      { connectionId, actor },
+      principalCtx(connectionId, actor),
     );
     const sid = track((started as any).structuredContent.sessionId);
 
     await routeExecutor(
       'task_create',
       { title: `identity-explicit-${STAMP}`, projectId },
-      { connectionId, actor },
+      principalCtx(connectionId, actor),
     );
 
-    const status = await routeExecutor('session_status', {}, { connectionId, actor });
+    const status = await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
     const identity: SessionIdentity = (status as any).structuredContent.identity;
 
     // Same session (W2's converge) AND the reason is the one that actually created it.
@@ -223,12 +226,12 @@ describe('A. ACCEPTANCE — after ONE write, session_status verifies session/act
     const actor = `orb-gateway-${STAMP}`;
     const connectionId = `gw-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
+    await bindConnectionToProject(connectionId, actor);
 
-    await routeExecutor('task_create', { title: `identity-gw-${STAMP}`, projectId }, { connectionId, actor });
+    await routeExecutor('task_create', { title: `identity-gw-${STAMP}`, projectId }, principalCtx(connectionId, actor));
 
-    const flat = await routeExecutor('session_status', {}, { connectionId, actor });
-    const gw = await dispatchGateway('session', { action: 'status' }, { connectionId, actor });
+    const flat = await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
+    const gw = await dispatchGateway('session', { action: 'status' }, principalCtx(connectionId, actor));
     track((flat as any).structuredContent.identity.sessionId);
 
     const flatIdentity = (flat as any).structuredContent.identity as SessionIdentity;
@@ -279,10 +282,10 @@ describe('B. the identity record carries every field the eval report specified',
     const actor = `orb-shape-${STAMP}`;
     const connectionId = `shape-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
-    await routeExecutor('task_create', { title: `identity-shape-${STAMP}`, projectId }, { connectionId, actor });
+    await bindConnectionToProject(connectionId, actor);
+    await routeExecutor('task_create', { title: `identity-shape-${STAMP}`, projectId }, principalCtx(connectionId, actor));
 
-    const status = await routeExecutor('session_status', {}, { connectionId, actor });
+    const status = await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
     const identity: SessionIdentity = (status as any).structuredContent.identity;
     track(identity.sessionId);
 
@@ -485,7 +488,7 @@ describe('C. a session whose identity cannot be resolved says so explicitly', ()
     // resolve some OTHER anonymous session — measured: it did, picking up this file's own
     // anonymous fixture row. That is correct product behaviour, not the state under test.)
     SESSION_CONFIG.resolverMode = 'legacy';
-    const resp = await routeExecutor('session_status', {}, { connectionId: `empty-conn-${STAMP}` });
+    const resp = await routeExecutor('session_status', {}, principalCtx(`empty-conn-${STAMP}`, ''));
     const sc: any = resp.structuredContent;
 
     expect(sc.active).toBe(false);
@@ -510,10 +513,10 @@ describe('D. session_list enumerates sessions for correlation', () => {
     const actorB = `list-b-${STAMP}`;
     createdActors.push(actorA, actorB);
 
-    await bindConnectionToProject(`la-${STAMP}`);
-    await bindConnectionToProject(`lb-${STAMP}`);
-    await routeExecutor('task_create', { title: `list-a-${STAMP}`, projectId }, { connectionId: `la-${STAMP}`, actor: actorA });
-    await routeExecutor('task_create', { title: `list-b-${STAMP}`, projectId }, { connectionId: `lb-${STAMP}`, actor: actorB });
+    await bindConnectionToProject(`la-${STAMP}`, actorA);
+    await bindConnectionToProject(`lb-${STAMP}`, actorB);
+    await routeExecutor('task_create', { title: `list-a-${STAMP}`, projectId }, principalCtx(`la-${STAMP}`, actorA));
+    await routeExecutor('task_create', { title: `list-b-${STAMP}`, projectId }, principalCtx(`lb-${STAMP}`, actorB));
 
     // GUARD THE FIXTURE BEFORE ASSERTING ON THE FEATURE.
     // Read each writer's OWN session back (session_status on its connection) and confirm it
@@ -524,7 +527,7 @@ describe('D. session_list enumerates sessions for correlation', () => {
     // flake surfaced as the un-diagnosable "expected ['anonymous', …] to include 'list-a-…'"
     // and got read as a product bug rather than a fixture bug.
     for (const [conn, who] of [[`la-${STAMP}`, actorA], [`lb-${STAMP}`, actorB]] as const) {
-      const st = await routeExecutor('session_status', {}, { connectionId: conn, actor: who });
+      const st = await routeExecutor('session_status', {}, principalCtx(conn, who));
       const mine: SessionIdentity = (st as any).structuredContent.identity;
       expect(mine, `no session resolved for connection '${conn}'`).toBeTruthy();
       track(mine.sessionId);
@@ -581,7 +584,7 @@ describe('D. session_list enumerates sessions for correlation', () => {
   });
 
   test('with no project resolvable and no allProjects flag it REFUSES rather than listing everything', async () => {
-    const resp = await sessionRoutes.handleList({}, { connectionId: `noproj-${STAMP}` });
+    const resp = await sessionRoutes.handleList({}, principalCtx(`noproj-${STAMP}`));
     // Either the connection resolved a project (then it is a normal list) or it refused loudly.
     if ((resp as any).isError) {
       expect(textOf(resp)).toContain('project-scoped');
@@ -600,14 +603,14 @@ describe('E. the read model correlates records to sessions without perturbing th
     const actor = `correlate-${STAMP}`;
     const connectionId = `corr-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
+    await bindConnectionToProject(connectionId, actor);
 
     // Write a CONTEXT (the record type the eval could not attribute), then walk
     // record → sessionId → session_get → actor, entirely through the tool surface.
     const stored = await routeExecutor(
       'context_store',
       { content: `identity correlation probe ${STAMP}`, type: 'completion', projectId },
-      { connectionId, actor },
+      principalCtx(connectionId, actor),
     );
     expect(stored.isError).not.toBe(true);
     const storedSessionId = (stored as any).structuredContent?.context?.sessionId
@@ -615,7 +618,7 @@ describe('E. the read model correlates records to sessions without perturbing th
     expect(storedSessionId, 'context_store did not report the session it attached to').toBeTruthy();
     track(storedSessionId);
 
-    const got = await routeExecutor('session_get', { sessionId: storedSessionId }, { connectionId, actor });
+    const got = await routeExecutor('session_get', { sessionId: storedSessionId }, principalCtx(connectionId, actor));
     const identity: SessionIdentity = (got as any).structuredContent.identity;
     expect(identity.actorId).toBe(actor);
     expect(identity.creationReason).toBe('automatic-write');
@@ -627,14 +630,14 @@ describe('E. the read model correlates records to sessions without perturbing th
     const actor = `shortid-${STAMP}`;
     const connectionId = `sid-conn-${STAMP}`;
     createdActors.push(actor);
-    await bindConnectionToProject(connectionId);
-    await routeExecutor('task_create', { title: `shortid-${STAMP}`, projectId }, { connectionId, actor });
-    const status = await routeExecutor('session_status', {}, { connectionId, actor });
+    await bindConnectionToProject(connectionId, actor);
+    await routeExecutor('task_create', { title: `shortid-${STAMP}`, projectId }, principalCtx(connectionId, actor));
+    const status = await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
     const full = (status as any).structuredContent.identity.sessionId as string;
     track(full);
 
     const short = full.slice(0, 8);
-    const byShort = await routeExecutor('session_get', { sessionId: short }, { connectionId, actor });
+    const byShort = await routeExecutor('session_get', { sessionId: short }, principalCtx(connectionId, actor));
     expect((byShort as any).structuredContent.found).toBe(true);
     expect((byShort as any).structuredContent.identity.sessionId).toBe(full);
   });
@@ -649,9 +652,9 @@ describe('E. the read model correlates records to sessions without perturbing th
       await db.query('SELECT count(*)::int AS n FROM sessions WHERE actor = $1', [actor])
     ).rows[0].n;
 
-    await routeExecutor('session_list', { project: projectName }, { connectionId, actor });
-    await routeExecutor('session_get', { sessionId: randomUUID() }, { connectionId, actor });
-    await routeExecutor('session_status', {}, { connectionId, actor });
+    await routeExecutor('session_list', { project: projectName }, principalCtx(connectionId, actor));
+    await routeExecutor('session_get', { sessionId: randomUUID() }, principalCtx(connectionId, actor));
+    await routeExecutor('session_status', {}, principalCtx(connectionId, actor));
 
     const after = (
       await db.query('SELECT count(*)::int AS n FROM sessions WHERE actor = $1', [actor])

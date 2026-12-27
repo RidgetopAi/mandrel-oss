@@ -45,7 +45,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { THREADING_QUARANTINE_PREFIX, isThreadingTag } from '../utils/threadingTags.js';
 
 const STAMP = Date.now();

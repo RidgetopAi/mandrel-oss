@@ -70,6 +70,8 @@ export class ContextController {
       scope,
       ...(req.query.session_id && { session_id: req.query.session_id as string }),
       ...(req.query.type && { type: req.query.type as string }),
+      ...(req.query.source && { source: req.query.source as string }),
+      ...(req.query.unread === 'true' && { unread: true }),
       ...(req.query.tags && { tags: (req.query.tags as string).split(',') }),
       ...(req.query.min_similarity && { min_similarity: parseFloat(req.query.min_similarity as string) }),
       ...(req.query.date_from && { date_from: req.query.date_from as string }),
@@ -86,10 +88,8 @@ export class ContextController {
    * `?archived=only|include` → the archive scope, FAIL CLOSED.
    *
    * `only` is the Archived view, `include` is the both-worlds escape hatch, and ANY other
-   * value — absent, empty, a typo, an array from a repeated query param — yields LIVE rows
-   * only. That direction matters: a fail-OPEN parse would make `?archived=inclde` silently
-   * leak soft-deleted contexts into the default list, which is the exact hole this task
-   * exists to close. Same shape and same spelling as TaskController's `?archived=`.
+   * value (absent, empty, a typo, a repeated param) yields LIVE rows only: a fail-OPEN
+   * parse would silently leak soft-deleted contexts. Same spelling as TaskController.
    */
   private static archiveScopeFromQuery(
     req: AuthenticatedRequest
@@ -145,7 +145,7 @@ export class ContextController {
 
     // mcp-write-scope: read — context_search persists no context; buildContextSearchArgs
     // above already resolves and forwards the project (the read path this task did not change).
-    const mcpResult = await McpService.callTool('context_search', mcpArgs, req.user?.username);
+    const mcpResult = await McpService.callTool('context_search', mcpArgs, req.user?.username, req.user?.id);
 
     // Embedder/MCP unavailable → an HONEST error (503), NOT an empty "no results".
     // Each search now costs a query embed; a down engine must surface, not lie.
@@ -308,7 +308,7 @@ export class ContextController {
         }
       }
 
-      const context = await ContextService.updateContext(id, filteredUpdates);
+      const context = await ContextService.updateContext(id, filteredUpdates, req.user?.username, req.user?.id);
 
       if (!context) {
         res.status(404).json({
@@ -342,7 +342,7 @@ export class ContextController {
   static async deleteContext(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const result = await ContextService.deleteContext(id);
+      const result = await ContextService.deleteContext(id, req.user?.username, req.user?.id);
 
       if (!result.found) {
         res.status(404).json({
@@ -384,7 +384,7 @@ export class ContextController {
   static async restoreContext(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const result = await ContextService.restoreContext(id);
+      const result = await ContextService.restoreContext(id, req.user?.username, req.user?.id);
 
       if (!result.found) {
         res.status(404).json({
@@ -429,7 +429,7 @@ export class ContextController {
         return;
       }
 
-      const result = await ContextService.bulkDeleteContexts(ids, await resolveListScope(req));
+      const result = await ContextService.bulkDeleteContexts(ids, await resolveListScope(req), req.user?.username, req.user?.id);
 
       res.json({
         success: true,
@@ -503,7 +503,7 @@ export class ContextController {
         }
       }
 
-      const result = await ContextService.bulkUpdateContexts(ids, updates, await resolveListScope(req));
+      const result = await ContextService.bulkUpdateContexts(ids, updates, await resolveListScope(req), req.user?.username, req.user?.id);
 
       res.json({
         success: true,
@@ -683,7 +683,7 @@ export class ContextController {
         tags: tags || [],
         metadata: metadata || {},
         projectId
-      }, req.user?.username);
+      }, req.user?.username, req.user?.id);
 
       if (!result.success) {
         res.status(500).json({

@@ -100,7 +100,7 @@ async function insertToken(
 
 const cleanup = async () => {
   await pool.query('DELETE FROM api_tokens WHERE user_id = ANY($1::uuid[])', [[U_ALICE, U_BOB, U_GONE]]);
-  await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[U_ALICE, U_BOB, U_GONE]]);
+  await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[U_ALICE, U_BOB, U_GONE]]);
 };
 
 let liveTokenId: string;
@@ -114,7 +114,7 @@ beforeAll(async () => {
   });
   await cleanup();
   await pool.query(
-    `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+    `INSERT INTO principals (id, username, email, password_hash, role, is_active)
      VALUES ($1,'tokalice','tokalice@x.test','$2b$04$notarealhashnotarealhashno','admin',true),
             ($2,'tokbob','tokbob@x.test','$2b$04$notarealhashnotarealhashno','admin',true),
             ($3,'tokgone','tokgone@x.test','$2b$04$notarealhashnotarealhashno','admin',false)`,
@@ -194,7 +194,7 @@ describe('the digest rule (cross-service contract)', () => {
 describe('createApiTokenVerifier — the shipped verifier over a real pool', () => {
   it('a live token resolves to its owner (username = the actor)', async () => {
     const r = await tokens.createApiTokenVerifier(pool)(T_LIVE);
-    expect(r).toEqual({ kind: 'ok', principal: { tokenId: liveTokenId, userId: U_ALICE, principal: 'tokalice' } });
+    expect(r).toEqual({ kind: 'ok', principal: { tokenId: liveTokenId, userId: U_ALICE, principal: 'tokalice', role: 'full' } });
   });
 
   it('a token with a FUTURE expiry is still live', async () => {
@@ -215,11 +215,11 @@ describe('createApiTokenVerifier — the shipped verifier over a real pool', () 
   it('an admin owner DEMOTED to role=user → no-match on the next check; re-promoted → ok again', async () => {
     const verify = tokens.createApiTokenVerifier(pool);
     expect((await verify(T_BOB)).kind).toBe('ok');
-    await pool.query(`UPDATE admin_users SET role = 'user' WHERE id = $1`, [U_BOB]);
+    await pool.query(`UPDATE principals SET role = 'user' WHERE id = $1`, [U_BOB]);
     try {
       expect(await verify(T_BOB)).toEqual({ kind: 'no-match' });
     } finally {
-      await pool.query(`UPDATE admin_users SET role = 'admin' WHERE id = $1`, [U_BOB]);
+      await pool.query(`UPDATE principals SET role = 'admin' WHERE id = $1`, [U_BOB]);
     }
     expect((await verify(T_BOB)).kind).toBe('ok');
   });
@@ -322,8 +322,11 @@ describe('/mcp/tools/* (bridgeAuth — the Punch List loop surface), real Health
     expect(staticCtx.actor).toBe('loop');
     expect(tokenCtx.actor).toBe('tokalice');
     // …and every OTHER identity field is exactly what the static path produced.
-    const { actor: _a, ...staticRest } = staticCtx;
-    const { actor: _b, ...tokenRest } = tokenCtx;
+    // `call` (the CallContext, W3.2 punch 8) legitimately differs by credential kind and principal.
+    const { actor: _a, call: staticCall, ...staticRest } = staticCtx;
+    const { actor: _b, call: tokenCall, ...tokenRest } = tokenCtx;
+    expect((staticCall as { credential: { kind: string } }).credential.kind).toBe('static');
+    expect((tokenCall as { credential: { kind: string } }).credential.kind).toBe('api_token');
     expect(tokenRest).toEqual(staticRest);
     expect(tokenRest).toMatchObject({ connectionId: 'loop-conn-1', identified: true, projectBinding: 'acme' });
   });
@@ -353,13 +356,13 @@ describe('/mcp/tools/* (bridgeAuth — the Punch List loop surface), real Health
     enforce();
     expect((await callTool(T_BOB)).status).toBe(200);
     const wrongBody = await (await callTool(T_WRONG)).text();
-    await pool.query(`UPDATE admin_users SET role = 'user' WHERE id = $1`, [U_BOB]);
+    await pool.query(`UPDATE principals SET role = 'user' WHERE id = $1`, [U_BOB]);
     try {
       const res = await callTool(T_BOB);
       expect(res.status).toBe(401);
       expect(await res.text()).toBe(wrongBody);
     } finally {
-      await pool.query(`UPDATE admin_users SET role = 'admin' WHERE id = $1`, [U_BOB]);
+      await pool.query(`UPDATE principals SET role = 'admin' WHERE id = $1`, [U_BOB]);
     }
   });
 

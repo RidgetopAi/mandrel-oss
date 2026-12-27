@@ -20,6 +20,7 @@
 import type { Pool } from 'pg';
 import { db } from '../../config/database.js';
 import { logger } from '../../utils/logger.js';
+import { readCostRollupByProject } from '../../repos/beliefPairingRepo.js';
 import { BELIEF_COST_CONFIG } from '../../config/beliefCostConfig.js';
 import type { BeliefCostConfig } from '../../config/beliefCostConfig.js';
 import type { AdjudicationCallUsage, AdjudicationProvider } from './types.js';
@@ -242,16 +243,7 @@ export async function rollupCosts(
     [days]
   );
 
-  const byProjectR = await pool.query(
-    `SELECT c.project_id::text AS project_id, p.name AS project_name,
-            count(*)::bigint AS calls, coalesce(sum(c.cost_usd),0)::numeric AS cost_usd
-       FROM belief_adjudication_costs c
-       LEFT JOIN projects p ON p.id = c.project_id
-      WHERE c.created_at >= ${sinceExpr}
-      GROUP BY c.project_id, p.name
-      ORDER BY cost_usd DESC`,
-    [days]
-  );
+  const byProjectR = await readCostRollupByProject(pool, sinceExpr, days);
 
   const byDayProviderModel: CostRow[] = byRowsR.rows.map((r) => ({
     day: r.day,

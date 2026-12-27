@@ -1,6 +1,7 @@
 import { Router , type RequestParamHandler } from 'express';
 import { TreeWalkerController } from '../controllers/treewalker';
 import { authenticateToken } from '../middleware/auth';
+import { declareAnyAuthenticatedMayWrite } from '../middleware/authz';
 import { validateUUIDParam } from '../middleware/validation';
 import { authorizeEntityPathParam } from '../services/entityProjectScope';
 
@@ -92,11 +93,67 @@ router.get('/trunk', TreeWalkerController.getTrunk);
  *         required: false
  *         schema: { type: integer, minimum: 1 }
  *         description: Only branches active inside this many days are listed.
+ *       - in: query
+ *         name: q
+ *         required: false
+ *         schema: { type: string }
+ *         description: Case-insensitive literal substring of the branch display name. Searches all time (ignores sinceDays); total counts every match before the cap. Blank = no search.
+ *       - in: query
+ *         name: ids
+ *         required: false
+ *         schema: { type: string }
+ *         description: Comma-separated spine ids (full uuid or 8+ hex short id). Returns exactly those top-level branches of the caller's project, any age (ignores sinceDays and q). Unknown, foreign or non-drawer ids are absent. More than MANDREL_TW_BRANCH_IDS_MAX ids is a 400.
  *     responses:
  *       200:
  *         description: Branch list retrieved
  */
 router.get('/branches', TreeWalkerController.getBranches);
+
+/**
+ * @swagger
+ * /treewalker/branches/{spineId}/pin:
+ *   put:
+ *     summary: Pin a branch for the current user (listed first at any age)
+ *     description: >
+ *       Idempotent. The spine must be a live top-level drawer inside the caller's project
+ *       scope; anything else (a section, another project's spine, an unknown id) is the
+ *       same 404. At most MANDREL_TW_PINS_MAX pins per user per project; over it, 409.
+ *     tags: [TreeWalker]
+ *     parameters:
+ *       - in: path
+ *         name: spineId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     responses:
+ *       200:
+ *         description: Branch pinned
+ *       404:
+ *         description: Not a top-level branch in the caller's scope
+ *       409:
+ *         description: Pin limit reached
+ *   delete:
+ *     summary: Unpin a branch for the current user
+ *     description: Idempotent; unpinning a branch that is not pinned succeeds.
+ *     tags: [TreeWalker]
+ *     parameters:
+ *       - in: path
+ *         name: spineId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     responses:
+ *       200:
+ *         description: Branch unpinned
+ */
+router.put('/branches/:spineId/pin', authenticateToken,
+  declareAnyAuthenticatedMayWrite('a user pinning their OWN branch'),
+  validateUUIDParam('spineId'), TreeWalkerController.pinBranch);
+router.delete('/branches/:spineId/pin', authenticateToken,
+  declareAnyAuthenticatedMayWrite('a user unpinning their OWN branch'),
+  validateUUIDParam('spineId'), TreeWalkerController.unpinBranch);
 
 /**
  * @swagger

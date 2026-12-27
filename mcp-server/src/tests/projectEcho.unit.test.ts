@@ -7,7 +7,7 @@
  *   FIX #2 — the initialize instructions builder: DYNAMIC (names the project) vs STATIC.
  *
  * The pure formatters (config/projectEchoConfig.ts) are tested directly. The resolver
- * (utils/projectEcho.ts) is tested with a MOCKED projectHandler so no DB is touched, proving
+ * (utils/projectEcho.ts) is tested with a MOCKED projectLookup so no DB is touched, proving
  * the explicit-vs-defaulted wiring + the never-throw degradation.
  */
 
@@ -23,19 +23,14 @@ import {
   PROJECT_ID8_LEN,
 } from '../config/projectEchoConfig.js';
 
-// ── Mock the project handler so the resolver never touches the DB ──────────────────────
-const getProject = vi.fn();
-const getSessionInfo = vi.fn();
-const initializeSession = vi.fn();
-const getCurrentProject = vi.fn();
+// ── Mock the project lookup service so the resolver never touches the DB ──────────────────────
+const resolveProject = vi.fn();
+const principalLadderForCall = vi.fn();
+const getCurrentProjectResolved = vi.fn();
 
-vi.mock('../handlers/project.js', () => ({
-  projectHandler: {
-    getProject: (...a: any[]) => getProject(...a),
-    getSessionInfo: (...a: any[]) => getSessionInfo(...a),
-    initializeSession: (...a: any[]) => initializeSession(...a),
-    getCurrentProject: (...a: any[]) => getCurrentProject(...a),
-  },
+vi.mock('../services/projectLookup.js', () => ({
+  resolveProject: (...a: any[]) => resolveProject(...a),
+  effectiveProjectRecord: () => getCurrentProjectResolved(),
 }));
 
 // ── Mock the ambient scope so the BINDING branches are unit-testable without a DB ──────
@@ -46,6 +41,11 @@ vi.mock('../handlers/project.js', () => ({
 const boundProjectInForce = vi.fn(async () => null as any);
 vi.mock('../services/effectiveProjectScope.js', () => ({
   boundProjectInForce: () => boundProjectInForce(),
+  currentProjectScope: () => undefined,
+}));
+
+vi.mock('../services/principalScopeLadder.js', () => ({
+  principalLadderForCall: () => principalLadderForCall(),
 }));
 
 // Imported AFTER the mock is declared (vi.mock is hoisted, so this is safe).
@@ -107,47 +107,45 @@ describe('FIX #2 — instructions builder (pure)', () => {
 });
 
 describe('FIX #1 — buildWriteEcho resolver (mocked handler, no DB)', () => {
-  test('explicit projectId arg → NOT defaulted (never reads session override)', async () => {
-    getProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', /* explicit */ true);
+  test('explicit projectId arg → NOT defaulted (never reads the ladder)', async () => {
+    resolveProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    const line = await buildWriteEcho(FULL_ID, /* explicit */ true);
     expect(line).toContain("'HEx'");
     expect(line).toContain('(8c62f00d)');
     expect(line).not.toContain(DEFAULT_PROJECT_HINT);
-    // Explicit target must NOT consult manualOverride at all.
-    expect(getSessionInfo).not.toHaveBeenCalled();
+    // Explicit target must NOT consult the ladder at all.
+    expect(principalLadderForCall).not.toHaveBeenCalled();
   });
 
-  test('session-resolved + manualOverride TRUE → NOT defaulted', async () => {
-    getProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
-    getSessionInfo.mockReturnValue({ currentProjectId: FULL_ID, manualOverride: true });
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', false);
+  test('ladder answered from the caller\'s own switch → NOT defaulted', async () => {
+    resolveProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    principalLadderForCall.mockResolvedValue({ projectId: FULL_ID, source: 'connection' });
+    const line = await buildWriteEcho(FULL_ID, false);
     expect(line).not.toContain(DEFAULT_PROJECT_HINT);
   });
 
-  test('session-resolved + NO manual override → DEFAULTED (loud hint)', async () => {
-    getProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
-    getSessionInfo.mockReturnValue({ currentProjectId: FULL_ID, manualOverride: false });
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', false);
+  test('ladder answered from a default rung → DEFAULTED (loud hint)', async () => {
+    resolveProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    principalLadderForCall.mockResolvedValue({ projectId: FULL_ID, source: 'principal-default' });
+    const line = await buildWriteEcho(FULL_ID, false);
     expect(line).toContain(DEFAULT_PROJECT_HINT);
   });
 
   test('undefined projectId → empty string (append nothing)', async () => {
-    const line = await buildWriteEcho(undefined, 'conn-1', false);
+    const line = await buildWriteEcho(undefined, false);
     expect(line).toBe('');
   });
 
   test('never throws — a handler error degrades to empty string', async () => {
-    getProject.mockRejectedValue(new Error('db down'));
-    getSessionInfo.mockReturnValue({ manualOverride: false });
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', false);
+    resolveProject.mockRejectedValue(new Error('db down'));
+    const line = await buildWriteEcho(FULL_ID, false);
     expect(line).toBe('');
   });
 });
 
 describe('FIX #2 — resolveInstructions resolver (mocked handler, no DB)', () => {
   test('with a connection + resolvable project → DYNAMIC (named)', async () => {
-    initializeSession.mockResolvedValue(undefined);
-    getCurrentProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    getCurrentProjectResolved.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
     const s = await resolveInstructions('conn-1');
     expect(s).toContain('HEx');
     expect(s).toEqual(formatInstructions('HEx'));
@@ -156,11 +154,10 @@ describe('FIX #2 — resolveInstructions resolver (mocked handler, no DB)', () =
   test('no connection id → STATIC (no DB call)', async () => {
     const s = await resolveInstructions(undefined);
     expect(s).toEqual(formatInstructions(undefined));
-    expect(initializeSession).not.toHaveBeenCalled();
   });
 
   test('resolution error → STATIC (never throws)', async () => {
-    initializeSession.mockRejectedValue(new Error('db down'));
+    getCurrentProjectResolved.mockRejectedValue(new Error('db down'));
     const s = await resolveInstructions('conn-1');
     expect(s).toEqual(formatInstructions(undefined));
   });
@@ -170,7 +167,7 @@ describe('FIX #2 — resolveInstructions resolver (mocked handler, no DB)', () =
  * BINDING-AWARE SURFACES (an earlier decision — Reviewer nits N5/N8)
  *
  * "No surface tells a bound client the wrong thing." Two surfaces were still doing it:
- *   N5 — the WRITE ECHO derived `defaulted` from `manualOverride`, which a binding never sets.
+ *   N5 — the WRITE ECHO derived `defaulted` from whether the caller switched, which a binding never does.
  *   N8 — the connect INSTRUCTIONS still said "use project_switch to change", which a bound
  *        client is REJECTED for calling.
  * ══════════════════════════════════════════════════════════════════════════════════════════ */
@@ -208,8 +205,8 @@ describe('N5 — the write echo tells a BOUND client its write was BOUND, not de
     // declares no projectId param produces, and the shape every write tool produces the moment
     // materialisation stops covering it. Pre-fix this read manualOverride (never set by a
     // binding) and labelled a deliberately-bound write "⚠️ default project".
-    getProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
-    getSessionInfo.mockReturnValue({ currentProjectId: FULL_ID, manualOverride: false });
+    resolveProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    principalLadderForCall.mockResolvedValue({ projectId: FULL_ID, source: 'principal-default' });
     boundProjectInForce.mockResolvedValue({
       id: FULL_ID,
       name: 'HEx',
@@ -217,7 +214,7 @@ describe('N5 — the write echo tells a BOUND client its write was BOUND, not de
       origin: 'header',
     } as any);
 
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', /* explicit */ false);
+    const line = await buildWriteEcho(FULL_ID, /* explicit */ false);
     expect(line).not.toContain(DEFAULT_PROJECT_HINT);
     expect(line).toContain(BOUND_PROJECT_HINT);
     expect(line).toContain('x-mandrel-project header');
@@ -226,8 +223,8 @@ describe('N5 — the write echo tells a BOUND client its write was BOUND, not de
   test('resolver: a binding pointing SOMEWHERE ELSE never claims the write was bound', async () => {
     // Structurally unreachable today (the route gate throws ProjectBindingMismatchError first),
     // so this pins that the echo reports WHERE THE ROW WENT rather than what the binding said.
-    getProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
-    getSessionInfo.mockReturnValue({ currentProjectId: FULL_ID, manualOverride: false });
+    resolveProject.mockResolvedValue({ id: FULL_ID, name: 'HEx' });
+    principalLadderForCall.mockResolvedValue({ projectId: FULL_ID, source: 'principal-default' });
     boundProjectInForce.mockResolvedValue({
       id: '99999999-0000-0000-0000-000000000000',
       name: 'Elsewhere',
@@ -235,7 +232,7 @@ describe('N5 — the write echo tells a BOUND client its write was BOUND, not de
       origin: 'header',
     } as any);
 
-    const line = await buildWriteEcho(FULL_ID, 'conn-1', false);
+    const line = await buildWriteEcho(FULL_ID, false);
     expect(line).not.toContain(BOUND_PROJECT_HINT);
     expect(line).not.toContain('Elsewhere');
     expect(line).toContain("'HEx'");
@@ -283,8 +280,7 @@ describe('N8 — the connect instructions finish the sentence for a BOUND client
 
     const s = await resolveInstructions('conn-1');
     expect(s).toEqual(formatInstructions('HEx', 'MANDREL_PROJECT_ID env var'));
-    // A binding must never take the rung-3 path — that path AUTO-PINS a project (see
-    // resolveInstructions' own note), which is a side effect a binding must not cause.
-    expect(initializeSession).not.toHaveBeenCalled();
+    // A binding never reaches the ladder.
+    expect(getCurrentProjectResolved).not.toHaveBeenCalled();
   });
 });

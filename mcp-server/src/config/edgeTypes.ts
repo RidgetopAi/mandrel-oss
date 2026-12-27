@@ -149,6 +149,21 @@ export const EDGE_TYPE_SPECS: readonly EdgeTypeSpec[] = [
     reverse: 'parent_of',
   },
   {
+    // WORKED-HERE edge (part 1 of 2 of an earlier change). Minted
+    // when a caller standing on a DECLARED branch position makes a MEANINGFUL update to a
+    // record that is not already a member of that branch (rule + config:
+    // config/workedOnConfig.ts, services/workedOn.ts). One edge per record per spine; later
+    // updates append to its metadata `changes`. The record's home membership never moves.
+    //
+    // NOT AN OUTCOME EDGE — must NEVER enter trust.ts OUTCOME_OUT_EDGE_TYPES (guarded there
+    // by the load-time assertion): "someone worked on this from here" is activity, not
+    // evidence.
+    type: 'worked_on',
+    direction: 'record → branch spine',
+    description: 'the source record was meaningfully updated by a caller standing on the target branch spine (activity trace, NOT outcome evidence)',
+    reverse: 'worked_on_by',
+  },
+  {
     // WEAK / NON-EVIDENCE edge (reliable-auto-threading, ST-1). Minted by write-time
     // inference (Component B) when there is no explicit link and no valid anchor, so a
     // store is never a silent orphan. It is a LOW-CONFIDENCE, inferred association —

@@ -39,7 +39,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { TRUST_CONFIG } from '../config/trustConfig.js';
 import { trustForRecords, explainTrust } from '../services/trust.js';

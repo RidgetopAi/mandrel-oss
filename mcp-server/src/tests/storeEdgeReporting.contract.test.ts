@@ -58,7 +58,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorWithCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { mintEdge } from '../services/links.js';
 import { INFERENCE_EDGE_TYPE } from '../services/threadInference.js';

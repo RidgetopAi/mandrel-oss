@@ -31,6 +31,7 @@ import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { backfillAllTables, BACKFILL_TABLES, type BackfillStats } from './reembedBackfill.js';
 import { RESILIENCE_CONFIG } from '../config/resilienceConfig.js';
+import { ReembedBackoff } from './reembedBackoff.js';
 
 export interface SweepResult {
   /** True when this call was skipped because a sweep was already in flight (single-flight). */
@@ -51,6 +52,10 @@ export class ReembedWorker {
   private static intervalId: NodeJS.Timeout | null = null;
   private static isSweeping = false;
   private static isRunning = false;
+  /** Per-row retry backoff — a failing row is not retried every sweep. */
+  /** Last completed sweep's drain gauge — surfaced by getStatus (no new endpoint). */
+  private static lastSweep: { at: string; healed: number; stillFailing: number; staleUnknownRemaining: number } | null = null;
+  static readonly backoff = new ReembedBackoff(RESILIENCE_CONFIG.backoffMaxSkippedSweeps);
 
   /**
    * Start the scheduled self-heal worker. No-op (with a log) when disabled by config, so a
@@ -68,7 +73,7 @@ export class ReembedWorker {
     const intervalMs = RESILIENCE_CONFIG.workerIntervalMinutes * 60 * 1000;
     logger.info(
       `🩹 Starting re-embed self-heal worker — every ${RESILIENCE_CONFIG.workerIntervalMinutes} min, ` +
-      `re-embedding rows whose active column is NULL or degenerate (progress-log cadence ${RESILIENCE_CONFIG.workerBatchSize}).`,
+      `re-embedding rows whose active column is NULL/degenerate or whose content/embedded hashes are stale/unknown, max ${RESILIENCE_CONFIG.workerMaxRowsPerSweep} rows/sweep (progress-log cadence ${RESILIENCE_CONFIG.workerBatchSize}).`,
     );
 
     // Run once immediately so a NULL backlog starts healing at boot (not one interval later).
@@ -112,29 +117,41 @@ export class ReembedWorker {
     try {
       const args = {
         apply: true,
-        force: false, // force:false → the engine's needs-reembed set (NULL or degenerate)
+        force: false, // force:false → the engine's needs-reembed set (NULL, degenerate, stale or unknown)
         batchSize: RESILIENCE_CONFIG.workerBatchSize,
         allProjects: true,
         understandTarget: false,
+        backoff: this.backoff,
+        // W1.6: named per-sweep cap so the stale/unknown backlog drains gradually, not all at once.
+        maxRows: RESILIENCE_CONFIG.workerMaxRowsPerSweep,
       };
       // The engine selects its needs-reembed set oldest-first and re-embeds ALL such
       // rows this sweep (batchSize is its progress-log cadence, not a row cap — see config doc).
       // Single-flight guarantees this can't overlap a prior sweep; a still-failing row retries
-      // next sweep. allProjects/null filter = heal the whole DB (correct for prod self-heal).
+      // on a backoff schedule (this.backoff), not every sweep. allProjects/null filter = heal the whole DB (correct for prod self-heal).
       //
       // ITERATES THE REGISTRY, it does not name tables. That is what makes
       // "registered => healed" true by construction: `tasks` is healed here because it is in
       // BACKFILL_TABLES, not because anyone remembered to add a third call. Guard:
-      // reembedRegistryCoverage.contract.test.ts.
-      const tables = await backfillAllTables(null, args, pool);
+      // taskEmbedding.contract.test.ts (G10).
+      this.backoff.beginSweep();
+      let tables: Record<string, BackfillStats>;
+      try {
+        tables = await backfillAllTables(null, args, pool);
+      } finally {
+        this.backoff.endSweep();
+      }
       const healed = Object.values(tables).reduce((n, s) => n + s.done, 0);
       const stillFailing = Object.values(tables).reduce((n, s) => n + s.failed, 0);
-      if (healed > 0) {
+      const staleUnknownRemaining = Object.values(tables).reduce((n, s) => n + s.staleUnknownRemaining, 0);
+      this.lastSweep = { at: new Date().toISOString(), healed, stillFailing, staleUnknownRemaining };
+      if (healed > 0 || staleUnknownRemaining > 0) {
         const per = BACKFILL_TABLES
           .map((spec) => `${spec.label} ${tables[spec.key].done}/${tables[spec.key].total}`)
           .join(', ');
         logger.info(
-          `🩹 Re-embed sweep healed ${healed} row(s): ${per}` +
+          `🩹 Re-embed sweep healed ${healed} row(s) (cap ${RESILIENCE_CONFIG.workerMaxRowsPerSweep}): ${per}` +
+          ` — stale+unknown contexts remaining: ${staleUnknownRemaining}` +
           (stillFailing > 0
             ? ` (still-failing: ${BACKFILL_TABLES.map((spec) => `${spec.label} ${tables[spec.key].failed}`).join(', ')})`
             : ''),
@@ -148,8 +165,14 @@ export class ReembedWorker {
   }
 
   /** Introspection for status/tests. */
-  static getStatus(): { isRunning: boolean; isSweeping: boolean; enabled: boolean } {
+  static getStatus(): {
+    isRunning: boolean; isSweeping: boolean; enabled: boolean;
+    maxRowsPerSweep: number;
+    lastSweep: { at: string; healed: number; stillFailing: number; staleUnknownRemaining: number } | null;
+  } {
     return {
+      maxRowsPerSweep: RESILIENCE_CONFIG.workerMaxRowsPerSweep,
+      lastSweep: this.lastSweep,
       isRunning: this.isRunning,
       isSweeping: this.isSweeping,
       enabled: RESILIENCE_CONFIG.workerEnabled,

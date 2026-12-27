@@ -5,16 +5,11 @@
  * =============================================================================
  * WHAT THE GUARDS DEFEND
  * =============================================================================
- * A caller that presents NO connection identity is collapsed by the transport onto ONE
- * shared, sticky, last-writer-wins project slot (`http-default`; see
- * server/healthServer.ts). Measured on prod 2026-07-27/28: ~13 header-less
- * `project_switch` calls between 21:06 and 01:58 cycled the SHARED slot
- * riverbend→personal→acme, and two real captures landed content in a project the
- * author had not chosen. Every header-less caller — ours and every customer's — shares
- * that one slot, so any one of them silently moves scope for all of them.
+ * Measured on prod 2026-07-27/28: ~13 header-less `project_switch` calls cycled one shared
+ * project slot and two real captures landed in a project their author had not chosen.
  *
- * The guards (services/callerIdentityGuard.ts) refuse the two operations that make the
- * shared slot dangerous:
+ * The guards (services/callerIdentityGuard.ts) refuse the two operations that move scope for
+ * callers that did not choose it:
  *   G1  an unidentified caller may not PERSIST scope    (`project_switch`)
  *   G2  an unidentified caller's AMBIENT write must carry an explicit project
  * Reads are deliberately untouched (G3) — re-keying reads would create empty slots and

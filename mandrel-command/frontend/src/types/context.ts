@@ -66,4 +66,8 @@ export interface ContextSearchParams {
   offset?: number;
   sort_by?: 'created_at' | 'relevance' | 'updated_at';
   sort_order?: 'asc' | 'desc';
+  /** Exact match on metadata.source (e.g. a report's producing agent). */
+  source?: string;
+  /** true = only rows with no metadata.readAt. */
+  unread?: boolean;
 }

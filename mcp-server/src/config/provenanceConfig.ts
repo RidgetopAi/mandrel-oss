@@ -73,8 +73,7 @@ export interface ProvenanceConfig {
    * {skipped:true} and the alarm went silently blind. With this bound the hang THROWS,
    * which lands in the existing could-not-measure branch and PAGES. On timeout pg-pool
    * destroys that connection (release(err)), so the hung statement cannot poison the pool.
-   * DEFAULT 30000 (30s — the meter queries run in milliseconds; matches the 30s bound
-   * databasePool.ts already uses). env: MANDREL_PROVENANCE_METER_QUERY_TIMEOUT_MS
+   * DEFAULT 30000 (30s — the meter queries run in milliseconds). env: MANDREL_PROVENANCE_METER_QUERY_TIMEOUT_MS
    */
   meterQueryTimeoutMs: number;
   /**

@@ -66,7 +66,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { activeEmbeddingColumn, embedDim } from './helpers/embedGeometry.js';
 import { db } from '../config/database.js';
 import { inferenceCandidateSql } from '../services/threadInference.js';
-import { beliefCandidateSql } from '../services/belief/candidatePairing.js';
+import { beliefCandidateSql } from '../repos/beliefPairingRepo.js';
 
 /**
  * The tables a guarded statement scans. `technical_decisions` is here because belief pairing

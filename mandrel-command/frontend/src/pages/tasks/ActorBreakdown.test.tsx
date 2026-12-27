@@ -10,7 +10,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { describe, it, expect, afterEach } from 'vitest';
 import { actorTone, actorChartHeight, UNASSIGNED_ACTOR, ACTOR_CHART_GEOMETRY } from './ActorBreakdown';
 import ActorBreakdown from './ActorBreakdown';
+import { ACTOR_PREFIX_RULES } from '@mandrel/contracts';
 import { ANALYTICS_CONFIG } from './config';
+
+const AGENT_BRAVO = `${ACTOR_PREFIX_RULES[0].prefix}lane-bravo`;
+const AGENT_KILO = `${ACTOR_PREFIX_RULES[0].prefix}lane-kilo`;
 
 let container: HTMLDivElement;
 let root: Root;
@@ -69,7 +73,7 @@ describe('actorChartHeight', () => {
 describe('ActorBreakdown', () => {
   /**
    * WHAT THIS CATCHES: a gutter too narrow for the real actor set, which is what elided
-   * `builder-a7e9f00d` into an unreadable stub. Probed by setting `categoryWidth` back to
+   * a generated agent actor id into an unreadable stub. Probed by setting `categoryWidth` back to
    * the shared 72px default — this goes RED.
    *
    * WHAT IT DOES NOT CATCH: tick THINNING. jsdom reports zero-width SVG text, so recharts
@@ -87,8 +91,8 @@ describe('ActorBreakdown', () => {
       { actor: 'builder (P3 Insight)', count: 4 },
       { actor: 'Coordinator', count: 3 },
       { actor: 'research', count: 2 },
-      { actor: 'builder-779ff00d', count: 1 },
-      { actor: 'builder-a7e9f00d', count: 1 },
+      { actor: AGENT_KILO, count: 1 },
+      { actor: AGENT_BRAVO, count: 1 },
       { actor: 'ops-bot', count: 1 },
       { actor: 'Coordinator + Operator', count: 1 },
       { actor: 'system', count: 1 },
@@ -99,7 +103,7 @@ describe('ActorBreakdown', () => {
     ].map((t) => t.textContent ?? '');
     expect(rendered.length).toBe(actors.length);
     expect(rendered).toContain(UNASSIGNED_ACTOR);
-    expect(rendered).toContain('builder-a7e9f00d');
+    expect(rendered).toContain(AGENT_BRAVO);
   });
 
   it('shows the honest empty state when nothing completed in the window', () => {

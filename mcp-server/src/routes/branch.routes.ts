@@ -8,7 +8,7 @@
  * These REPLACE the retired active-thread anchor tools (thread_set / thread_current /
  * thread_clear, kept as WARN-and-delegate deprecation aliases in thread.routes.ts). The
  * position lives in `branch_positions` (migration 080), keyed per (project, session) through
- * projectHandler.resolveSessionScopedKeying — the one strict-keying choke point. No TTL, no
+ * projectHandler.resolvePositionKeys — the one keying choke point. No TTL, no
  * similarity gate: while a position is open, EVERY write (context_store, decision_record,
  * task_create) stamps a declared `informs` edge (created_by 'auto:positional') to the spine
  * via services/positionalMint.ts.
@@ -26,17 +26,22 @@
  */
 
 import { projectHandler, AnchorSessionKeyError } from '../handlers/project.js';
-import { formatMcpError } from '../utils/mcpFormatter.js';
-import type { McpResponse } from '../utils/mcpFormatter.js';
+import { formatMcpError, type McpResponse } from '../utils/mcpFormatter.js';
+import { assignCall, checkIdHint, contextStoreCall, historyOfCall, openByIdCall, openByIdNamedCall, openByNameCall, projectSwitchFirstHint, startBranchCall, stepOffCall } from '../services/positionHintText.js';
 import type { RouteContext } from './index.js';
 import { db } from '../config/database.js';
+import { readTaskTitle } from '../repos/tasksRepo.js';
+import { readDecisionTitle } from '../repos/decisionsRepo.js';
+import { readContextContent } from '../repos/branchReadsRepo.js';
 import { formatRecordRef, recordUrl } from '../config/commandUrlConfig.js';
+import { clipTitle } from '../utils/titleClip.js';
+import { checkBranchName, currentBranchName, lookupBranchName } from '../services/branchNames.js';
+import { planBranchStart } from '../services/branchCharter.js';
+import { contextHandler } from '../handlers/context.js';
 import { resolveSpineRecord, spineResolutionError, spineLiveness } from '../services/spineResolver.js';
 import { danglingSpineRefused } from '../config/danglingSpineConfig.js';
 import {
-  openPositionAny,
   readPositionAny,
-  closePositionAny,
   type BranchPosition,
   type SpineType,
 } from '../services/branchPosition.js';
@@ -44,41 +49,31 @@ import {
   readBranchMembers,
   isBranchOpen,
   resolveMemberTitles,
-  assignMembership,
-  removeMembership,
   MEMBERSHIP_WRITE_REFUSAL,
   type MemberType,
 } from '../services/branchMembership.js';
+import { writeAssign, writeUnassign } from '../services/branchMembershipUow.js';
+import { writeOpen, writeClose, type BranchOpenOpId, type BranchCloseOpId } from '../services/branchPositionUow.js';
 import { BRANCH_HISTORY_CONFIG } from '../config/branchHistoryConfig.js';
 import { APPROXIMATE_SOURCES, MEMBERSHIP_SOURCE } from '../config/membershipSourceConfig.js';
 
 class BranchRoutes {
   /** Resolve the active project id (connection-scoped), same idiom as the other routes. */
   private async resolveProjectId(
-    argsProjectId: string | undefined,
-    context?: RouteContext
-  ): Promise<string | undefined> {
+    argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution (bound project under a
     // binding; rung 3 unbound), exactly like thread/context/task routes.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
 
-  private getSessionId(context?: RouteContext): string {
-    return context?.connectionId || 'default-session';
+  private getSessionId(context?: RouteContext): string | undefined {
+    return context?.connectionId;
   }
 
-  /**
-   * Resolve the session key or return the strict-keying refusal as a thrown typed error
-   * (branch state under a shared fallback key would be the cross-session leak strict mode
-   * exists to refuse — same contract as the retired thread tools). WRITE paths only
-   * (branch_open, branch_close): a write under a shared fallback key is the cross-session
-   * leak strict mode exists to refuse, so it stays a loud typed throw.
-   */
-  private requireSessionKeys(toolName: string, sessionId: string): string[] {
+  /** Resolve the position keys for a WRITE (branch_open, branch_close): a refusal is a loud typed throw. */
+  private requireSessionKeys(toolName: string, sessionId: string | undefined): string[] {
     const keying = projectHandler.resolvePositionKeys(sessionId);
     if (keying.refusal !== undefined) {
       throw new AnchorSessionKeyError(toolName, sessionId);
@@ -86,16 +81,8 @@ class BranchRoutes {
     return keying.keys;
   }
 
-  /**
-   * Resolve the session key for a READ (branch_current), refusal reported rather than
-   * thrown. branch_current answers "where am I standing" — under an
-   * unresolvable key the honest answer is "cannot determine", not a thrown error, because
-   * unlike branch_open/branch_close this path writes NOTHING under the fallback key; there
-   * is no shared-key leak for a read to refuse. Same judgment requireSessionKeys makes,
-   * surfaced instead of thrown — the read-side counterpart to
-   * projectHandler.anchorStrictKeySkipReason (the write-side auto-thread skip surfacing).
-   */
-  private resolveSessionKeysForRead(sessionId: string): { keys: string[]; refusal?: undefined } | { keys?: undefined; refusal: string } {
+  /** The READ counterpart (branch_current): a refusal is reported, not thrown — a read writes nothing under the key. */
+  private resolveSessionKeysForRead(sessionId: string | undefined): { keys: string[]; refusal?: undefined } | { keys?: undefined; refusal: string } {
     return projectHandler.resolvePositionKeys(sessionId);
   }
 
@@ -120,16 +107,13 @@ class BranchRoutes {
   private async spineTitle(spineId: string, spineType: SpineType): Promise<string | null> {
     try {
       if (spineType === 'task') {
-        const r = await db.query('SELECT title FROM tasks WHERE id = $1', [spineId]);
-        return r.rows[0]?.title ?? null;
+        return (await readTaskTitle(db, spineId)) ?? null;
       }
       if (spineType === 'decision') {
-        const r = await db.query('SELECT title FROM technical_decisions WHERE id = $1', [spineId]);
-        return r.rows[0]?.title ?? null;
+        return (await readDecisionTitle(db, spineId)) ?? null;
       }
-      const r = await db.query('SELECT content FROM contexts WHERE id = $1', [spineId]);
-      const content = r.rows[0]?.content;
-      return content ? `${String(content).replace(/\s+/g, ' ').slice(0, 60)}…` : null;
+      const content = (await readContextContent(db, spineId)).rows[0]?.content;
+      return content ? clipTitle(String(content)) : null;
     } catch {
       return null;
     }
@@ -140,15 +124,19 @@ class BranchRoutes {
     line: string;
     structured: Record<string, any>;
   }> {
-    const title = await this.spineTitle(position.spineId, position.spineType);
+    const [title, branchName] = await Promise.all([
+      this.spineTitle(position.spineId, position.spineType),
+      currentBranchName(position.projectId, position.spineId),
+    ]);
     return {
       line:
         `   • spine: ${position.spineType} ${position.spineId}` +
-        `${title ? ` ("${title}")` : ''}  ${formatRecordRef(position.spineId)}`,
+        `${title ? ` ("${title}")` : ''}${branchName ? ` [${branchName}]` : ''}  ${formatRecordRef(position.spineId)}`,
       structured: {
         spineId: position.spineId,
         spineType: position.spineType,
         spineTitle: title,
+        branchName,
         spineUrl: recordUrl(position.spineId),
         openedAt: position.openedAt instanceof Date
           ? position.openedAt.toISOString()
@@ -169,15 +157,17 @@ class BranchRoutes {
    * spine MOVES the position (the interrupt/switch semantic); the response reports the
    * previous position when one existed, so a move is visible, never silent.
    */
-  async handleOpen(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleOpen(args: any, context?: RouteContext, opId: BranchOpenOpId = 'branch_open'): Promise<McpResponse> {
     try {
-      if (args.id === undefined || args.id === null || args.id === '') {
+      const hasId = !(args.id === undefined || args.id === null || args.id === '');
+      const hasName = !(args.name === undefined || args.name === null || args.name === '');
+      if (!hasId && !hasName) {
         return {
           content: [{
             type: 'text',
             text:
-              '❌ branch_open requires `id` — the record to stand on (context, decision, or ' +
-              'task; full UUID or 8+-hex short id).\n\n' +
+              '❌ branch_open requires `id` (the record to stand on — context, decision, or ' +
+              'task; full UUID or 8+-hex short id) or `name` (a branch name), or both to name a branch.\n\n' +
               '💡 Every write made while the branch is open stamps a declared edge to this spine.',
           }],
           isError: true,
@@ -186,13 +176,12 @@ class BranchRoutes {
       }
 
       const sessionId = this.getSessionId(context);
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: '❌ branch_open: no active project to key the position against.\n\n' +
-                  '💡 project_switch first (or pass projectId).',
+            text: `❌ branch_open: no active project to key the position against.\n\n${projectSwitchFirstHint()}`,
           }],
           isError: true,
           structuredContent: { ok: false, action: 'rejected' },
@@ -200,16 +189,142 @@ class BranchRoutes {
       }
       const sessionKeys = this.requireSessionKeys('branch_open', sessionId);
 
-      const spine = await this.resolveSpine(String(args.id), projectId, 'branch_open');
-      if ('error' in spine) return spine.error;
+      // The name rule needs the project the name is claimed IN (its own name is a valid prefix).
+      const projectName = hasName ? (await projectHandler.getProject(projectId))?.name ?? null : null;
+      const check = hasName ? checkBranchName(args.name, projectName) : null;
+      if (check && !check.ok) {
+        return {
+          content: [{ type: 'text', text: `❌ branch_open: ${check.message}` }],
+          isError: true,
+          structuredContent: { ok: false, action: 'rejected', nameRefused: true },
+        };
+      }
 
-      const previous = await readPositionAny(projectId, sessionKeys);
-      const position = await openPositionAny({
+      let spine: { spineId: string; spineType: SpineType };
+      const nameNotes: string[] = [];
+      let nameResult: { outcome: string; name: string; previousName: string | null } | null = null;
+
+      const hasPurpose = !(args.purpose === undefined || args.purpose === null || args.purpose === '');
+      let charter: { id: string; type: 'context' } | null = null;
+      let claimName: string | undefined;
+
+      if (hasPurpose && !hasName) {
+        return {
+          content: [{
+            type: 'text',
+            text:
+              '❌ branch_open: `purpose` needs a `name` — it starts a NEW named branch. Nothing was written.\n\n' +
+              `💡 ${startBranchCall('<mandrel-your-topic>', '...')}`,
+          }],
+          isError: true,
+          structuredContent: { ok: false, action: 'rejected' },
+        };
+      }
+
+      if (hasPurpose) {
+        const holder = hasId ? null : await lookupBranchName(projectId, args.name);
+        const plan = planBranchStart({
+          name: args.name,
+          purpose: String(args.purpose),
+          id: hasId ? String(args.id) : undefined,
+          holder, projectName,
+        });
+        if (plan.action === 'refuse') {
+          return {
+            content: [{
+              type: 'text',
+              text: `❌ branch_open: ${plan.reason} Nothing was written.` + (plan.offer ? `\n\n💡 ${plan.offer}` : ''),
+            }],
+            isError: true,
+            structuredContent: {
+              ok: false,
+              action: holder ? 'name-taken' : 'rejected',
+              ...(plan.offer ? { offer: plan.offer } : {}),
+            },
+          };
+        }
+        // checkBranchName has run (inside planBranchStart) — only now is anything written.
+        // storeContext DIRECTLY, never mintPositional: the charter is a member of no branch
+        // and is top-level even while another branch is open.
+        const stored = await contextHandler.storeContext({
+          projectId,
+          connectionId: context?.connectionId, call: context?.call,
+          type: plan.context.type,
+          content: plan.context.content,
+          tags: plan.context.tags,
+        });
+        charter = { id: stored.id, type: 'context' };
+        claimName = plan.name;
+        nameNotes.push(`   Charter: context ${stored.id.substring(0, 8)} (named ${plan.name})`);
+      }
+
+      if (charter) {
+        spine = { spineId: charter.id, spineType: 'context' };
+      } else if (hasId) {
+        const resolved = await this.resolveSpine(String(args.id), projectId, 'branch_open');
+        if ('error' in resolved) return resolved.error;
+        spine = resolved;
+        if (hasName) claimName = args.name;
+            } else {
+        const holder = await lookupBranchName(projectId, args.name);
+        if (!holder) {
+          const offer = openByIdNamedCall('<spine id>', args.name);
+          return {
+            content: [{
+              type: 'text',
+              text:
+                `❌ branch_open: no branch is named '${args.name}' in this project. Nothing was written.\n\n` +
+                `💡 ${offer}   — to name a record's branch '${args.name}' and open it.`,
+            }],
+            isError: true,
+            structuredContent: { ok: false, action: 'name-unknown', found: false, name: args.name, offer },
+          };
+        }
+        const resolved = await this.resolveSpine(holder.spineId, projectId, 'branch_open');
+        if ('error' in resolved) return resolved.error;
+        spine = resolved;
+      }
+
+      const opened = await writeOpen(context?.call, opId, {
         projectId,
         keys: sessionKeys,
         spineId: spine.spineId,
         spineType: spine.spineType,
+        name: claimName,
+        started: !!charter,
       });
+      if (opened.status === 'taken') {
+        const { holder } = opened;
+        const heldTitle = await this.spineTitle(holder.spineId, holder.spineType);
+        const where = `${holder.spineType} ${holder.spineId}${heldTitle ? ` ("${heldTitle}")` : ''}`;
+        // A charter stored for a name that was lost in the race is archived, with the call's
+        // RouteContext so that archive appends its own context_delete event.
+        if (charter) await contextHandler.archiveContext(charter.id, projectId, context);
+        return {
+          content: [{
+            type: 'text',
+            text: charter
+              ? `❌ branch_open: the name '${claimName}' was just taken by another branch: ${where}. ` +
+                `The charter was archived and your position did not move.\n\n💡 ${openByNameCall(String(claimName))}`
+              : `❌ branch_open: the name '${claimName}' is already ${holder.isAlias ? 'an alias of' : 'the name of'} ` +
+                `another branch: ${where}. Nothing was written and your position did not move.\n\n` +
+                `💡 ${openByNameCall(String(claimName))}   — to open that existing branch instead.`,
+          }],
+          isError: true,
+          structuredContent: {
+            ok: false,
+            action: 'name-taken',
+            nameTaken: { name: claimName, spineId: holder.spineId, spineTitle: heldTitle },
+            offer: openByNameCall(String(claimName)),
+          },
+        };
+      }
+      const { position, previous, claim: nameClaim } = opened;
+      if (nameClaim) nameResult = nameClaim;
+      if (!charter && nameClaim?.outcome === 'named') nameNotes.push(`   Named: ${nameClaim.name}`);
+      else if (!charter && nameClaim?.outcome === 'renamed') {
+        nameNotes.push(`   Renamed: ${nameClaim.name} (was ${nameClaim.previousName} — still opens this branch as an alias)`);
+      }
       const rendered = await this.renderPosition(position);
 
       const moved = !!previous && previous.spineId !== position.spineId;
@@ -218,11 +333,12 @@ class BranchRoutes {
           ? '🧭 Branch MOVED (previous position replaced). Writes now land on:'
           : '🧭 Branch open. Every write now stamps a declared edge onto:',
         rendered.line,
+        ...nameNotes,
       ];
       if (moved && previous) {
         lines.push(
           `   (was: ${previous.spineType} ${previous.spineId.substring(0, 8)} — pop back with ` +
-            `branch_open ${previous.spineId.substring(0, 8)})`
+            `${openByIdCall(previous.spineId.substring(0, 8))})`
         );
       }
 
@@ -230,7 +346,10 @@ class BranchRoutes {
         content: [{ type: 'text', text: lines.join('\n') }],
         structuredContent: {
           ok: true,
-          action: 'opened',
+          action: charter ? 'started' : 'opened',
+          ...(charter ? { charter } : {}),
+          branchName: rendered.structured.branchName,
+          ...(nameResult ? { nameChange: nameResult } : {}),
           position: rendered.structured,
           previousPosition: previous
             ? { spineId: previous.spineId, spineType: previous.spineType }
@@ -262,7 +381,7 @@ class BranchRoutes {
               "a position from. This is not the same as \"no branch open\": it means the answer " +
               "can't be determined yet.\n\n" +
               '💡 Identify this connection (send a stable `X-Connection-ID` header) and run a ' +
-              'session-creating operation (e.g. context_store), then check again.',
+              `session-creating operation (e.g. ${contextStoreCall()}), then check again.`,
           }],
           structuredContent: {
             ok: true,
@@ -274,7 +393,7 @@ class BranchRoutes {
         };
       }
       const sessionKeys = keying.keys;
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const position = projectId ? await readPositionAny(projectId, sessionKeys) : null;
 
       if (!position) {
@@ -283,7 +402,7 @@ class BranchRoutes {
             type: 'text',
             text:
               '🧭 No branch open for this session.\n\n' +
-              '💡 branch_open <id> to stand on one (context, decision, or task) — or just ' +
+              `💡 ${openByIdCall()} to stand on one (context, decision, or task) — or just ` +
               'write: the response offers your record\'s own id as a spine.',
           }],
           structuredContent: { ok: true, action: 'current', position: null },
@@ -318,7 +437,7 @@ class BranchRoutes {
                 'LONGER EXISTS — nothing is being threaded to it.',
               `   (spine ${short}, opened ${position.openedAt instanceof Date ? position.openedAt.toISOString() : String(position.openedAt)}; ` +
                 'the record was deleted after the position was taken)',
-              '💡 branch_close to step off, or branch_open <id> to stand somewhere real.',
+              `💡 ${stepOffCall()} to step off, or ${openByIdCall()} to stand somewhere real.`,
             ].join('\n'),
           }],
           structuredContent: {
@@ -379,7 +498,7 @@ class BranchRoutes {
               `   (reverted from ${position.spineType} ${position.spineId.substring(0, 8)} after a same-type ` +
                 'create in a row was read as coordination, not branch work)',
               ...archivedNote,
-              '💡 branch_open <id> to stand on a branch deliberately — that is what exits trunk.',
+              `💡 ${openByIdCall()} to stand on a branch deliberately — that is what exits trunk.`,
             ].join('\n'),
           }],
           structuredContent: {
@@ -407,12 +526,13 @@ class BranchRoutes {
           type: 'text',
           text: ['🧭 Current branch for this session:', rendered.line, ...archivedNote,
                  position.origin === 'auto'
-                   ? '   (opened automatically when you created this record — writes stamp a declared informs edge onto it; branch_close to step off)'
-                   : '   (writes stamp a declared informs edge onto the spine — branch_close to step off)'].join('\n'),
+                   ? `   (opened automatically when you created this record — writes stamp a declared informs edge onto it; ${stepOffCall()} to step off)`
+                   : `   (writes stamp a declared informs edge onto the spine — ${stepOffCall()} to step off)`].join('\n'),
         }],
         structuredContent: {
           ok: true,
           action: 'current',
+          branchName: rendered.structured.branchName,
           position: { ...rendered.structured, spineArchived: archived },
           atTrunk: false,
         },
@@ -423,12 +543,12 @@ class BranchRoutes {
   }
 
   /** branch_close — step off the branch. Idempotent; names what was closed. */
-  async handleClose(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleClose(args: any, context?: RouteContext, opId: BranchCloseOpId = 'branch_close'): Promise<McpResponse> {
     try {
       const sessionId = this.getSessionId(context);
       const sessionKeys = this.requireSessionKeys('branch_close', sessionId);
-      const projectId = await this.resolveProjectId(args.projectId, context);
-      const closed = projectId ? await closePositionAny(projectId, sessionKeys) : null;
+      const projectId = await this.resolveProjectId(args.projectId);
+      const closed = await writeClose(context?.call, opId, projectId ?? null, sessionKeys);
 
       return {
         content: [{
@@ -483,7 +603,7 @@ class BranchRoutes {
    *      by hand. Delete the filter and that test goes RED; if it ever stops being able to,
    *      delete this paragraph rather than leaving an unfalsifiable claim.
    */
-  async handleHistory(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleHistory(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       if (args.id === undefined || args.id === null || args.id === '') {
         return {
@@ -500,13 +620,12 @@ class BranchRoutes {
         };
       }
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: '❌ branch_history: no active project to scope the branch against.\n\n' +
-                  '💡 project_switch first (or pass projectId).',
+            text: `❌ branch_history: no active project to scope the branch against.\n\n${projectSwitchFirstHint()}`,
           }],
           isError: true,
           structuredContent: { ok: false, action: 'rejected' },
@@ -524,10 +643,11 @@ class BranchRoutes {
       );
       const limitClamped = requested !== undefined && requested > BRANCH_HISTORY_CONFIG.maxLimit;
 
-      const [membership, open, spineTitle] = await Promise.all([
+      const [membership, open, spineTitle, branchName] = await Promise.all([
         readBranchMembers({ projectId, spineId: spine.spineId }),
         isBranchOpen(projectId, spine.spineId),
         this.spineTitle(spine.spineId, spine.spineType),
+        currentBranchName(projectId, spine.spineId),
       ]);
 
       const total = membership.members.length;
@@ -644,9 +764,9 @@ class BranchRoutes {
           `   ⚠️  ${membership.tagOnlyNoPosition} further record` +
             `${membership.tagOnlyNoPosition === 1 ? '' : 's'} TAG this spine but carry no ` +
             'recorded position, so whether they were written here is UNKNOWN and they are not ' +
-            'counted as members. Positions are hard-deleted on branch_close, so for a pre-086 ' +
+            `counted as members. Positions are hard-deleted on ${stepOffCall()}, so for a pre-086 ` +
             'write nothing survives that could say. NOT guessed — and no longer a dead end: ' +
-            'an author who knows can DECLARE it with branch_assign({id, spine}), which makes ' +
+            `an author who knows can DECLARE it with ${assignCall()}, which makes ` +
             'the record a member and drains it from this band.' // trust-render-exempt: BAND 3 is a MEMBERSHIP band (tag-only, no recorded position), not a trust band — renders no trust verdict
         );
         if (membership.tagOnlyNoPositionIds.length > 0) {
@@ -664,10 +784,12 @@ class BranchRoutes {
         structuredContent: {
           ok: true,
           action: 'history',
+          branchName,
           spine: {
             id: spine.spineId,
             type: spine.spineType,
             title: spineTitle,
+            branchName,
             url: recordUrl(spine.spineId),
           },
           members,
@@ -739,7 +861,7 @@ class BranchRoutes {
             text:
               `❌ ${toolName}: '${rawId}' resolves to no context, decision, or task in this ` +
               `project — there is no record to ${toolName === 'branch_unassign' ? 'unassign' : 'assign'}.\n\n` +
-              `💡 Check the id (task_list / decision_search / context_search).`,
+              `💡 ${checkIdHint()}.`,
           }],
           isError: true,
           structuredContent: { ok: false, action: 'rejected', found: false },
@@ -801,7 +923,7 @@ class BranchRoutes {
               '❌ branch_assign requires BOTH `id` (the record to place) and `spine` (the ' +
               'branch to place it on) — each a context, decision, or task (full UUID or ' +
               '8+-hex short id).\n\n' +
-              '💡 branch_history({id: spine}) lists `tagOnlyNoPositionIds` — the records on ' +
+              `💡 ${historyOfCall()} lists \`tagOnlyNoPositionIds\` — the records on ` +
               'this spine whose branch nobody has declared yet.',
           }],
           isError: true,
@@ -809,13 +931,12 @@ class BranchRoutes {
         };
       }
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: '❌ branch_assign: no active project to scope the record and spine against.\n\n' +
-                  '💡 project_switch first (or pass projectId).',
+            text: `❌ branch_assign: no active project to scope the record and spine against.\n\n${projectSwitchFirstHint()}`,
           }],
           isError: true,
           structuredContent: { ok: false, action: 'rejected' },
@@ -827,7 +948,7 @@ class BranchRoutes {
       const spine = await this.resolveSpine(String(args.spine), projectId, 'branch_assign');
       if ('error' in spine) return spine.error;
 
-      const result = await assignMembership({
+      const result = await writeAssign(context?.call, {
         recordId: member.recordId,
         recordType: member.recordType,
         spineId: spine.spineId,
@@ -862,8 +983,8 @@ class BranchRoutes {
           `🌿 Branch membership MOVED. ${member.recordType} ${member.recordId.substring(0, 8)} ` +
             `is now a member of ${spine.spineType} ${short}` +
             `${spineTitle ? ` ("${spineTitle}")` : ''}  ${formatRecordRef(spine.spineId)}`,
-          `   (was: ${result.previousSpineId!.substring(0, 8)} — branch_history ` +
-            `${result.previousSpineId!.substring(0, 8)} no longer lists it)`
+          `   (was: ${result.previousSpineId!.substring(0, 8)} — ` +
+            `${historyOfCall(result.previousSpineId!.substring(0, 8))} no longer lists it)`
         );
       } else if (result.outcome === 'assigned') {
         lines.push(
@@ -941,13 +1062,12 @@ class BranchRoutes {
         };
       }
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: '❌ branch_unassign: no active project to scope the record against.\n\n' +
-                  '💡 project_switch first (or pass projectId).',
+            text: `❌ branch_unassign: no active project to scope the record against.\n\n${projectSwitchFirstHint()}`,
           }],
           isError: true,
           structuredContent: { ok: false, action: 'rejected' },
@@ -957,8 +1077,9 @@ class BranchRoutes {
       const member = await this.resolveMemberRecord(String(args.id), projectId, 'branch_unassign');
       if ('error' in member) return member.error;
 
-      const result = await removeMembership({
+      const result = await writeUnassign(context?.call, {
         recordId: member.recordId,
+        recordType: member.recordType,
         projectId,
         actor: context?.actor,
         reason: typeof args.reason === 'string' ? args.reason : undefined,

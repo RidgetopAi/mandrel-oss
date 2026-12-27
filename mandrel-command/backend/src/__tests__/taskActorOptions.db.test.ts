@@ -92,10 +92,10 @@ describeDb('GET /api/tasks/actor-options', () => {
       await pool.query(`DELETE FROM ${t} WHERE project_id = ANY($1::uuid[])`, [ALL_PROJECTS_SEEDED]);
     }
     await pool.query("DELETE FROM sessions WHERE display_id LIKE 'AO-%'");
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [ALL_USERS]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [ALL_PROJECTS_SEEDED]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [ALL_USERS]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [ALL_USERS]);
   };
 
   beforeAll(async () => {
@@ -140,13 +140,13 @@ describeDb('GET /api/tasks/actor-options', () => {
     await seedSession(null, 'actoroptorphansession', 'AO-ORPH');
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active) VALUES
         ($1,'aoadmin','aoadmin@x.test',$4,'admin',true),
         ($2,'aogrant','aogrant@x.test',$4,'user',true),
         ($3,'aozero','aozero@x.test',$4,'user',true)`,
       [U_ADMIN, U_GRANT, U_ZERO, '$2b$04$notarealhashnotarealhashno']
     );
-    await pool.query('INSERT INTO user_project_access (user_id, project_id) VALUES ($1,$2)', [
+    await pool.query('INSERT INTO project_members (user_id, project_id) VALUES ($1,$2)', [
       U_GRANT, P_GRANTED,
     ]);
 

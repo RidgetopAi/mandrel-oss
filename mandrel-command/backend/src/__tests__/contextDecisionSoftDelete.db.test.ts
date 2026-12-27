@@ -172,7 +172,7 @@ describeDb('Context + decision delete are SOFT deletes, and bulk is project-scop
     userId = uuidv4();
     username = `softdel_${userId.slice(0, 8)}`;
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'admin', true, false)`,
       [userId, username, `${username}@example.com`, await AuthService.hashPassword(password)],
     );
@@ -192,7 +192,7 @@ describeDb('Context + decision delete are SOFT deletes, and bulk is project-scop
       ]);
     }
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [userId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [userId]);
     await db.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[projectId, otherProjectId]]);
     await db.end();
   });

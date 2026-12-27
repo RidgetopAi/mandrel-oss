@@ -45,6 +45,7 @@ import { routeExecutor } from '../routes/index.js';
 import { BRIEFING_SPINE_SOURCE, BRIEFING_SPINE_REFUSAL } from '../config/briefingSpineConfig.js';
 import { SPINE_REFUSAL } from '../services/spineResolver.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `fixa-spine-conn-${STAMP}`;
@@ -68,7 +69,7 @@ function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 }
 async function viaTool(tool: string, args: any, conn: string = CONN): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: conn });
+  return routeExecutor(tool, args, principalCtx(conn));
 }
 const short = (id: string): string => id.slice(0, 8);
 function headingLine(markdown: string, prefix: string): string | undefined {

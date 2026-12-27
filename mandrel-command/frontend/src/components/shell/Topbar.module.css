@@ -209,6 +209,15 @@
   color: var(--tx-4);
   flex: none;
 }
+/* D2 — one inline, non-blocking notice when the default project could not be read */
+.projectSwitchNotice {
+  font-size: 0.75rem;
+  color: var(--tx-3);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* hide secondary topbar text on narrow topbars */
 @media (max-width: 600px) {

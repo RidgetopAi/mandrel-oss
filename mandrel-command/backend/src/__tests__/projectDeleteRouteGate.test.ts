@@ -21,16 +21,18 @@ import request from 'supertest';
 import express, { Express } from 'express';
 
 const VALID_TOKEN = 'aaa.bbb.ccc';
+const mockUserId = 'u1';
+const mockUsername = 'gate-user';
 
 // Real `authenticateToken` runs; only its DB-touching internals are stubbed.
 jest.mock('../services/auth', () => ({
   AuthService: {
-    verifyJWT: (token: string) => (token === VALID_TOKEN ? { userId: 'u1', tokenId: 't1' } : null),
+    verifyJWT: (token: string) => (token === VALID_TOKEN ? { userId: mockUserId, tokenId: 't1' } : null),
     validateSession: async () => true,
     findUserById: async () => ({
-      id: 'u1',
-      username: 'operator',
-      email: 'operator@example.com',
+      id: mockUserId,
+      username: mockUsername,
+      email: 'gate-user@example.com',
       role: 'admin',
       theme: 'dark',
       is_active: true,
@@ -113,7 +115,7 @@ describe('DELETE /api/projects/:id is a gate, not a bare delete', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, true, 'operator');
+    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, true, mockUsername, mockUserId);
   });
 
   it('refuses an UNCONFIRMED delete with 409, the blast-radius sentence, and the counts', async () => {
@@ -145,7 +147,7 @@ describe('DELETE /api/projects/:id is a gate, not a bare delete', () => {
       ProjectService.deleteProject.mockClear();
       const res = await del(q);
       expect(res.status).toBe(409);
-      expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, false, 'operator');
+      expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, false, mockUsername, mockUserId);
     }
   });
 
@@ -158,7 +160,7 @@ describe('DELETE /api/projects/:id is a gate, not a bare delete', () => {
     const res = await del('?confirm=true&confirm=true');
 
     expect(res.status).toBe(409);
-    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, false, 'operator');
+    expect(ProjectService.deleteProject).toHaveBeenCalledWith(PROJECT_ID, false, mockUsername, mockUserId);
   });
 
   it('does NOT claim requiresConfirmation on the ACTIVE-PROJECT refusal — confirming cannot help', async () => {

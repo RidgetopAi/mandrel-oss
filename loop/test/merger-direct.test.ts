@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { mergerOptions, sweep } from '../src/merger.js';
@@ -88,5 +89,42 @@ describe('merger direct mode', () => {
     expect(pre).not.toBe('');
     expect(after.stage).toBe('evidence');
     expect(after.metadata.punch?.conflict).toBeTruthy();
+  });
+
+  it('no remote: merges into the local main, runs no fetch or push', async () => {
+    const repo = makeRepo();
+    git(repo.work, 'remote', 'remove', 'origin');
+    const log = join(repo.root, 'git-calls');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const shim = script(repo.root, 'git', `echo "$1" >> "${log}"\nexec ${realGit} "$@"`);
+    const task = evidenceTask(repo.branchSha);
+    const board = boardWith(task);
+    const gate = script(repo.root, 'gate.sh', 'exit 0');
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${repo.root}:${oldPath}`;
+    let results;
+    try {
+      results = await sweep(board, mergerOptions(repo.work, { mode: 'direct', gateCommand: gate }));
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    expect(shim).toContain('git');
+    expect(results[0]?.action).toBe('merged');
+    expect(git(repo.work, 'merge-base', '--is-ancestor', repo.branchSha, 'refs/heads/main')).toBe('');
+    const calls = readFileSync(log, 'utf8').split('\n');
+    expect(calls).not.toContain('fetch');
+    expect(calls).not.toContain('push');
+    expect((await board.get(task.id))!.stage).toBe('merged');
+  });
+
+  it('push=false with a remote: merges locally and leaves the remote untouched', async () => {
+    const repo = makeRepo();
+    const pre = git(repo.origin, 'rev-parse', 'refs/heads/main');
+    const task = evidenceTask(repo.branchSha);
+    const board = boardWith(task);
+    const gate = script(repo.root, 'gate.sh', 'exit 0');
+    const results = await sweep(board, mergerOptions(repo.work, { mode: 'direct', gateCommand: gate, push: false }));
+    expect(results[0]?.action).toBe('merged');
+    expect(git(repo.origin, 'rev-parse', 'refs/heads/main')).toBe(pre);
   });
 });

@@ -1,8 +1,8 @@
 /**
- * THE EMBEDDER DEFAULT IS MINILM.
+ * THE EMBEDDER DEFAULT IS GEMMA.
  *
- * Self-hosters get MiniLM (built in, offline) with NO configuration; Ollama +
- * embeddinggemma stays available via MANDREL_EMBEDDER=gemma. Both directions are pinned
+ * Self-hosters get embeddinggemma via Ollama with NO configuration;
+ * MiniLM (in-process, offline, no service) stays available via MANDREL_EMBEDDER=minilm. Both directions are pinned
  * here, and the test controls its own environment — it passes whether or not the
  * invoking shell exports MANDREL_EMBEDDER (the prior value is restored afterwards).
  *
@@ -26,29 +26,33 @@ describe(`${VAR}: the default embedder`, () => {
     else process.env[VAR] = PRIOR;
   });
 
-  it('unset resolves to the minilm embedder (xenova, in-process, offline)', () => {
-    expect(activeEmbedderKey()).toBe('minilm');
-    const spec = activeEmbedder();
-    expect(spec.key).toBe('minilm');
-    expect(spec.backend).toBe('xenova');
-    expect(spec).toEqual(embedders().minilm);
-    expect(activeEmbeddingColumn()).toBe(embedders().minilm.column);
-  });
-
-  it('an empty value is treated as unset, so it also resolves to minilm', () => {
-    process.env[VAR] = '';
-    expect(activeEmbedderKey()).toBe('minilm');
-  });
-
-  it('MANDREL_EMBEDDER=gemma resolves to gemma (ollama, embedding_gemma, 768-d)', () => {
-    process.env[VAR] = 'gemma';
+  it('unset resolves to the gemma embedder (ollama, embedding_gemma, 768-d)', () => {
     expect(activeEmbedderKey()).toBe('gemma');
     const spec = activeEmbedder();
-    expect(spec).toEqual(embedders().gemma);
+    expect(spec.key).toBe('gemma');
     expect(spec.backend).toBe('ollama');
+    expect(spec).toEqual(embedders().gemma);
     expect(spec.modelId).toBe('embeddinggemma');
     expect(spec.column).toBe('embedding_gemma');
     expect(spec.dimensions).toBe(768); // eslint-disable-line no-restricted-syntax -- pins gemma's on-disk width independent of the registry
+    expect(activeEmbeddingColumn()).toBe(embedders().gemma.column);
+  });
+
+  it('an empty value is treated as unset, so it also resolves to gemma', () => {
+    process.env[VAR] = '';
+    expect(activeEmbedderKey()).toBe('gemma');
+    expect(activeEmbeddingColumn()).toBe(embedders().gemma.column);
+  });
+
+  it('MANDREL_EMBEDDER=minilm resolves to minilm (xenova, in-process, the 1536-d `embedding` column)', () => {
+    process.env[VAR] = 'minilm';
+    expect(activeEmbedderKey()).toBe('minilm');
+    const spec = activeEmbedder();
+    expect(spec).toEqual(embedders().minilm);
+    expect(spec.backend).toBe('xenova');
+    expect(spec.column).toBe('embedding');
+    expect(spec.dimensions).toBe(1536); // eslint-disable-line no-restricted-syntax -- pins minilm's on-disk width independent of the registry
+    expect(activeEmbeddingColumn()).toBe(embedders().minilm.column);
   });
 
   it('an unknown value still throws rather than guessing a column', () => {

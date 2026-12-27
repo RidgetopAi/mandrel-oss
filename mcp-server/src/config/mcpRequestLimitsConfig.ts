@@ -53,15 +53,6 @@ export const MCP_MAX_REQUEST_BODY_BYTES = envPositiveInt('MCP_MAX_REQUEST_BODY_B
 export const MCP_FLAT_MAX_REQUEST_BODY_BYTES = envPositiveInt('MCP_FLAT_MAX_REQUEST_BODY_BYTES', 10 * MIB);
 
 /**
- * Largest request body, in bytes, accepted by the small authenticated REST mutations that
- * HealthServer mounts directly (today: POST /api/v2/projects/:id/set-primary). Same 1 MB the
- * /api/v2/sessions and /api/decisions routers apply to themselves.
- *
- * env: MCP_REST_MAX_REQUEST_BODY_BYTES
- */
-export const MCP_REST_MAX_REQUEST_BODY_BYTES = envPositiveInt('MCP_REST_MAX_REQUEST_BODY_BYTES', 1 * MIB);
-
-/**
  * Largest combined number of array elements and object members one tool call's `arguments`
  * may contain — the server-side equivalent of the SDK 1.32 `McpServer` option
  * `maxToolInputElements`. This server registers its handlers on the low-level SDK `Server`,

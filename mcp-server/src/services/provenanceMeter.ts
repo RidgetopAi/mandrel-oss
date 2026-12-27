@@ -15,23 +15,14 @@
  * exists to detect (C1: "could not measure" must never share a value with "no").
  */
 
-import type { Pool, QueryConfig } from 'pg';
+import type { Pool } from 'pg';
 import { db } from '../config/database.js';
 import { PROVENANCE_CONFIG } from '../config/provenanceConfig.js';
-
-/**
- * Statement-level timeout wrapper for THE ALARM'S two reads (countDeclaredInWindow,
- * measureSourceLiveness) — pg's per-query `query_timeout`, so a hung query THROWS
- * ('Query read timeout') instead of blocking forever. WHY: with no bound
- * anywhere in the chain (server statement_timeout is 0), one hung meter query wedged the
- * alarm's single-flight latch permanently — silent blindness, the exact shape this module's
- * FAIL LOUD rule exists to prevent. Scoped here, NOT pool-wide: migrations/backfills may
- * legitimately run long. `query_timeout` is read per-query at runtime (pg client.js) but
- * @types/pg only declares it on ClientConfig, hence the narrow intersection type.
- */
-function withMeterTimeout(text: string, values: unknown[]): QueryConfig & { query_timeout: number } {
-  return { text, values, query_timeout: PROVENANCE_CONFIG.meterQueryTimeoutMs };
-}
+import {
+  countDeclaredEdgesInWindow,
+  readMeterWeeklyRows,
+  readSourceLivenessRows,
+} from '../repos/provenanceMeterRepo.js';
 
 /** The classification vocabulary the link_provenance view emits. */
 export type ProvenanceClass = 'declared' | 'guessed' | 'unclassified';
@@ -80,28 +71,10 @@ export async function readProvenanceMeter(
   const weeks = opts.weeks && Number.isInteger(opts.weeks) && opts.weeks > 0 ? opts.weeks : 12;
   const projectId = opts.projectId ?? null;
 
-  const since = `date_trunc('week', now()) - ($1::int - 1) * interval '1 week'`;
-  const projectFilter = projectId === null ? '' : 'AND project_id = $2::uuid';
-  const params: unknown[] = projectId === null ? [weeks] : [weeks, projectId];
-
-  const classRes = await pool.query(
-    `SELECT week_start::text, project_id::text, declared, guessed, unclassified, total,
-            declared_rate
-       FROM link_provenance_weekly_class
-      WHERE week_start >= ${since} ${projectFilter}
-      ORDER BY week_start DESC, project_id`,
-    params
-  );
-  const sourceRes = await pool.query(
-    `SELECT week_start::text, project_id::text, created_by, provenance_class, edges
-       FROM link_provenance_weekly
-      WHERE week_start >= ${since} ${projectFilter}
-      ORDER BY week_start DESC, edges DESC`,
-    params
-  );
+  const { classRows, sourceRows } = await readMeterWeeklyRows(pool, weeks, projectId);
 
   return {
-    byClass: classRes.rows.map((r) => ({
+    byClass: classRows.map((r) => ({
       weekStart: r.week_start,
       projectId: r.project_id ?? null,
       declared: r.declared,
@@ -110,7 +83,7 @@ export async function readProvenanceMeter(
       total: r.total,
       declaredRate: r.declared_rate === null ? null : Number(r.declared_rate),
     })),
-    bySource: sourceRes.rows.map((r) => ({
+    bySource: sourceRows.map((r) => ({
       weekStart: r.week_start,
       projectId: r.project_id ?? null,
       createdBy: r.created_by ?? null,
@@ -131,14 +104,7 @@ export async function readProvenanceMeter(
  * could-not-measure branch, never to "0 declared".
  */
 export async function countDeclaredInWindow(windowDays: number, pool: Pool = db): Promise<number> {
-  const res = await pool.query(withMeterTimeout(
-    `SELECT count(*)::int AS declared
-       FROM link_provenance
-      WHERE provenance_class = 'declared'
-        AND created_at >= now() - ($1::numeric * interval '1 day')`,
-    [windowDays]
-  ));
-  return res.rows[0].declared as number;
+  return countDeclaredEdgesInWindow(pool, windowDays, PROVENANCE_CONFIG.meterQueryTimeoutMs);
 }
 
 /** One source's liveness measurement — structured integers straight from SQL. */
@@ -166,36 +132,8 @@ export async function measureSourceLiveness(
   args: { windowDays: number; lookbackWeeks: number; activePerWeek: number },
   pool: Pool = db
 ): Promise<SourceLiveness[]> {
-  const res = await pool.query(withMeterTimeout(
-    `WITH weekly AS (
-       SELECT created_by, date_trunc('week', created_at) AS week, count(*)::int AS edges
-         FROM link_provenance
-        WHERE created_by IS NOT NULL
-          AND created_at >= date_trunc('week', now()) - ($2::int * interval '1 week')
-        GROUP BY 1, 2
-     ),
-     active AS (
-       SELECT created_by, max(edges)::int AS peak_weekly
-         FROM weekly
-        GROUP BY 1
-       HAVING max(edges) >= $3::int
-     ),
-     recent AS (
-       SELECT created_by, count(*)::int AS in_window
-         FROM link_provenance
-        WHERE created_by IS NOT NULL
-          AND created_at >= now() - ($1::numeric * interval '1 day')
-        GROUP BY 1
-     )
-     SELECT a.created_by AS source,
-            a.peak_weekly,
-            COALESCE(r.in_window, 0)::int AS in_window
-       FROM active a
-       LEFT JOIN recent r ON r.created_by = a.created_by
-      ORDER BY a.created_by`,
-    [args.windowDays, args.lookbackWeeks, args.activePerWeek]
-  ));
-  return res.rows.map((r) => ({
+  const rows = await readSourceLivenessRows(pool, args, PROVENANCE_CONFIG.meterQueryTimeoutMs);
+  return rows.map((r) => ({
     source: r.source as string,
     peakWeekly: r.peak_weekly as number,
     inWindow: r.in_window as number,

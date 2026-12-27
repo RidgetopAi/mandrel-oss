@@ -21,6 +21,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { logger } from '../utils/logger.js';
 import { verifyAccessToken } from 'better-auth/oauth2';
 import { BETTER_AUTH_CONFIG, oauthJwksUrl, oauthIssuerIdentifier } from '../config/betterAuthConfig.js';
+import { acceptCredential, markCredential } from '../identity/credentialMark.js';
 import { bridgeAuthEnabled, commandJwtSecret } from '../config/bridgeAuthConfig.js';
 import {
   defaultApiTokenVerifier,
@@ -28,6 +29,8 @@ import {
   type ApiTokenPrincipal,
   type ApiTokenVerifier,
 } from '../services/apiTokenAuth.js';
+import type { ApiTokenRole } from '../config/apiTokenConfig.js';
+import type { ScopedTokenRole } from '../config/punchTokenRoleConfig.js';
 
 /** JSON-RPC error codes (subset). -32001 ≈ unauthorized in common MCP usage. */
 const JSONRPC_AUTH_ERROR_CODE = -32001;
@@ -88,7 +91,7 @@ export function bearerAuth(deps?: {
   /**
    * OPT-IN: also accept a per-user API token (`mdl_…`). Passed ONLY by the
    * `/mcp` mount when OAuth is disabled. Every other mount (the Command backend's service
-   * routes: /api/v2/sessions, /api/decisions, provenance, set-primary) calls bearerAuth()
+   * routes: /api/v2/sessions, /api/decisions, provenance) calls bearerAuth()
    * with no argument and stays static-token-only, byte-for-byte — a customer's loop token
    * must never reach those cross-project service surfaces.
    */
@@ -142,7 +145,7 @@ export function bearerAuth(deps?: {
       return;
     }
 
-    next();
+    acceptCredential(req, next, 'static');
   };
 }
 
@@ -158,9 +161,34 @@ export interface OAuthSubject {
    * Which credential produced this subject. Absent = an OAuth JWT (every pre-existing
    * producer). 'api_token' = a per-user API token, whose `sub` is the
    * owner's better-auth user id when their dashboard row is linked (an earlier task — the
-   * same `sub` their OAuth tokens carry), else the owner's admin_users.username.
+   * same `sub` their OAuth tokens carry), else the owner's principals.username.
    */
   via?: 'oauth' | 'api_token';
+  /**
+   * The API token's role scope (migration 114, an earlier decision D6). Set ONLY for an
+   * `api_token` subject; absent for OAuth. The transports read it via `tokenRoleOf` and
+   * hand it to the tool scope, where the punch write path enforces it.
+   */
+  tokenRole?: ApiTokenRole;
+}
+
+/** The scoped role of a request, or undefined for OAuth / static / `full` credentials. */
+export function tokenRoleOf(req: { oauthSubject?: { via?: string; tokenRole?: ApiTokenRole } }): ScopedTokenRole | undefined {
+  const s = req.oauthSubject;
+  if (s?.via !== 'api_token') return undefined;
+  return s.tokenRole === 'worker' || s.tokenRole === 'critic' ? s.tokenRole : undefined;
+}
+
+/**
+ * The CREDENTIAL'S OWN IDENTITY for a role-scoped API token (its owner principal — the
+ * better-auth user id, else principals.username), or undefined for OAuth / static / `full`
+ * credentials. Paired with `tokenRoleOf`: it is set exactly when that is. Read only by the
+ * punch write path to stamp build.actor / verdict.actor (config/punchTokenRoleConfig.ts).
+ */
+export function tokenPrincipalOf(req: { oauthSubject?: { via?: string; sub?: string; tokenRole?: ApiTokenRole } }): string | undefined {
+  if (!tokenRoleOf(req)) return undefined;
+  const sub = req.oauthSubject?.sub?.trim();
+  return sub ? sub : undefined;
 }
 
 /**
@@ -171,17 +199,22 @@ export interface OAuthSubject {
  * remoteMcpTransport#actorFor and #rehydratePrincipalKey, sessionAnalyticsController — and
  * hands it to deriveActor, which owns the one precedence rule (verified principal over a
  * declared X-Actor-ID; composite `<principal>/<handle>` when that flag is on). Using the
- * same channel means an API-token request is attributed EXACTLY as an OAuth request is,
- * with no second copy of the rule to drift. The project-scope guard keys on X-Connection-ID
- * / X-Mandrel-Project, which this does not touch.
+ * same channel means an API-token request is attributed EXACTLY as an OAuth request is.
+ * It also records the credential kind (never the secret) for the CallContext (punch 8).
  */
 function attachApiTokenPrincipal(req: Request, principal: ApiTokenPrincipal): void {
-  req.oauthSubject = {
+  markCredential(req, 'api_token'); req.oauthSubject = {
     sub: principal.principal,
     via: 'api_token',
-    claims: { api_token_id: principal.tokenId, user_id: principal.userId },
+    claims: { api_token_id: principal.tokenId, user_id: principal.userId, api_token_role: principal.role },
+    tokenRole: principal.role,
   };
   logger.debug(`🔓 authorized via API token ${principal.tokenId}`);
+}
+
+/** Attach the verified JWT `userId` as claims for identity resolution only (no `sub`/`via`). */
+function attachBrowserPrincipal(req: Request, payload: Record<string, unknown>): void {
+  markCredential(req, 'browser'); req.oauthSubject = { claims: { user_id: payload.userId } };
 }
 
 /**
@@ -251,7 +284,7 @@ export function dualBearerAuth(deps?: {
     if (presented) {
       const staticResult = checkStaticToken(presented);
       if (staticResult === 'ok') {
-        next();
+        acceptCredential(req, next, 'static');
         return;
       }
 
@@ -276,7 +309,7 @@ export function dualBearerAuth(deps?: {
           if (subject) {
             req.oauthSubject = subject;
             logger.debug(`🔓 /mcp authorized via OAuth token (sub=${subject.sub ?? 'unknown'})`);
-            next();
+            acceptCredential(req, next, 'oauth');
             return;
           }
         } catch (err) {
@@ -324,8 +357,7 @@ async function defaultVerifyOAuth(token: string): Promise<OAuthSubject | null> {
 
 /**
  * Verify a command-login JWT (HS256, signed by mandrel-command/backend AuthService with
- * MANDREL_JWT_SECRET) using only Node's built-in crypto — no new dependency, matching the
- * node:crypto style this file already uses (createHash/timingSafeEqual).
+ * MANDREL_JWT_SECRET) using only node:crypto — no new dependency.
  *
  * SECURITY:
  *   - ALGORITHM ALLOWLIST: only `alg: "HS256"` is accepted. `alg: "none"` and any asymmetric
@@ -334,25 +366,21 @@ async function defaultVerifyOAuth(token: string): Promise<OAuthSubject | null> {
  *   - Signature is recomputed as HMAC-SHA256 over `<header>.<payload>` with the shared secret
  *     and compared in CONSTANT TIME (timingSafeEqual on equal-length 32-byte digests).
  *   - `exp` (required-if-present) and `nbf` are enforced against the current time.
- * Returns true ONLY for a structurally valid, correctly-signed, unexpired HS256 JWT.
+ * Returns the verified payload for a valid, correctly-signed, unexpired HS256 JWT; else null.
  */
-export function verifyCommandJwt(token: string, secret: string): boolean {
+export function verifyCommandJwt(token: string, secret: string): Record<string, unknown> | null {
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
   const [headerB64, payloadB64, signatureB64] = parts;
-  if (!headerB64 || !payloadB64 || !signatureB64) return false;
+  if (parts.length !== 3 || !headerB64 || !payloadB64 || !signatureB64) return null;
 
-  // Parse + allowlist the header algorithm BEFORE trusting anything else.
   let header: { alg?: unknown; typ?: unknown };
   try {
     header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
   } catch {
-    return false;
+    return null;
   }
-  if (header.alg !== 'HS256') return false;
-  if (header.typ !== undefined && header.typ !== 'JWT') return false;
-
-  // Recompute the signature over the exact signing input and constant-time compare.
+  if (header.alg !== 'HS256') return null;
+  if (header.typ !== undefined && header.typ !== 'JWT') return null;
   const expectedSig = createHmac('sha256', secret)
     .update(`${headerB64}.${payloadB64}`)
     .digest();
@@ -360,26 +388,24 @@ export function verifyCommandJwt(token: string, secret: string): boolean {
   try {
     presentedSig = Buffer.from(signatureB64, 'base64url');
   } catch {
-    return false;
+    return null;
   }
-  // HS256 output is always 32 bytes; a wrong-length signature is trivially invalid. The
-  // length check guards timingSafeEqual (which throws on unequal lengths) without leaking
-  // anything meaningful (the digest length is fixed/public).
-  if (presentedSig.length !== expectedSig.length) return false;
-  if (!timingSafeEqual(presentedSig, expectedSig)) return false;
+  // HS256 output is always 32 bytes; the length check guards timingSafeEqual (throws on unequal lengths).
+  if (presentedSig.length !== expectedSig.length) return null;
+  if (!timingSafeEqual(presentedSig, expectedSig)) return null;
 
-  // Signature is valid — now enforce temporal claims.
-  let payload: { exp?: unknown; nbf?: unknown };
+  let payload: { exp?: unknown; nbf?: unknown; [k: string]: unknown } | null;
   try {
     payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
   } catch {
-    return false;
+    return null;
   }
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === 'number' && nowSec >= payload.exp) return false;
-  if (typeof payload.nbf === 'number' && nowSec < payload.nbf) return false;
+  if (typeof payload.exp === 'number' && nowSec >= payload.exp) return null;
+  if (typeof payload.nbf === 'number' && nowSec < payload.nbf) return null;
 
-  return true;
+  return payload;
 }
 
 /**
@@ -420,9 +446,9 @@ export function bridgeAuth(deps?: {
   const verifyApiToken = deps?.verifyApiToken ?? defaultApiTokenVerifier;
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    // EXPLICITLY DISABLED (MCP_BRIDGE_AUTH_ENABLED falsey): pass-through, byte-identical to the
-    // pre-gate behavior. Do NOT touch req/res. Enforcement is the DEFAULT, so
-    // this branch is taken only when the flag is set to an explicit `false`/`0`/`off`/`no`.
+    // EXPLICITLY DISABLED (MCP_BRIDGE_AUTH_ENABLED falsey; enforcement is the DEFAULT):
+    // pass-through, byte-identical to the pre-gate behavior. Do NOT touch req/res (the
+    // request stays unmarked, so its credential kind reads `none`).
     if (!bridgeAuthEnabled()) {
       next();
       return;
@@ -454,7 +480,7 @@ export function bridgeAuth(deps?: {
     if (presented) {
       // (1) static bridge token — the fast path machine callers take.
       if (staticConfigured && checkStaticToken(presented) === 'ok') {
-        next();
+        acceptCredential(req, next, 'static');
         return;
       }
       // (1b) per-user API token — the Punch List loop's MANDREL_TOKEN. The
@@ -473,7 +499,9 @@ export function bridgeAuth(deps?: {
         }
       }
       // (2) command HS256 login JWT — the browser (Command UI) path.
-      if (jwtSecret && verifyCommandJwt(presented, jwtSecret)) {
+      const commandClaims = jwtSecret ? verifyCommandJwt(presented, jwtSecret) : null;
+      if (commandClaims) {
+        attachBrowserPrincipal(req, commandClaims);
         next();
         return;
       }
@@ -483,7 +511,7 @@ export function bridgeAuth(deps?: {
           const subject = await verifyOAuth(presented);
           if (subject) {
             req.oauthSubject = subject;
-            next();
+            acceptCredential(req, next, 'oauth');
             return;
           }
         } catch (err) {

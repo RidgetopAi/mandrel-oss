@@ -20,6 +20,8 @@
  * hardcoded).
  */
 
+import { shortIdFloorFromEnv } from '@mandrel/contracts';
+
 function intFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
   if (raw === undefined || raw === '') return fallback;
@@ -35,7 +37,7 @@ export const resolveConfig = {
    * prefix entropy, the short-id form every Mandrel task/decision reference uses;
    * matches the core resolver's MIN_SHORT_ID_LENGTH.
    */
-  shortIdMinLength: intFromEnv('RESOLVE_SHORT_ID_MIN_LENGTH', 8),
+  shortIdMinLength: shortIdFloorFromEnv(process.env.RESOLVE_SHORT_ID_MIN_LENGTH), // env-read: via-callers
 
   /**
    * Hard cap on candidate rows pulled for an ambiguous prefix. Anything beyond 1

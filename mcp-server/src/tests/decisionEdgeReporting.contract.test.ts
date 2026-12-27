@@ -60,6 +60,7 @@ import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
@@ -67,7 +68,7 @@ const projectIds: string[] = [];
 /** Full public path: validate THEN routeExecutor, scoped to a connection. */
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
@@ -88,7 +89,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `dec-edge-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 
@@ -274,11 +275,11 @@ describe('decision_record / decision_update edge-reporting honesty', () => {
     const newer = decOf(await recordDecision(conn)).id;
     await viaTool('branch_close', {}, conn);
 
-    const before = await graphTotal(newer, conn);
-    const resp = await viaTool('decision_update', { decisionId: newer, supersededBy: older }, conn);
+    const before = await graphTotal(older, conn);
+    const resp = await viaTool('decision_update', { decisionId: older, supersededBy: newer }, conn);
     expect(resp.isError).not.toBe(true);
     const dec = decOf(resp);
-    const after = await graphTotal(newer, conn);
+    const after = await graphTotal(older, conn);
 
     // The update DID mint an edge — the graph proves it.
     expect(after - before).toBe(1);

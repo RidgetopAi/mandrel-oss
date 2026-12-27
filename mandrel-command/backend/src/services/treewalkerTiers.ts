@@ -28,30 +28,39 @@
  */
 import type { Pool } from 'pg';
 import { db } from '../database/connection';
+import { McpService } from './mcp';
 import { ALL_PROJECTS, type ProjectListScope } from './projectListScope';
 import { TREEWALKER_CONFIG, type TreewalkerConfig } from '../config/treewalkerConfig';
-import { BELIEF_EDGE_CREATED_BY } from '../config/treewalkerTrustModel';
+import {
+  BELIEF_EDGE_CREATED_BY,
+  type TreewalkerTrunkEntry as TrunkEntry,
+  type TreewalkerTrunkTimeline as TrunkTimeline,
+  type TreewalkerBranchMilestone as BranchMilestone,
+  type TreewalkerUnbranchedShare as UnbranchedShare,
+  type TreewalkerBranchSummary as BranchSummary,
+  type TreewalkerBranchListResult as BranchListResult,
+} from '@mandrel/contracts';
+
+/** The trunk, branch-list and Why wire types are declared once in @mandrel/contracts
+ *  (treewalkerMap.ts) and re-exported here under the names this service always used. */
+export type { TrunkEntry, TrunkTimeline, BranchMilestone, UnbranchedShare, BranchSummary, BranchListResult };
 import { contextTitle } from './recordTitle';
+import { branchNameOf } from './treewalker';
 
-/** One entry of the trunk timeline (newest first). */
-export interface TrunkEntry {
-  id: string;
-  title: string;
-  createdAt: string;
-  /**
-   * CORROBORATION ONLY (never ordering): a declared `supersedes` edge points at this
-   * handoff (its successor formally superseded it). The newest handoff is false here.
-   */
-  superseded: boolean;
-}
-
-/** The trunk timeline: full count + bounded entries + the trunk head (newest handoff). */
-export interface TrunkTimeline {
-  /** FULL count of live handoff contexts in scope (not capped by the entry limit). */
-  count: number;
-  /** The newest handoff's id — the jump-to-trunk anchor. Null when count is 0. */
-  headId: string | null;
-  entries: TrunkEntry[];
+/**
+ * The SQL twin of branchNameOf (treewalker.ts): stored name → first `branch:` tag → title.
+ * Takes SQL expressions for the stored name, the tags array, the title and the tag prefix.
+ * branchNameParity.db.test.ts runs fixture rows through BOTH and requires equality.
+ */
+export function BRANCH_DISPLAY_NAME_SQL(stored: string, tags: string, title: string, prefix: string): string {
+  return `coalesce(
+                  nullif(${stored}, ''),
+                  (SELECT substr(tg, length(${prefix}) + 1)
+                     FROM unnest(${tags}) WITH ORDINALITY AS u(tg, ord)
+                    WHERE tg LIKE ${prefix} || '%' AND length(tg) > length(${prefix})
+                    ORDER BY ord LIMIT 1),
+                  ${title}, ''
+                )`;
 }
 
 /** The resolved root doc (the newest locked canonical/north-star context), or null. */
@@ -61,86 +70,34 @@ export interface RootDoc {
   createdAt: string;
 }
 
-/** One milestone member of a branch — a station on the Map. */
-export interface BranchMilestone {
-  id: string;
-  createdAt: string;
-  title: string;
+/** Optional narrowing of the branch list (GET /api/treewalker/branches `q` / `ids`). */
+export interface BranchListFilter {
+  /** Case-insensitive literal substring of the branch display name; all time. */
+  q?: string;
+  /** Exactly these spines (full uuid or 8+ hex short id), any age; wins over `q`. */
+  ids?: string[];
+  /** The caller; their pins mark rows `pinned` and (default mode only) list first at any age. */
+  userId?: string;
 }
 
-/** The share of recent contexts that sit on no branch (the Map's strip). */
-export interface UnbranchedShare {
-  /** Non-archived contexts in the window that are on no branch (no membership, no declared strong link to a spine). */
-  unbranched: number;
-  /** ALL non-archived contexts of the project scope created inside the window. */
-  total: number;
-  /** The window, in days, these two numbers cover. */
-  windowDays: number;
+/** Escape LIKE metacharacters (backslash, %, _) so a search term matches literally. */
+export function escapeLike(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-/** One branch on the resume surface. */
-export interface BranchSummary {
-  spineId: string;
-  spineType: 'context' | 'decision' | 'task';
-  /** The once-on-the-spine `branch:<name>` tag value, else the spine's title. */
-  name: string;
-  /** True when the name came from a `branch:` tag (vs the title fallback). */
-  named: boolean;
-  /** Declared membership edges onto this spine. */
-  members: number;
-  /** Oldest member's created_at — where the branch's line starts on the Map. */
-  firstActiveAt: string;
-  /** Newest declared member edge's created_at — the "newest-active" ordering key. */
-  lastActiveAt: string;
-  /** Member contexts of type 'milestone', oldest first, capped by config.map.milestonesMax
-   *  (the Map's stations). */
-  milestones: BranchMilestone[];
-  /** A session is currently standing on this branch (branch_positions). */
-  open: boolean;
-  /**
-   * ALWAYS true as returned by `getBranches` (P2):
-   * a section (a spine that is itself a member of another branch) is now excluded from
-   * the query BEFORE the cap, so it never reaches this array to be marked false. The
-   * field survives as an explicit, defense-in-depth fact on the wire — a renderer must
-   * not have to trust an upstream filter it cannot see — rather than because any caller
-   * still needs to distinguish drawers from sections in this list.
-   */
-  isTopLevel: boolean;
-  /**
-   * How many of THIS branch's members are themselves branch spines (i.e. have
-   * members of their own) — the drawer's section count. A member that is an
-   * ordinary leaf record does not count; only a member that is itself a spine in
-   * `branch_membership` does. 0 for a branch with no nested spines.
-   */
-  sectionCount: number;
+const FULL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SHORT_HEX = /^[0-9a-f]{8,32}$/;
+
+/** Split a comma-separated `ids` param into trimmed non-empty tokens (shape NOT checked). */
+export function splitBranchIds(raw: string): string[] {
+  return raw.split(',').map((t) => t.trim()).filter((t) => t !== '');
 }
 
-/** The branch list plus the honest totals a caller needs to never mistake a
- *  capped page for the whole set (P1). */
-export interface BranchListResult {
-  branches: BranchSummary[];
-  /**
-   * TRUE count of top-level DRAWERS in scope (P2) —
-   * computed over the full scoped population AFTER sections are filtered out but BEFORE
-   * `cap` truncates the returned array. Before this change `total` counted drawers and
-   * sections together (the `branch_membership` grouping had no drawer/section split at
-   * all), which made it useless as a denominator for "how many drawers am I not seeing"
-   * — nobody could answer that question because the number that question needs did not
-   * exist. Never itself truncated.
-   *
-   * ARCHIVED SPINES ARE EXCLUDED FROM THIS NUMBER (CLAUSE 5) — from the
-   * total and from `branches` by the same predicate, so `total - branches.length` is
-   * always either 0 or the number the cap withheld, never a set of drawers that are
-   * archived and therefore unreachable by paging.
-   */
-  total: number;
-  /** The `branchListMax` cap actually applied to `branches.length` this call
-   *  (config.treewalkerConfig — MANDREL_TW_BRANCH_LIST_MAX). */
-  cap: number;
-  /** The `sinceDays` window actually applied to the list (echoed, never implied). */
-  sinceDays: number;
-  /** The unbranched share over the project's recent non-archived contexts. */
-  unbranched: UnbranchedShare;
+/** Turn id tokens into `LIKE` prefix patterns, dropping any token of a bad shape. Hex and
+ *  dashes only, so the patterns carry no wildcard. An all-bad list yields `[]` (matches
+ *  nothing) — never null, which would mean "no id filter". */
+export function parseBranchIds(tokens: string[]): string[] {
+  return tokens.map((t) => t.toLowerCase()).filter((t) => FULL_UUID.test(t) || SHORT_HEX.test(t)).map((t) => `${t}%`);
 }
 
 /** The scope predicate used by every query here: ($all OR project_id = ANY($ids)). */
@@ -362,11 +319,21 @@ export class TreeWalkerTiersService {
     config: TreewalkerConfig = TREEWALKER_CONFIG,
     pool: Pool = db,
     sinceDaysParam?: number,
+    filter: BranchListFilter = {},
   ): Promise<BranchListResult> {
     const { ids, all } = scopeParams(scope);
     const cap = config.branchListMax;
     const sinceDays = resolveSinceDays(sinceDaysParam, config);
+    // Two modes bypass the recency window: `ids` (exactly those branches) and `q` (a
+    // name search across all time). `ids` wins over `q` and ignores both.
+    // The controller refuses an over-long list with 400; the slice keeps a direct caller bounded too.
+    const idPatterns = filter.ids === undefined ? null : parseBranchIds(filter.ids).slice(0, config.branchIdsMax);
+    const qTrim = idPatterns === null ? (filter.q ?? '').trim() : '';
+    const qPattern = qTrim === '' ? null : `%${escapeLike(qTrim)}%`;
+    const allTime = idPatterns !== null || qPattern !== null;
     const unbranched = await TreeWalkerTiersService.getUnbranched(scope, config, pool);
+    // Pinned drawers jump the window and list first only in the default mode.
+    const pinFirst = !allTime;
     /**
      * `drawers` is computed from the FULL scoped `scoped`/`totals` CTEs — never the
      * capped page — because "is this spine itself a member" is a question about the
@@ -382,16 +349,36 @@ export class TreeWalkerTiersService {
            FROM branch_membership
           WHERE ($2::boolean OR project_id = ANY($1::uuid[]))
        ),
+       pin_set AS (
+         SELECT spine_id FROM user_branch_pins
+          WHERE user_id = $10::uuid AND ($2::boolean OR project_id = ANY($1::uuid[]))
+       ),
+       -- LATEST EDGE ACTIVITY: a worked_on edge — a record updated FROM this
+       -- branch — is activity on it, not membership. Its newest touch is the edge's newest
+       -- newest changes[].at (an append), else its created_at. It feeds last_active ONLY; the
+       -- members count below is still counted from scoped (branch_membership) alone.
+       edge_activity AS (
+         SELECT l.to_id AS spine_id,
+                max(coalesce((l.metadata->'changes'->-1->>'at')::timestamptz, l.created_at)) AS last_edge
+           FROM links l
+          WHERE l.edge_type = ANY($12::text[])
+            AND ($2::boolean OR l.project_id = ANY($1::uuid[]))
+          GROUP BY 1
+       ),
        totals AS (
-         SELECT spine_id, spine_type, count(*)::int AS members,
-                  min(created_at) AS first_active, max(created_at) AS last_active
-           FROM scoped
+         SELECT s.spine_id, s.spine_type, count(*)::int AS members,
+                  min(s.created_at) AS first_active,
+                  GREATEST(max(s.created_at), max(ea.last_edge)) AS last_active
+           FROM scoped s
+           LEFT JOIN edge_activity ea ON ea.spine_id = s.spine_id
           GROUP BY 1, 2
        ),
        drawers AS (
          SELECT t.spine_id, t.spine_type, t.members, t.first_active, t.last_active
            FROM totals t
-          WHERE t.last_active >= now() - ($4::int * interval '1 day')
+          WHERE ($5::boolean OR t.last_active >= now() - ($4::int * interval '1 day')
+                 OR ($11::boolean AND t.spine_id IN (SELECT spine_id FROM pin_set)))
+            AND ($7::text[] IS NULL OR t.spine_id::text LIKE ANY($7::text[]))
             AND NOT EXISTS (
             SELECT 1 FROM scoped s WHERE s.member_id = t.spine_id
           )
@@ -412,26 +399,67 @@ export class TreeWalkerTiersService {
                 SELECT 1 FROM tasks tk
                  WHERE tk.id = t.spine_id AND tk.archived_at IS NULL))
             )
+       ),
+       -- NAME SEARCH: match the DISPLAY name (the once-on-the-spine name tag, else the
+       -- spine title; a context's title is its first non-empty line, whitespace
+       -- collapsed). LIKE wildcards in the term were escaped by the caller, so they match
+       -- literally. Skipped entirely (no row filtered) when no term was given.
+       matched AS (
+         SELECT d.*
+           FROM drawers d
+           LEFT JOIN LATERAL (
+             SELECT tags, regexp_replace(
+                      coalesce((regexp_match(left(content, $9::int), '[^\\s][^\\n]*'))[1], ''),
+                      '\\s+', ' ', 'g') AS title
+               FROM contexts WHERE d.spine_type = 'context' AND id = d.spine_id
+             UNION ALL
+             SELECT tags, title FROM technical_decisions
+              WHERE d.spine_type = 'decision' AND id = d.spine_id
+             UNION ALL
+             SELECT tags, title FROM tasks
+              WHERE d.spine_type = 'task' AND id = d.spine_id
+           ) src ON true
+           LEFT JOIN branch_names bn ON bn.spine_id = d.spine_id AND NOT bn.is_alias
+          WHERE $6::text IS NULL
+             OR ${BRANCH_DISPLAY_NAME_SQL('bn.name', 'src.tags', 'src.title', '$8::text')} ILIKE $6::text ESCAPE '\\'
+             OR EXISTS (
+                  SELECT 1 FROM branch_names al
+                   WHERE al.spine_id = d.spine_id AND al.is_alias
+                     AND al.name ILIKE $6::text ESCAPE '\\')
+       ),
+       ranked AS (
+         SELECT
+           d.spine_id, d.spine_type, d.members, d.first_active, d.last_active,
+           (d.spine_id IN (SELECT spine_id FROM pin_set)) AS pinned,
+           ($11::boolean AND d.spine_id IN (SELECT spine_id FROM pin_set)) AS pin_first,
+           (
+             SELECT count(*)::int
+               FROM scoped s
+              WHERE s.spine_id = d.spine_id
+                AND EXISTS (SELECT 1 FROM totals t2 WHERE t2.spine_id = s.member_id)
+           ) AS section_count,
+           count(*) OVER ()::int AS total_branches
+           FROM matched d
+       ),
+       numbered AS (
+         SELECT r.*, row_number() OVER (PARTITION BY r.pin_first ORDER BY r.last_active DESC) AS rn
+           FROM ranked r
        )
-       SELECT
-         d.spine_id, d.spine_type, d.members, d.first_active, d.last_active,
-         (
-           SELECT count(*)::int
-             FROM scoped s
-            WHERE s.spine_id = d.spine_id
-              AND EXISTS (SELECT 1 FROM totals t2 WHERE t2.spine_id = s.member_id)
-         ) AS section_count,
-         count(*) OVER ()::int AS total_branches
-         FROM drawers d
-        ORDER BY d.last_active DESC
-        LIMIT $3`,
-      [ids, all, cap, sinceDays],
+       -- Pin-first rows do not consume cap slots: the cap applies to the unpinned remainder.
+       SELECT * FROM numbered
+        WHERE pin_first OR $3::int IS NULL OR rn <= $3::int
+        ORDER BY pin_first DESC, last_active DESC`,
+      [
+        ids, all, idPatterns === null ? cap : null, sinceDays, allTime, qPattern, idPatterns,
+        config.spine.branchNameTagPrefix, config.branchSearchScanChars,
+        filter.userId ?? null, pinFirst, [...config.branch.activityEdgeTypes],
+      ],
     );
     if (grouped.rows.length === 0) return { branches: [], total: 0, cap, sinceDays, unbranched };
     const total = grouped.rows[0].total_branches as number;
 
     const byType = (t: string) => grouped.rows.filter((r) => r.spine_type === t).map((r) => r.spine_id as string);
-    const [ctx, dec, task, open, ms] = await Promise.all([
+    const [ctx, dec, task, open, ms, stored] = await Promise.all([
       pool.query(
         `SELECT id, content AS body, tags FROM contexts
           WHERE id = ANY($1::uuid[]) AND archived_at IS NULL`,
@@ -466,6 +494,13 @@ export class TreeWalkerTiersService {
           ORDER BY bm.spine_id, bm.member_id, bm.created_at`,
         [grouped.rows.map((r) => r.spine_id as string), ids, all],
       ),
+      // Stored (current, non-alias) branch names — first in the display-name precedence.
+      pool.query(
+        `SELECT spine_id, name FROM branch_names
+          WHERE spine_id = ANY($1::uuid[]) AND NOT is_alias
+            AND ($3::boolean OR project_id = ANY($2::uuid[]))`,
+        [grouped.rows.map((r) => r.spine_id as string), ids, all],
+      ),
     ]);
     const milestonesBySpine = new Map<string, BranchMilestone[]>();
     for (const r of ms.rows) {
@@ -482,26 +517,29 @@ export class TreeWalkerTiersService {
       milestonesBySpine.set(k, list.slice(0, config.map.milestonesMax));
     }
 
-    const meta = new Map<string, { title: string; tags: string[] }>();
+    const meta = new Map<string, { title: string; tags: string[]; storedBranchName?: string }>();
     for (const r of ctx.rows) meta.set(r.id, { title: contextTitle(r.body), tags: r.tags ?? [] });
     for (const r of dec.rows) meta.set(r.id, { title: r.title ?? '(decision)', tags: r.tags ?? [] });
     for (const r of task.rows) meta.set(r.id, { title: r.title ?? '(task)', tags: r.tags ?? [] });
+    for (const r of stored.rows) {
+      const m = meta.get(r.spine_id as string);
+      if (m) m.storedBranchName = r.name as string;
+    }
     const openSpines = new Set<string>(open.rows.map((r) => r.spine_id as string));
 
-    const prefix = config.spine.branchNameTagPrefix;
     const branches: BranchSummary[] = grouped.rows
       // Defense-in-depth only since CLAUSE 5: `drawers` already excluded archived and
       // vanished spines from BOTH the rows and `total`, so this drops nothing. Kept so a
       // future metadata query that narrows further cannot silently emit a row with no name.
       .filter((r) => meta.has(r.spine_id))
       .map((r) => {
-        const m = meta.get(r.spine_id) as { title: string; tags: string[] };
-        const nameTag = m.tags.find((t) => t.startsWith(prefix) && t.length > prefix.length);
+        const m = meta.get(r.spine_id) as { title: string; tags: string[]; storedBranchName?: string };
+        const display = branchNameOf(m, config);
         return {
           spineId: r.spine_id as string,
           spineType: r.spine_type as BranchSummary['spineType'],
-          name: nameTag ? nameTag.slice(prefix.length) : m.title,
-          named: nameTag !== undefined,
+          name: display.name,
+          named: display.named,
           members: r.members as number,
           firstActiveAt: new Date(r.first_active).toISOString(),
           lastActiveAt: new Date(r.last_active).toISOString(),
@@ -510,9 +548,81 @@ export class TreeWalkerTiersService {
           // Every row here already survived the `drawers` CTE's NOT EXISTS filter above.
           isTopLevel: true,
           sectionCount: r.section_count as number,
+          pinned: r.pinned as boolean,
         };
       });
     return { branches, total, cap, sinceDays, unbranched };
+  }
+
+  /**
+   * PIN a top-level, live drawer for `userId` in the drawer's own project. Idempotent. The write is
+   * the mcp-server `branch_pin` op, called AS the user (`username` is the actor, `userId` the
+   * principals id the call acts for); this method only finds which in-scope project the spine
+   * belongs to. Returns 'not_found' for anything that is not such a drawer inside `scope` — the same
+   * answer whether the spine exists elsewhere, is a section, or does not exist at all — and 'limit'
+   * (with the cap the op enforced) when a NEW pin would exceed it (nothing written).
+   */
+  static async pinBranch(
+    userId: string,
+    username: string | undefined,
+    spineId: string,
+    scope: ProjectListScope,
+    config: TreewalkerConfig = TREEWALKER_CONFIG,
+    pool: Pool = db,
+  ): Promise<{ outcome: 'pinned' | 'not_found' | 'limit'; max: number }> {
+    const { ids, all } = scopeParams(scope);
+    const found = await pool.query(
+      `SELECT bm.project_id
+         FROM branch_membership bm
+        WHERE bm.spine_id = $1::uuid
+          AND ($3::boolean OR bm.project_id = ANY($2::uuid[]))
+          AND NOT EXISTS (SELECT 1 FROM branch_membership s WHERE s.member_id = bm.spine_id)
+        ORDER BY bm.created_at DESC
+        LIMIT 1`,
+      [spineId, ids, all],
+    );
+    if (found.rows.length === 0) return { outcome: 'not_found', max: 0 };
+    const answer = await TreeWalkerTiersService.callBranchPin(userId, username, spineId, found.rows[0].project_id as string, true, config.pinsMax);
+    const outcome = answer.outcome === 'not_found' || answer.outcome === 'limit' ? answer.outcome : 'pinned';
+    return { outcome, max: answer.max };
+  }
+
+  /** UNPIN: idempotent; removes the caller's pin on `spineId` within `scope`, through `branch_pin`. */
+  static async unpinBranch(
+    userId: string,
+    username: string | undefined,
+    spineId: string,
+    scope: ProjectListScope,
+    pool: Pool = db,
+  ): Promise<void> {
+    const { ids, all } = scopeParams(scope);
+    const pins = await pool.query(
+      `SELECT project_id FROM user_branch_pins
+        WHERE user_id = $1 AND spine_id = $2::uuid AND ($4::boolean OR project_id = ANY($3::uuid[]))`,
+      [userId, spineId, ids, all],
+    );
+    for (const row of pins.rows) {
+      await TreeWalkerTiersService.callBranchPin(userId, username, spineId, row.project_id as string, false);
+    }
+  }
+
+  /** One `branch_pin` call as the user. A transport failure, a refusal or an answer without an outcome throws. */
+  private static async callBranchPin(
+    userId: string,
+    username: string | undefined,
+    spineId: string,
+    projectId: string,
+    pinned: boolean,
+    max?: number,
+  ): Promise<{ outcome: string; max: number }> {
+    // mcp-write-scope: self-scoped — `projectId` is the project the spine's own membership row sits in,
+    // read from the scope-limited lookup by the caller; the op refuses a spine not live in it.
+    const res = await McpService.callTool('branch_pin', { spineId, projectId, pinned, ...(max !== undefined ? { max } : {}) }, username, userId);
+    const data = res.data as { outcome?: unknown; max?: unknown } | undefined;
+    if (!res.success || res.refusal || typeof data?.outcome !== 'string') {
+      throw new Error(`branch_pin failed: ${res.error ?? res.refusal?.message ?? 'no outcome in the answer'}`);
+    }
+    return { outcome: data.outcome, max: typeof data.max === 'number' ? data.max : 0 };
   }
 
   /**

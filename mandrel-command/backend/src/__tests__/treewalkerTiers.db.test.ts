@@ -20,6 +20,7 @@
 import { Pool } from 'pg';
 import { v4 as uuidv4 } from 'uuid';
 import { TreeWalkerTiersService } from '../services/treewalkerTiers';
+import { TREEWALKER_CONFIG } from '../config/treewalkerConfig';
 import { projectsScope } from '../services/projectListScope';
 import { describeDb } from './helpers/dbContractGate';
 
@@ -474,5 +475,198 @@ describeDb('TreeWalker Map payload (branches: firstActiveAt, milestones, window,
     const r = await TreeWalkerTiersService.getBranches(projectsScope([projectId]), undefined, pool, 1);
     expect(r.branches).toEqual([]);
     expect(r.unbranched).toEqual({ unbranched: 2, total: 6, windowDays: 60 });
+  });
+});
+
+/**
+ * Branch-list search (`q`) and fetch-by-id (`ids`) — multi-select 1 of 4.
+ * Own fixture projects so no count above is disturbed.
+ */
+describeDb('TreeWalker branches: q searches all time, ids fetches named drawers', () => {
+  let pool: Pool;
+  let projectId: string, otherProject: string;
+  let ctxSpine: string, alpha: string, foreign: string, oldTagged: string, section: string, parent: string;
+  const recent: string[] = [];
+  const daysAgo = (n: number) => new Date(Date.now() - n * 24 * 60 * 60 * 1000);
+  const scope = () => projectsScope([projectId]);
+
+  beforeAll(async () => {
+    pool = new Pool({
+      user: process.env.DATABASE_USER || 'mandrel',
+      host: process.env.DATABASE_HOST || 'localhost',
+      database: process.env.DATABASE_NAME || 'mandrel',
+      password: process.env.DATABASE_PASSWORD || '',
+      port: parseInt(process.env.DATABASE_PORT || '5432'),
+    });
+    [projectId, otherProject] = [uuidv4(), uuidv4()];
+    [alpha, foreign, oldTagged, section, parent] = [uuidv4(), uuidv4(), uuidv4(), uuidv4(), uuidv4()];
+    for (const [id, name] of [[projectId, 'one'], [otherProject, 'two']]) {
+      await pool.query(
+        `INSERT INTO projects (id, name, description, status, created_at)
+         VALUES ($1, $2, 'branch search fixture', 'active', NOW())`,
+        [id, `twsearch-${name}-${Date.now()}`],
+      );
+    }
+    const task = (id: string, project: string, title: string, tags: string[] = []) =>
+      pool.query(
+        `INSERT INTO tasks (id, project_id, title, status, type, tags, created_at)
+         VALUES ($1, $2, $3, 'in_progress', 'feature', $4, NOW())`,
+        [id, project, title, tags],
+      );
+    const member = async (spine: string, project: string, created: Date) => {
+      const rec = uuidv4();
+      await pool.query(
+        `INSERT INTO contexts (id, project_id, context_type, content, tags, created_at)
+         VALUES ($1, $2, 'discussion', 'member', '{}', $3)`,
+        [rec, project, created],
+      );
+      await pool.query(
+        `INSERT INTO branch_memberships
+           (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type,
+            source, project_id, created_at)
+         VALUES ($1, 'context', $2, 'task', $2, 'task', 'recorded', $3, $4)`,
+        [rec, spine, project, created],
+      );
+      return rec;
+    };
+    await task(alpha, projectId, 'oss release alpha');
+    await member(alpha, projectId, daysAgo(200));
+    await task(oldTagged, projectId, 'untitled thing', ['branch:Legacy 100% done_v2']);
+    await member(oldTagged, projectId, daysAgo(300));
+    for (let i = 0; i < 35; i++) {
+      const id = uuidv4();
+      recent.push(id);
+      await task(id, projectId, `recent drawer ${i}`);
+      await member(id, projectId, daysAgo(1 + (i % 20)));
+    }
+    // a section: a spine that is itself a member of `parent`
+    await task(parent, projectId, 'parent drawer');
+    await task(section, projectId, 'oss release section');
+    await member(section, projectId, daysAgo(2)); // placeholder leaf for section's own member
+    await pool.query(
+      `INSERT INTO branch_memberships
+         (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type,
+          source, project_id, created_at)
+       VALUES ($1, 'task', $2, 'task', $2, 'task', 'recorded', $3, NOW())`,
+      [section, parent, projectId],
+    );
+    // a CONTEXT spine: its name is the first non-empty line, whitespace collapsed
+    ctxSpine = uuidv4();
+    await pool.query(
+      `INSERT INTO contexts (id, project_id, context_type, content, tags, created_at)
+       VALUES ($1, $2, 'discussion', E'\\n\\n  Context   spine   Zeta\\nsecond line', '{}', $3)`,
+      [ctxSpine, projectId, daysAgo(120)],
+    );
+    const ctxLeaf = uuidv4();
+    await pool.query(
+      `INSERT INTO contexts (id, project_id, context_type, content, tags, created_at)
+       VALUES ($1, $2, 'discussion', 'leaf', '{}', $3)`,
+      [ctxLeaf, projectId, daysAgo(120)],
+    );
+    await pool.query(
+      `INSERT INTO branch_memberships
+         (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type,
+          source, project_id, created_at)
+       VALUES ($1, 'context', $2, 'context', $2, 'context', 'recorded', $3, $4)`,
+      [ctxLeaf, ctxSpine, projectId, daysAgo(120)],
+    );
+    // a drawer in ANOTHER project whose name also matches
+    await task(foreign, otherProject, 'oss release alpha (foreign)');
+    await member(foreign, otherProject, daysAgo(3));
+  });
+
+  afterAll(async () => {
+    for (const p of [projectId, otherProject]) {
+      await pool.query(`DELETE FROM branch_memberships WHERE project_id = $1`, [p]);
+      await pool.query(`DELETE FROM tasks WHERE project_id = $1`, [p]);
+      await pool.query(`DELETE FROM contexts WHERE project_id = $1`, [p]);
+      await pool.query(`DELETE FROM projects WHERE id = $1`, [p]);
+    }
+    await pool.end();
+  });
+
+  it('without q the 200-day-old alpha drawer is outside the window; with q it is found (case-insensitive), total counts all matches before the cap', async () => {
+    const plain = await TreeWalkerTiersService.getBranches(scope(), undefined, pool);
+    expect(plain.branches.some((b) => b.spineId === alpha)).toBe(false);
+
+    const hit = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'ALPHA' });
+    expect(hit.branches.map((b) => b.spineId)).toEqual([alpha]);
+    expect(hit.total).toBe(1);
+
+    // total counts every match even past the cap
+    const capped = await TreeWalkerTiersService.getBranches(
+      scope(), { ...TREEWALKER_CONFIG, branchListMax: 5 }, pool, undefined, { q: 'drawer' },
+    );
+    expect(capped.branches.length).toBe(5);
+    expect(capped.total).toBe(36); // 35 recent + 'parent drawer'
+  });
+
+  it('search matches the branch: tag name (not the title) and ignores sinceDays', async () => {
+    const r = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, 1, { q: 'legacy' });
+    expect(r.branches.map((b) => b.spineId)).toEqual([oldTagged]);
+    expect(r.branches[0].name).toBe('Legacy 100% done_v2');
+    const byTitle = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'untitled' });
+    expect(byTitle.branches).toEqual([]);
+  });
+
+  it("LIKE wildcards are literal: '%' matches only names containing '%'; '_' likewise", async () => {
+    const pct = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: '%' });
+    expect(pct.branches.map((b) => b.spineId)).toEqual([oldTagged]); // the only name with a literal %
+    const none = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: '100%x' });
+    expect(none.branches).toEqual([]);
+    expect(none.total).toBe(0);
+    const us = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'done_v2' });
+    expect(us.branches.map((b) => b.spineId)).toEqual([oldTagged]);
+    const usWild = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'done_v_' });
+    expect(usWild.branches).toEqual([]);
+  });
+
+  it("a context spine is named by its first non-empty line, whitespace collapsed", async () => {
+    const hit = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'spine zeta' });
+    expect(hit.branches.map((b) => b.spineId)).toEqual([ctxSpine]);
+    const miss = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'second line' });
+    expect(miss.branches).toEqual([]);
+  });
+
+  it('whitespace-only q is the same list as no q', async () => {
+    const plain = await TreeWalkerTiersService.getBranches(scope(), undefined, pool);
+    const blank = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: '   ' });
+    expect(blank.branches.map((b) => b.spineId)).toEqual(plain.branches.map((b) => b.spineId));
+    expect(blank.total).toBe(plain.total);
+  });
+
+  it('project scope: a matching drawer in a second project is never returned, by q or by ids (empty, no error)', async () => {
+    const byQ = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { q: 'foreign' });
+    expect(byQ.branches).toEqual([]);
+    const byIds = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { ids: [foreign] });
+    expect(byIds.branches).toEqual([]);
+    expect(byIds.total).toBe(0);
+  });
+
+  it('ids returns exactly those drawers (any age) regardless of sinceDays and q; short ids work; sections and bad shapes are absent', async () => {
+    const r = await TreeWalkerTiersService.getBranches(
+      scope(), undefined, pool, 1, { q: 'nomatch', ids: [alpha, recent[0].slice(0, 8)] },
+    );
+    expect(r.branches.map((b) => b.spineId).sort()).toEqual([alpha, recent[0]].sort());
+    expect(r.total).toBe(2);
+
+    const withSection = await TreeWalkerTiersService.getBranches(
+      scope(), undefined, pool, undefined, { ids: [alpha, section, 'not-an-id', '%'] },
+    );
+    expect(withSection.branches.map((b) => b.spineId)).toEqual([alpha]);
+
+    const allBad = await TreeWalkerTiersService.getBranches(scope(), undefined, pool, undefined, { ids: ['zzz'] });
+    expect(allBad.branches).toEqual([]);
+  });
+
+  it('the controller refuses more than branchIdsMax ids with 400', async () => {
+    const { TreeWalkerController } = await import('../controllers/treewalker');
+    const ids = Array.from({ length: TREEWALKER_CONFIG.branchIdsMax + 1 }, () => uuidv4()).join(',');
+    const res: any = { statusCode: 0, body: undefined };
+    res.status = (c: number) => { res.statusCode = c; return res; };
+    res.json = (b: unknown) => { res.body = b; return res; };
+    await TreeWalkerController.getBranches({ query: { ids } } as any, res);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.success).toBe(false);
   });
 });

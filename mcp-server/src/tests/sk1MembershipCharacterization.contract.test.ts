@@ -35,13 +35,14 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 
@@ -54,7 +55,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `sk1char-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 
@@ -92,7 +93,7 @@ describe('SK1 step 0 — what the three write paths ACTUALLY compute for namedTa
     // than of the rule. Each measurement below then runs on its OWN virgin connection.
     const { projectId } = await freshCase('table');
     const setup = `sk1char-setup-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: setup });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(setup));
     const tA = (await viaTool('task_create', { title: 'named target A', type: 'feature' }, setup))
       .structuredContent.task.id;
     const tB = (await viaTool('task_create', { title: 'named target B', type: 'feature' }, setup))
@@ -108,7 +109,7 @@ describe('SK1 step 0 — what the three write paths ACTUALLY compute for namedTa
     /** A fresh, unpositioned connection per measurement — one cell, one clean slate. */
     async function virginConn(): Promise<string> {
       const c = `sk1char-cell-${STAMP}-${n++}`;
-      await routeExecutor('project_switch', { project: projectId }, { connectionId: c });
+      await routeExecutor('project_switch', { project: projectId }, principalCtx(c));
       return c;
     }
 
@@ -187,17 +188,17 @@ describe('SK1 step 0 — what the three write paths ACTUALLY compute for namedTa
   test('namedTaskIds depends on the session POSITION, not on the write path', async () => {
     const { projectId } = await freshCase('posdep');
     const setup = `sk1char-posdep-setup-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: setup });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(setup));
     const tA = (await viaTool('task_create', { title: 'A', type: 'feature' }, setup)).structuredContent.task.id;
     const tB = (await viaTool('task_create', { title: 'B', type: 'feature' }, setup)).structuredContent.task.id;
     const body = `naming ${id8(tA)} and ${id8(tB)}`;
 
     const unpositioned = `sk1char-posdep-un-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: unpositioned });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(unpositioned));
     const off = cell(await viaTool('context_store', { content: body, type: 'discussion' }, unpositioned), 'context');
 
     const onA = `sk1char-posdep-onA-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: onA });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(onA));
     await viaTool('branch_open', { id: id8(tA) }, onA);
     const standing = cell(await viaTool('context_store', { content: body, type: 'discussion' }, onA), 'context');
 

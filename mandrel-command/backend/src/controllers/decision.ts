@@ -3,6 +3,7 @@ import { McpService } from '../services/mcp';
 import { AuthenticatedRequest } from '../types/auth';
 import { getRequestProjectId } from '../services/projectScopeResolver';
 import { db } from '../database/connection';
+import { findDecisionRow } from '../repos/decisionRowRepo';
 import { logger } from '../config/logger';
 import { LinkService } from '../services/links';
 import { searchConfig } from '../config/search';
@@ -45,7 +46,7 @@ export class DecisionController {
         decision,
         ...(rationale && { rationale }),
         ...(alternatives && { alternatives })
-      }, (req as AuthenticatedRequest).user?.username);
+      }, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
       
       if (!result.success) {
         logger.error('AIDIS decision_record failed', { error: result.error });
@@ -133,7 +134,7 @@ export class DecisionController {
       // Call AIDIS MCP decision_search
       // mcp-write-scope: read — decision_search persists no decision; it already forwards the
       // resolved projectId above, so it never reads through the shared http-default slot.
-      const result = await McpService.callTool('decision_search', searchParams, (req as AuthenticatedRequest).user?.username);
+      const result = await McpService.callTool('decision_search', searchParams, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
       
       logger.info('[Decision Search] MCP result success', { success: result.success });
       if (result.success) {
@@ -198,7 +199,7 @@ export class DecisionController {
       // scoped by is forwarded on the next line.
       const result = await McpService.callTool('decision_stats', {
         projectId: projectId || undefined
-      }, (req as AuthenticatedRequest).user?.username);
+      }, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
       
       if (!result.success) {
         logger.error('AIDIS decision_stats failed', { error: result.error });
@@ -239,14 +240,16 @@ export class DecisionController {
       // Same one-line shape as searchDecisions: forward the resolved id, never project_switch.
       const projectId = getRequestProjectId(req as AuthenticatedRequest);
 
-      // Call AIDIS MCP decision_search with specific ID filter
-      // mcp-write-scope: read — a by-id lookup; decision_search persists nothing.
-      const result = await McpService.callTool('decision_search', {
-        query: `id:${id}`,
-        limit: 1,
+      // BY-ID LOOKUP. This used to be decision_search with `id:<uuid>` as the
+      // query — but search has no key:value parser, so that ran a SEMANTIC search for the
+      // literal text and 404'd real decisions. decision_get is the by-id tool; it accepts a
+      // full UUID or 8+-hex short id and reports `found:false` for an unknown id.
+      // mcp-write-scope: read — a by-id lookup; decision_get persists nothing.
+      const result = await McpService.callTool('decision_get', {
+        decisionId: id,
         ...(projectId ? { projectId } : {})
-      }, (req as AuthenticatedRequest).user?.username);
-      
+      }, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
+
       if (!result.success) {
         logger.error('AIDIS decision lookup failed', { error: result.error });
         res.status(500).json({
@@ -257,16 +260,26 @@ export class DecisionController {
         return;
       }
 
-      const searchResult = result.data;
-      const decision = searchResult.results?.[0];
+      const found = result.data?.found !== false ? result.data?.decision : undefined;
 
-      if (!decision) {
+      if (!found) {
         res.status(404).json({
           success: false,
           message: 'Decision not found'
         });
         return;
       }
+
+      // Same `data` shape the search result carried: decision_search emits `alternatives`
+      // as a list of NAMES (the frontend's string[]), decision_get as {name, reasonRejected}
+      // objects. Project back to names; the full objects stay on `alternativesConsidered`.
+      const decision = {
+        ...found,
+        alternatives: Array.isArray(found.alternatives)
+          ? found.alternatives.map((a: unknown) =>
+              typeof a === 'string' ? a : (a as { name?: string })?.name ?? '')
+          : found.alternatives,
+      };
 
       res.json({
         success: true,
@@ -324,18 +337,18 @@ export class DecisionController {
         ...(lessonsLearned && { lessonsLearned }),
         ...(supersededBy && { supersededBy }),
         ...(supersededReason && { supersededReason })
-      }, (req as AuthenticatedRequest).user?.username);
+      }, (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id);
 
       if (!result.success) {
         logger.error('AIDIS decision_update failed', { error: result.error });
-        res.status(500).json({
-          success: false,
-          message: 'Failed to update decision',
-          error: result.error
-        });
+        res.status(500).json({ success: false, message: 'Failed to update decision', error: result.error });
         return;
       }
 
+      if (result.refusal || result.data?.ok === false) { // in-band refusal (HTTP 200): relay the server's reason
+        res.status(400).json({ success: false, message: result.refusal?.message || 'The decision could not be updated.', error: result.data?.code });
+        return;
+      }
       res.json({
         success: true,
         data: result.data,
@@ -400,7 +413,7 @@ export class DecisionController {
       const result = await McpService.callTool(
         'decision_answer',
         { decisionId: id, option, projectId, ...(note ? { note } : {}) },
-        (req as AuthenticatedRequest).user?.username
+        (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id
       );
 
       if (!result.success) {
@@ -456,7 +469,7 @@ export class DecisionController {
       const result = await McpService.callTool(
         'decision_discuss',
         { decisionId: id, projectId, ...(note ? { note } : {}) },
-        (req as AuthenticatedRequest).user?.username
+        (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id
       );
 
       if (!result.success) {
@@ -523,24 +536,11 @@ export class DecisionController {
   }
 
   /**
-   * DELETE /api/decisions/:id - SOFT-delete (archive) a decision.
-   *
-   * THE DEFECT THIS CLOSES. This ran `DELETE FROM technical_decisions WHERE id = $1` —
-   * the row was DESTROYED, along with every typed edge pointing at it — while the MCP
-   * surface on the SAME table (`decision_delete` -> DecisionsHandler.archiveDecision,
-   * mcp-server/src/handlers/decisions.ts) only ever set `archived_at`, and
-   * `decision_search` has filtered `archived_at IS NULL` since an earlier task. Two delete
-   * semantics on one table: a Command UI delete annihilated a record the MCP layer
-   * believed was merely archived, and the advertised `decision restore` action had
-   * nothing left to clear.
-   *
-   * IDEMPOTENT: a repeat delete does NOT rewrite the original `archived_at`.
-   *
-   * The row is not project-scoped HERE because `routes/decisions.ts` registers
-   * `router.param('id', authorizeIdParam)`, which authorizes the id against the caller's
-   * grants during ROUTING — before this handler runs. Adding a second, independently
-   * maintained authorization decision is the thing projectScopeResolver.ts exists to
-   * prevent.
+   * DELETE /api/decisions/:id - SOFT-delete (archive) a decision. The write is mcp-server's
+   * `decision_delete` (the single owner of this table's writes), scoped to the row's OWN
+   * project, read here first. IDEMPOTENT: a repeat delete reports `already_archived` and
+   * leaves the original `archived_at`. `router.param('id', authorizeIdParam)` has already
+   * authorized the id against the caller's grants; no second authorization decision here.
    */
   static async deleteDecision(req: Request, res: Response): Promise<void> {
     try {
@@ -554,40 +554,41 @@ export class DecisionController {
         return;
       }
 
-      const updated = await db.query(
-        `UPDATE technical_decisions SET archived_at = now()
-         WHERE id = $1 AND archived_at IS NULL
-         RETURNING title, archived_at`,
-        [id]
-      );
-
-      if (updated.rowCount && updated.rowCount > 0) {
-        res.json({
-          success: true,
-          data: { id, archived: true, archived_at: updated.rows[0].archived_at, already_archived: false },
-          message: `Decision "${updated.rows[0].title}" deleted successfully`
-        });
+      const row = await DecisionController.readDecisionRow(id);
+      if (!row) {
+        res.status(404).json({ success: false, message: 'Decision not found' });
         return;
       }
 
-      // Nothing updated -> already archived, or no such row. Keep those distinguishable.
-      const probe = await db.query(
-        'SELECT title, archived_at FROM technical_decisions WHERE id = $1',
-        [id]
+      // mcp-write-scope: self-scoped — `projectId` is the ROW's own project_id, read above
+      // from the record being archived; an id-addressed archive has no other correct project
+      // and can never fall back to an ambient slot.
+      const result = await McpService.callTool(
+        'decision_delete',
+        { decisionId: id, projectId: row.project_id },
+        (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id
       );
 
-      if (probe.rows.length === 0) {
-        res.status(404).json({
+      // A tool failure, an in-band tool error (`structuredContent: { ok: false }`) or an
+      // answer without the record is a failed write — never a phantom 200.
+      const archived = result.success ? result.data?.decision : undefined;
+      if (!archived || !archived.id) {
+        logger.error('Delete decision delegation failed', { id, error: result.error, data: result.data });
+        res.status(500).json({
           success: false,
-          message: 'Decision not found'
+          message: 'Failed to delete decision',
+          error: result.error ?? 'decision_delete returned no decision record'
         });
         return;
       }
 
+      const alreadyArchived = result.data.alreadyArchived === true;
       res.json({
         success: true,
-        data: { id, archived: true, archived_at: probe.rows[0].archived_at, already_archived: true },
-        message: `Decision "${probe.rows[0].title}" was already deleted`
+        data: { id, archived: true, archived_at: archived.archivedAt ?? null, already_archived: alreadyArchived },
+        message: alreadyArchived
+          ? `Decision "${row.title}" was already deleted`
+          : `Decision "${row.title}" deleted successfully`
       });
 
     } catch (error) {
@@ -601,38 +602,35 @@ export class DecisionController {
   }
 
   /**
-   * POST /api/decisions/:id/restore - UN-archive a soft-deleted decision.
-   *
-   * The undo for the soft delete above, and the reason `restore` is now honest for a
-   * decision deleted through the UI. Clears `archived_at` so the row returns to
-   * decision_search, the list and the stats. Idempotent: restoring a live decision is a
-   * successful no-op, because "it is not archived" is the true end-state either way.
+   * POST /api/decisions/:id/restore - UN-archive a soft-deleted decision via mcp-server's
+   * `decision_restore`. Idempotent: restoring a live decision is a successful no-op.
    */
   static async restoreDecision(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;
 
-      const updated = await db.query(
-        `UPDATE technical_decisions SET archived_at = NULL
-         WHERE id = $1 AND archived_at IS NOT NULL
-         RETURNING title`,
-        [id]
-      );
-
-      if (updated.rowCount && updated.rowCount > 0) {
-        res.json({
-          success: true,
-          data: { id, archived: false, archived_at: null },
-          message: `Decision "${updated.rows[0].title}" restored successfully`
-        });
+      const row = await DecisionController.readDecisionRow(id);
+      if (!row) {
+        res.status(404).json({ success: false, message: 'Decision not found' });
         return;
       }
 
-      const probe = await db.query('SELECT title FROM technical_decisions WHERE id = $1', [id]);
-      if (probe.rows.length === 0) {
-        res.status(404).json({
+      // mcp-write-scope: self-scoped — `projectId` is the ROW's own project_id, read above
+      // from the record being restored; an id-addressed restore has no other correct project
+      // and can never fall back to an ambient slot.
+      const result = await McpService.callTool(
+        'decision_restore',
+        { decisionId: id, projectId: row.project_id },
+        (req as AuthenticatedRequest).user?.username, (req as AuthenticatedRequest).user?.id
+      );
+
+      const restored = result.success ? result.data?.decision : undefined;
+      if (!restored || !restored.id) {
+        logger.error('Restore decision delegation failed', { id, error: result.error, data: result.data });
+        res.status(500).json({
           success: false,
-          message: 'Decision not found'
+          message: 'Failed to restore decision',
+          error: result.error ?? 'decision_restore returned no decision record'
         });
         return;
       }
@@ -640,7 +638,7 @@ export class DecisionController {
       res.json({
         success: true,
         data: { id, archived: false, archived_at: null },
-        message: `Decision "${probe.rows[0].title}" restored successfully`
+        message: `Decision "${row.title}" restored successfully`
       });
 
     } catch (error) {
@@ -651,5 +649,10 @@ export class DecisionController {
         error: error instanceof Error ? error.message : 'Unknown error'
       });
     }
+  }
+
+  /** The row's title + owning project — the inputs the archive/restore delegation needs. */
+  private static async readDecisionRow(id: string): Promise<{ title: string; project_id: string } | null> {
+    return findDecisionRow(db, id);
   }
 }

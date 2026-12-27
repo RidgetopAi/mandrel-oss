@@ -62,7 +62,7 @@ import {
   effectiveProviders,
   effectiveArtifactTypes,
 } from '../config/artifactRefConfig.js';
-import { validateArtifactRef } from '../services/artifactRef.js';
+import { validateArtifactRef } from '../config/artifactRef.js';
 import type { Trust } from '../services/trustModel.js';
 import type { EdgeNodeType } from '../config/edgeTypes.js';
 import { IMPLEMENTATION_STATUS_DEFAULT } from '../config/decisionVocab.js';

@@ -33,7 +33,11 @@
  */
 
 import type { Pool } from 'pg';
+import type { Queryable } from '../infra/db/unitOfWork.js';
 import { db } from '../config/database.js';
+import { readDecisionTitlesByIds } from '../repos/decisionsRepo.js';
+import { readTaskTitlesByIds } from '../repos/tasksRepo.js';
+import { readTagOnlyBand, readContextContentsByIds } from '../repos/branchReadsRepo.js';
 import {
   MEMBERSHIP_SOURCE,
   APPROXIMATE_SOURCES,
@@ -43,6 +47,17 @@ import { MEMBERSHIP_MOVE_CONFIG } from '../config/membershipMoveConfig.js';
 import { deriveRecordHeadline } from '../config/recordHeadlineConfig.js';
 import { BRANCH_HISTORY_CONFIG } from '../config/branchHistoryConfig.js';
 import type { SpineType } from './branchPosition.js';
+import {
+  appendMembershipMove,
+  deleteMembership,
+  insertDirectMembership,
+  insertMembershipIfAbsent,
+  lockMembership,
+  readMembershipMoveRows,
+  readMembershipOfRow,
+  readStoredSpineId,
+  updateMembershipSpine,
+} from '../repos/branchMembershipsRepo.js';
 
 /** The record kinds that can be a branch member (mirrors branch_memberships.record_type). */
 export type MemberType = 'context' | 'decision' | 'task';
@@ -151,34 +166,22 @@ export async function recordMembership(
   },
   pool: Pool = db
 ): Promise<MembershipWriteResult> {
-  const inserted = await pool.query(
-    `INSERT INTO branch_memberships
-       (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type,
-        source, project_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-     ON CONFLICT (record_id) DO NOTHING
-     RETURNING spine_id::text AS spine_id`,
-    [
-      input.recordId,
-      input.recordType,
-      input.spineId,
-      input.spineType,
-      input.attachedToId,
-      input.attachedToType,
-      MEMBERSHIP_SOURCE.recorded,
-      input.projectId,
-    ]
-  );
-  if (inserted.rows.length > 0) {
-    return { recorded: true, inserted: true, storedSpineId: inserted.rows[0].spine_id };
+  const insertedSpineId = await insertMembershipIfAbsent(pool, {
+    recordId: input.recordId,
+    recordType: input.recordType,
+    spineId: input.spineId,
+    spineType: input.spineType,
+    attachedToId: input.attachedToId,
+    attachedToType: input.attachedToType,
+    source: MEMBERSHIP_SOURCE.recorded,
+    projectId: input.projectId,
+  });
+  if (insertedSpineId !== null) {
+    return { recorded: true, inserted: true, storedSpineId: insertedSpineId };
   }
   // Conflict → a membership already exists for this record. Read what it actually says
   // rather than assuming it says what we just tried to write.
-  const existing = await pool.query(
-    `SELECT spine_id::text AS spine_id FROM branch_memberships WHERE record_id = $1`,
-    [input.recordId]
-  );
-  const storedSpineId = existing.rows[0]?.spine_id ?? '';
+  const storedSpineId = (await readStoredSpineId(pool, input.recordId)) ?? '';
   return { recorded: storedSpineId === input.spineId, inserted: false, storedSpineId };
 }
 
@@ -206,16 +209,7 @@ export async function readMembershipOf(
   recordId: string,
   pool: Pool = db
 ): Promise<{ spineId: string; spineType: string; attachedToId: string; source: string } | null> {
-  const { rows } = await pool.query(
-    `SELECT spine_id::text        AS spine_id,
-            spine_type,
-            attached_to_id::text  AS attached_to_id,
-            source
-       FROM branch_memberships
-      WHERE record_id = $1`,
-    [recordId]
-  );
-  const r = rows[0];
+  const r = await readMembershipOfRow(pool, recordId);
   if (!r) return null;
   return {
     spineId: r.spine_id,
@@ -264,27 +258,7 @@ export async function readBranchMembers(
     // deliberately: a record that names the spine through some other declared path (a links
     // param, decision evidence) stated a relationship, not a position, and inventing a
     // "might have been here" band for it would be the round-1 over-count wearing a caveat.
-    pool.query(
-      `WITH tag_only AS (
-         SELECT DISTINCT l.from_id
-           FROM links l
-          WHERE l.to_id      = $1
-            AND l.project_id = $2
-            AND l.mint_via   = 'tag'
-            AND l.edge_type  = 'informs'
-            AND l.from_id   <> $1
-            AND NOT EXISTS (
-                  SELECT 1 FROM branch_memberships m WHERE m.record_id = l.from_id
-                )
-       )
-       SELECT (SELECT count(*) FROM tag_only)::int AS n,
-              COALESCE(
-                (SELECT array_agg(s.from_id::text ORDER BY s.from_id)
-                   FROM (SELECT from_id FROM tag_only ORDER BY from_id LIMIT $3) s),
-                ARRAY[]::text[]
-              ) AS ids`,
-      [input.spineId, input.projectId, BRANCH_HISTORY_CONFIG.tagOnlyIdLimit]
-    ),
+    readTagOnlyBand(pool, input.spineId, input.projectId, BRANCH_HISTORY_CONFIG.tagOnlyIdLimit),
   ]);
 
   const members: BranchMember[] = rows.rows.map((r) => ({
@@ -347,15 +321,9 @@ export async function resolveMemberTitles(
 
   const idsOf = (t: MemberType) => members.filter((m) => m.type === t).map((m) => m.id);
   const [ctx, dec, task] = await Promise.all([
-    pool.query(`SELECT id::text AS id, content FROM contexts WHERE id = ANY($1::uuid[])`, [
-      idsOf('context'),
-    ]),
-    pool.query(`SELECT id::text AS id, title FROM technical_decisions WHERE id = ANY($1::uuid[])`, [
-      idsOf('decision'),
-    ]),
-    pool.query(`SELECT id::text AS id, title FROM tasks WHERE id = ANY($1::uuid[])`, [
-      idsOf('task'),
-    ]),
+    readContextContentsByIds(pool, idsOf('context')),
+    readDecisionTitlesByIds(pool, idsOf('decision')),
+    readTaskTitlesByIds(pool, idsOf('task')),
   ]);
 
   for (const r of ctx.rows) {
@@ -364,8 +332,8 @@ export async function resolveMemberTitles(
     // was, so it is exactly the population the short clip was failing.
     out.set(r.id, deriveRecordHeadline(r.content == null ? null : String(r.content)));
   }
-  for (const r of dec.rows) out.set(r.id, r.title ?? null);
-  for (const r of task.rows) out.set(r.id, r.title ?? null);
+  for (const r of dec) out.set(r.id, r.title ?? null);
+  for (const r of task) out.set(r.id, r.title ?? null);
   for (const m of members) if (!out.has(m.id)) out.set(m.id, null);
   return out;
 }
@@ -553,113 +521,101 @@ function boundedReason(reason: string | undefined | null): string | null {
  * a crash between them would leave either an untraceable rewrite or a trace of a change that
  * did not happen. Both are worse than failing the call.
  */
-export async function assignMembership(
-  input: {
-    recordId: string;
-    recordType: MemberType;
-    spineId: string;
-    spineType: SpineType;
-    projectId: string;
-    actor?: string;
-    reason?: string;
-  },
-  pool: Pool = db
-): Promise<MembershipAssignResult> {
+export async function assignMembership(input: AssignMembershipInput, pool: Pool = db): Promise<MembershipAssignResult> {
   if (input.recordId === input.spineId) {
     return { ok: false, reason: MEMBERSHIP_WRITE_REFUSAL.selfMembership };
   }
-  const actor = input.actor?.trim() || MEMBERSHIP_MOVE_CONFIG.unknownActor;
-  const reason = boundedReason(input.reason);
-
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Lock the record's membership row (if any) for the duration: two concurrent assigns of
-    // the same record must serialize, or the two move rows can describe a history that never
-    // happened (both reading the same `from`).
-    const existing = await client.query(
-      `SELECT spine_id::text AS spine_id, project_id::text AS project_id
-         FROM branch_memberships WHERE record_id = $1 FOR UPDATE`,
-      [input.recordId]
-    );
-    const prior = existing.rows[0];
-
-    if (prior && prior.project_id !== input.projectId) {
-      await client.query('ROLLBACK');
-      return {
-        ok: false,
-        reason: MEMBERSHIP_WRITE_REFUSAL.foreignProjectRow,
-        storedProjectId: prior.project_id,
-      };
-    }
-
-    if (prior && prior.spine_id === input.spineId) {
-      // Already exactly where it was asked to be. A no-op is not an event: writing a move row
-      // here would fabricate history, and the table's not_noop CHECK would reject it anyway.
-      await client.query('COMMIT');
-      return { ok: true, outcome: 'unchanged', previousSpineId: prior.spine_id, spineId: input.spineId };
-    }
-
-    if (prior) {
-      // THE MOVE. `created_at` is deliberately absent from this SET list — see the header.
-      // `attached_to_*` is set to the spine itself: an assignment declares direct membership
-      // of the branch ROOT and mints no edge, so there is no tip for it to have attached to.
-      const moved = await client.query(
-        `UPDATE branch_memberships
-            SET spine_id = $2, spine_type = $3,
-                attached_to_id = $2, attached_to_type = $3,
-                source = $4
-          WHERE record_id = $1 AND project_id = $5`,
-        [input.recordId, input.spineId, input.spineType, MEMBERSHIP_SOURCE.assigned, input.projectId]
-      );
-      if (moved.rowCount !== 1) {
-        // The row was there a statement ago under FOR UPDATE, so this is unreachable in
-        // product; failing loudly beats logging a move that did not happen.
-        await client.query('ROLLBACK');
-        throw new Error(
-          `branch_assign: membership UPDATE affected ${moved.rowCount} rows for ${input.recordId}`
-        );
-      }
-      await client.query(
-        `INSERT INTO branch_membership_moves
-           (record_id, project_id, from_spine_id, to_spine_id, actor, reason)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [input.recordId, input.projectId, prior.spine_id, input.spineId, actor, reason]
-      );
-      await client.query('COMMIT');
-      return { ok: true, outcome: 'moved', previousSpineId: prior.spine_id, spineId: input.spineId };
-    }
-
-    // FIRST ASSIGN. `created_at` defaults to NOW() — this record is joining the branch now,
-    // and now IS its write-order position on it.
-    await client.query(
-      `INSERT INTO branch_memberships
-         (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type,
-          source, project_id)
-       VALUES ($1, $2, $3, $4, $3, $4, $5, $6)`,
-      [
-        input.recordId,
-        input.recordType,
-        input.spineId,
-        input.spineType,
-        MEMBERSHIP_SOURCE.assigned,
-        input.projectId,
-      ]
-    );
-    await client.query(
-      `INSERT INTO branch_membership_moves
-         (record_id, project_id, from_spine_id, to_spine_id, actor, reason)
-       VALUES ($1, $2, NULL, $3, $4, $5)`,
-      [input.recordId, input.projectId, input.spineId, actor, reason]
-    );
-    await client.query('COMMIT');
-    return { ok: true, outcome: 'assigned', previousSpineId: null, spineId: input.spineId };
+    const result = await assignMembershipOn(client, input);
+    await client.query(result.ok ? 'COMMIT' : 'ROLLBACK');
+    return result;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* the connection is already unusable */ }
     throw e;
   } finally {
     client.release();
   }
+}
+
+/** The input of assignMembership / assignMembershipOn. */
+export interface AssignMembershipInput {
+  recordId: string; recordType: MemberType; spineId: string; spineType: SpineType;
+  projectId: string; actor?: string; reason?: string;
+}
+
+/**
+ * The assign write on a connection the CALLER has already opened a transaction on (BEGIN and
+ * COMMIT/ROLLBACK are the caller's): the row lock, the membership write and the move-log append.
+ * Writes nothing for a refusal or an `unchanged` outcome.
+ */
+export async function assignMembershipOn(q: Queryable, input: AssignMembershipInput): Promise<MembershipAssignResult> {
+  if (input.recordId === input.spineId) {
+    return { ok: false, reason: MEMBERSHIP_WRITE_REFUSAL.selfMembership };
+  }
+  const actor = input.actor?.trim() || MEMBERSHIP_MOVE_CONFIG.unknownActor;
+  const reason = boundedReason(input.reason);
+
+  // Lock the membership row: concurrent assigns of one record must serialize (same `from`).
+  const prior = await lockMembership(q, input.recordId);
+
+  if (prior && prior.project_id !== input.projectId) {
+    return {
+      ok: false,
+      reason: MEMBERSHIP_WRITE_REFUSAL.foreignProjectRow,
+      storedProjectId: prior.project_id,
+    };
+  }
+
+  if (prior && prior.spine_id === input.spineId) {
+    // Already there: a no-op is not an event (a move row would fabricate history; not_noop CHECK).
+    return { ok: true, outcome: 'unchanged', previousSpineId: prior.spine_id, spineId: input.spineId };
+  }
+
+  if (prior) {
+    // THE MOVE. `created_at` is deliberately absent from this SET list — see the header.
+    // `attached_to_*` is the spine itself: an assignment declares direct membership of the ROOT.
+    const movedRows = await updateMembershipSpine(q, {
+      recordId: input.recordId,
+      projectId: input.projectId,
+      spineId: input.spineId,
+      spineType: input.spineType,
+      source: MEMBERSHIP_SOURCE.assigned,
+    });
+    if (movedRows !== 1) {
+      // Unreachable in product (the row is locked FOR UPDATE); fail loudly rather than log a phantom move.
+      throw new Error(`branch_assign: membership UPDATE affected ${movedRows} rows for ${input.recordId}`);
+    }
+    await appendMembershipMove(q, {
+      recordId: input.recordId,
+      projectId: input.projectId,
+      fromSpineId: prior.spine_id,
+      toSpineId: input.spineId,
+      actor,
+      reason,
+    });
+    return { ok: true, outcome: 'moved', previousSpineId: prior.spine_id, spineId: input.spineId };
+  }
+
+  // FIRST ASSIGN. `created_at` defaults to NOW(): joining now IS its write-order position.
+  await insertDirectMembership(q, {
+    recordId: input.recordId,
+    recordType: input.recordType,
+    spineId: input.spineId,
+    spineType: input.spineType,
+    source: MEMBERSHIP_SOURCE.assigned,
+    projectId: input.projectId,
+  });
+  await appendMembershipMove(q, {
+    recordId: input.recordId,
+    projectId: input.projectId,
+    fromSpineId: null,
+    toSpineId: input.spineId,
+    actor,
+    reason,
+  });
+  return { ok: true, outcome: 'assigned', previousSpineId: null, spineId: input.spineId };
 }
 
 /**
@@ -673,60 +629,56 @@ export async function assignMembership(
  * The DELETE is what makes `to_spine_id IS NULL` the only possible record of the event, and
  * the reason `branch_membership_moves` carries no foreign key back to `branch_memberships`.
  */
-export async function removeMembership(
-  input: { recordId: string; projectId: string; actor?: string; reason?: string },
-  pool: Pool = db
-): Promise<MembershipRemoveResult> {
-  const actor = input.actor?.trim() || MEMBERSHIP_MOVE_CONFIG.unknownActor;
-  const reason = boundedReason(input.reason);
-
+export async function removeMembership(input: RemoveMembershipInput, pool: Pool = db): Promise<MembershipRemoveResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const existing = await client.query(
-      `SELECT spine_id::text AS spine_id, project_id::text AS project_id
-         FROM branch_memberships WHERE record_id = $1 FOR UPDATE`,
-      [input.recordId]
-    );
-    const prior = existing.rows[0];
-
-    if (!prior) {
-      await client.query('COMMIT');
-      return { ok: true, outcome: 'absent', previousSpineId: null };
-    }
-    if (prior.project_id !== input.projectId) {
-      await client.query('ROLLBACK');
-      return {
-        ok: false,
-        reason: MEMBERSHIP_WRITE_REFUSAL.foreignProjectRow,
-        storedProjectId: prior.project_id,
-      };
-    }
-
-    const deleted = await client.query(
-      `DELETE FROM branch_memberships WHERE record_id = $1 AND project_id = $2`,
-      [input.recordId, input.projectId]
-    );
-    if (deleted.rowCount !== 1) {
-      await client.query('ROLLBACK');
-      throw new Error(
-        `branch_unassign: membership DELETE affected ${deleted.rowCount} rows for ${input.recordId}`
-      );
-    }
-    await client.query(
-      `INSERT INTO branch_membership_moves
-         (record_id, project_id, from_spine_id, to_spine_id, actor, reason)
-       VALUES ($1, $2, $3, NULL, $4, $5)`,
-      [input.recordId, input.projectId, prior.spine_id, actor, reason]
-    );
-    await client.query('COMMIT');
-    return { ok: true, outcome: 'unassigned', previousSpineId: prior.spine_id };
+    const result = await removeMembershipOn(client, input);
+    await client.query(result.ok ? 'COMMIT' : 'ROLLBACK');
+    return result;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* the connection is already unusable */ }
     throw e;
   } finally {
     client.release();
   }
+}
+
+/** The input of removeMembership / removeMembershipOn. */
+export interface RemoveMembershipInput { recordId: string; projectId: string; actor?: string; reason?: string }
+
+/**
+ * The remove write on a connection the CALLER has already opened a transaction on: the row
+ * lock, the DELETE and the move-log append. Writes nothing when there is no membership (`absent`)
+ * or the row belongs to another project.
+ */
+export async function removeMembershipOn(q: Queryable, input: RemoveMembershipInput): Promise<MembershipRemoveResult> {
+  const actor = input.actor?.trim() || MEMBERSHIP_MOVE_CONFIG.unknownActor;
+  const reason = boundedReason(input.reason);
+
+  const prior = await lockMembership(q, input.recordId);
+  if (!prior) return { ok: true, outcome: 'absent', previousSpineId: null };
+  if (prior.project_id !== input.projectId) {
+    return {
+      ok: false,
+      reason: MEMBERSHIP_WRITE_REFUSAL.foreignProjectRow,
+      storedProjectId: prior.project_id,
+    };
+  }
+
+  const deletedRows = await deleteMembership(q, input.recordId, input.projectId);
+  if (deletedRows !== 1) {
+    throw new Error(`branch_unassign: membership DELETE affected ${deletedRows} rows for ${input.recordId}`);
+  }
+  await appendMembershipMove(q, {
+    recordId: input.recordId,
+    projectId: input.projectId,
+    fromSpineId: prior.spine_id,
+    toSpineId: null,
+    actor,
+    reason,
+  });
+  return { ok: true, outcome: 'unassigned', previousSpineId: prior.spine_id };
 }
 
 /**
@@ -737,21 +689,13 @@ export async function readMembershipMoves(
   input: { recordId: string; projectId: string; limit?: number },
   pool: Pool = db
 ): Promise<MembershipMove[]> {
-  const r = await pool.query(
-    `SELECT id::text                AS id,
-            record_id::text         AS record_id,
-            from_spine_id::text     AS from_spine_id,
-            to_spine_id::text       AS to_spine_id,
-            actor,
-            moved_at,
-            reason
-       FROM branch_membership_moves
-      WHERE record_id = $1 AND project_id = $2
-      ORDER BY moved_at ASC, id ASC
-      LIMIT $3`,
-    [input.recordId, input.projectId, input.limit ?? MEMBERSHIP_MOVE_CONFIG.movesReadLimit]
+  const rows = await readMembershipMoveRows(
+    pool,
+    input.recordId,
+    input.projectId,
+    input.limit ?? MEMBERSHIP_MOVE_CONFIG.movesReadLimit
   );
-  return r.rows.map((row) => ({
+  return rows.map((row) => ({
     id: row.id,
     recordId: row.record_id,
     fromSpineId: row.from_spine_id ?? null,

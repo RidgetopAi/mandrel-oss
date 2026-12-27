@@ -29,6 +29,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-dw-conn-${STAMP}`;
@@ -50,7 +51,7 @@ let taskM: string; // subtask_of T: a rank-0 membership node NEWER than R
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 const link = (from: string, fromType: string, to: string, toType: string, edgeType: string) =>
   viaTool('link', { from, fromType, to, toType, edgeType });
@@ -61,7 +62,7 @@ describe('recall_thread default walk leashes related_to', () => {
     const projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'dw contract') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     taskT = (await viaTool('task_create', { title: `dw-anchor-${STAMP}`, type: 'feature' })).structuredContent.task.id;
     taskU = (await viaTool('task_create', { title: `dw-U-${STAMP}`, type: 'feature' })).structuredContent.task.id;

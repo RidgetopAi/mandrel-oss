@@ -1,5 +1,4 @@
 import { db as pool } from '../database/connection';
-import { GitService } from './gitService';
 import { logger } from '../config/logger';
 import { scopeParamRef, type ProjectListScope } from './projectListScope';
 import {
@@ -9,6 +8,7 @@ import {
   decisionCountSql,
 } from './sessionCounts';
 import { calculateActivityScore } from './sessionScore';
+import { SessionLoopActivityService, type LoopActivity } from './sessionLoopActivity';
 
 export interface SessionDetail {
   id: string;
@@ -46,6 +46,9 @@ export interface SessionDetail {
   tasks_completed: number;
   tasks_updated: number;
   api_requests: number;
+
+  // Loop-written handoffs/events, newest first
+  loop_activities: LoopActivity[];
 
   // Detailed activity lists
   contexts: SessionContext[];
@@ -280,6 +283,8 @@ export class SessionDetailService {
       
       const commitsResult = await pool.query(commitsQuery, [sessionId]);
       
+      const loopActivities = await SessionLoopActivityService.listForSession(sessionId);
+
       // Calculate git correlation confidence
       const avgConfidence = commitsResult.rows.length > 0 
         ? commitsResult.rows.reduce((sum, commit) => sum + commit.confidence_score, 0) / commitsResult.rows.length
@@ -338,6 +343,7 @@ export class SessionDetailService {
         tasks_completed: tasksResult.rows.filter(t => t.status === 'completed').length,
         api_requests: session.api_requests || 0,
 
+        loop_activities: loopActivities,
         contexts: contextsResult.rows.map(mapContext),
         decisions: decisionsResult.rows.map(mapDecision),
         tasks: tasksResult.rows.map(mapTask),
@@ -484,96 +490,6 @@ export class SessionDetailService {
     }
   }
   
-  /**
-   * Trigger automatic git correlation for a session
-   */
-  static async correlateSessionWithGit(sessionId: string): Promise<{
-    success: boolean;
-    linksCreated: number;
-    linksUpdated: number;
-    confidence: number;
-    message: string;
-  }> {
-    try {
-      logger.info(`🔗 Correlating session ${sessionId.substring(0, 8)}... with git commits`);
-      
-      // Get session details (single consolidated `sessions` table; the legacy
-      // `user_sessions` table no longer exists)
-      const sessionQuery = `
-        SELECT project_id, started_at, ended_at
-        FROM sessions
-        WHERE id = $1
-      `;
-      
-      const sessionResult = await pool.query(sessionQuery, [sessionId]);
-      
-      if (sessionResult.rows.length === 0) {
-        return {
-          success: false,
-          linksCreated: 0,
-          linksUpdated: 0,
-          confidence: 0,
-          message: 'Session not found'
-        };
-      }
-      
-      const session = sessionResult.rows[0];
-      
-      if (!session.project_id) {
-        return {
-          success: false,
-          linksCreated: 0,
-          linksUpdated: 0,
-          confidence: 0,
-          message: 'Session not assigned to a project'
-        };
-      }
-      
-      // Run git correlation using GitService
-      const correlationResult = await GitService.correlateCommitsWithSessions({
-        project_id: session.project_id,
-        since: new Date(session.started_at),
-        confidence_threshold: 0.2 // Lower threshold for individual session correlation
-      });
-      
-      return {
-        success: true,
-        linksCreated: correlationResult.links_created,
-        linksUpdated: correlationResult.links_updated,
-        confidence: correlationResult.high_confidence_links > 0 ? 0.8 : 0.4,
-        message: `Correlation completed: ${correlationResult.links_created} new links, ${correlationResult.links_updated} updated`
-      };
-      
-    } catch (error) {
-      logger.error('Session git correlation error', { error });
-      return {
-        success: false,
-        linksCreated: 0,
-        linksUpdated: 0,
-        confidence: 0,
-        message: error instanceof Error ? error.message : 'Failed to correlate session with git'
-      };
-    }
-  }
-
-  /**
-   * Auto-correlate git commits when session ends
-   */
-  static async autoCorrelateOnSessionEnd(sessionId: string): Promise<void> {
-    try {
-      logger.info(`🔄 Auto-correlating session ${sessionId.substring(0, 8)}... on session end`);
-      
-      // Small delay to ensure all git operations are complete
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      
-      await this.correlateSessionWithGit(sessionId);
-      
-    } catch (error) {
-      logger.error('Auto-correlation on session end failed', { error });
-      // Non-blocking error - log but don't throw
-    }
-  }
-
   /**
    * Get aggregated session statistics by time period
    */

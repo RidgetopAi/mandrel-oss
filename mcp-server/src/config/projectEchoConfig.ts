@@ -21,6 +21,9 @@
  * Mirrors the config-driven pattern in taskConfig.ts / recallConfig.ts / autoThreadConfig.ts.
  */
 
+import { opCallOn } from './opCallForm.js';
+import { getToolSurface, type ToolSurface } from './toolSurfaceConfig.js';
+
 /** Read a boolean env var, falling back to `fallback` on missing/garbage. */
 function envBool(name: string, fallback: boolean): boolean {
   const raw = process.env[name]; // env-read: via-callers
@@ -79,20 +82,25 @@ export function formatWriteEcho(
   projectName: string,
   id8: string,
   defaulted: boolean,
-  boundOriginLabel?: string
+  boundOriginLabel?: string,
+  surface: ToolSurface = getToolSurface()
 ): string {
   // WS1 (D2): plain text — MCP payloads carry no emoji.
   const base = `Project: '${projectName}' (${id8})`;
   if (boundOriginLabel) return `${base} — ${BOUND_PROJECT_HINT} ${boundOriginLabel}`;
-  return defaulted ? `${base} — ${DEFAULT_PROJECT_HINT}` : base;
+  return defaulted ? `${base} — ${defaultProjectHint(surface)}` : base;
 }
 
 /**
  * The extra hint appended when a write lands in a DEFAULT (not-this-session-switched)
  * project. Kept as a named constant so the wording is tunable in one place.
  */
-export const DEFAULT_PROJECT_HINT =
-  'default project (not switched this session); project_switch if this is wrong';
+export function defaultProjectHint(surface: ToolSurface = getToolSurface()): string {
+  return `default project (not switched this session); ${opCallOn(surface, 'project_switch')} if this is wrong`;
+}
+
+/** The legacy-surface rendering (what a flat-op-id caller sees). */
+export const DEFAULT_PROJECT_HINT = defaultProjectHint('legacy');
 
 /**
  * The lead-in for the BOUND rendering; the surface's own label (`x-mandrel-project header`
@@ -122,26 +130,28 @@ export function formatInstructions(
   projectName?: string | null,
   boundOriginLabel?: string
 ): string {
+  // Sent at initialize, before any call exists: the advertised surface is the only one there is.
+  const advertised = getToolSurface();
   if (projectName && projectName.trim() !== '') {
     if (boundOriginLabel) {
       return (
         `Active Mandrel project: ${projectName} (BOUND by ${boundOriginLabel}). ` +
         `Mandrel scopes all writes (tasks, contexts, decisions) to this ACTIVE project. ` +
-        `This connection is bound: project_switch to a different project is REJECTED — ` +
+        `This connection is bound: ${opCallOn(advertised, 'project_switch')} to a different project is REJECTED — ` +
         `change the binding in your client config to work in another project.`
       );
     }
     return (
       `Active Mandrel project: ${projectName}. ` +
       `Mandrel scopes all writes (tasks, contexts, decisions) to this ACTIVE project. ` +
-      `Confirm it's correct before creating tasks/contexts/decisions; use project_switch to change.`
+      `Confirm it's correct before creating tasks/contexts/decisions; use ${opCallOn(advertised, 'project_switch')} to change.`
     );
   }
   return (
     `Mandrel scopes all writes to your ACTIVE project. ` +
-    `On session start, confirm your active project (project_current) and project_switch if a ` +
+    `On session start, confirm your active project (${opCallOn(advertised, 'project_current')}) and ${opCallOn(advertised, 'project_switch')} if a ` +
     `different project was intended, before creating tasks/contexts/decisions ` +
-    `(${BOUND_CLIENT_CAVEAT}).`
+    `(${boundClientCaveat(advertised)}).`
   );
 }
 
@@ -151,5 +161,9 @@ export function formatInstructions(
  * the binding surfaces it names come from projectBindingConfig's own constants at the call
  * site of that config, so the wording here stays deliberately generic.
  */
-export const BOUND_CLIENT_CAVEAT =
-  'if your client declares a project binding, project_switch is rejected — change the binding instead';
+export function boundClientCaveat(surface: ToolSurface = getToolSurface()): string {
+  return `if your client declares a project binding, ${opCallOn(surface, 'project_switch')} is rejected — change the binding instead`;
+}
+
+/** The legacy-surface rendering. */
+export const BOUND_CLIENT_CAVEAT = boundClientCaveat('legacy');

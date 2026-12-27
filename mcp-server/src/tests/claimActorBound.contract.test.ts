@@ -36,10 +36,13 @@ vi.mock('../services/embedding.js', async () => {
 });
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
 import { cap } from '../config/fieldLimits.js';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry.js';
+
+const AGENT_ID = `${ACTOR_PREFIX_RULES[0].prefix}lane-echo`;
 
 const STAMP = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
 const PROJ_NAME = `claim-bound-P-${STAMP}`;
@@ -130,10 +133,10 @@ describe('claim_actor column bound (typed refusal before the statement — an ea
 
   test('(3) control: a normal actor claims fine (the guard does not over-block)', async () => {
     const taskId = await newTask('normal actor');
-    const resp = await claimAs('builder-e912f00d', taskId);
+    const resp = await claimAs(AGENT_ID, taskId);
     expect(resp.isError).not.toBe(true);
-    expect(responseText(resp)).toContain('builder-e912f00d');
+    expect(responseText(resp)).toContain(AGENT_ID);
     const row = await db.query(`SELECT claim_actor FROM tasks WHERE id = $1`, [taskId]);
-    expect(row.rows[0].claim_actor).toBe('builder-e912f00d');
+    expect(row.rows[0].claim_actor).toBe(AGENT_ID);
   });
 });

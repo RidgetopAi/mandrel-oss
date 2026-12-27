@@ -5,7 +5,7 @@
  * THE GAP THIS CLOSES
  * =============================================================================
  * On the mcp-server side, "every op declares what it does to persistent state" is
- * COMPILER-enforced: `effect` is a required field on OpRegistryEntry, so a new op that does
+ * COMPILER-enforced: every op is classified in the contracts effect table (and `effect` is required on OpRegistryEntry), so a new op that does
  * not classify itself fails to compile (TS2741). The Command backend had no equivalent. Its
  * writes reach the MCP server through exactly one seam — `McpService.callTool(...)` — and a
  * fourth write site could be added tomorrow with no project scope, exactly like the three
@@ -37,7 +37,7 @@
  * For every `callTool` invocation:
  *   1. the tool name must be a STRING LITERAL — a dynamically-named call cannot be
  *      classified, so it is RED until someone makes it classifiable or annotates it;
- *   2. if the tool is in WRITE_TOOLS (pinned literally below), the ONLY ways to pass are
+ *   2. if the tool is in WRITE_TOOLS (derived from OP_EFFECTS above), the ONLY ways to pass are
  *      `requireWriteProjectId` in the same enclosing function, or a co-located
  *      `self-scoped` annotation. An annotation can NOT downgrade it to `read` — that is the
  *      laundering move, and it is rejected explicitly;
@@ -58,24 +58,23 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import * as ts from 'typescript';
+import { OP_EFFECTS } from '@mandrel/contracts';
 
 const SRC_ROOT = join(__dirname, '..');
 
 /**
- * Tools that PERSIST on the mcp-server side. Stated literally here on purpose: a guard that
- * READS the product's list widens in lockstep with it (a past incident #7). Mirrors the
- * `effect: 'write'` / `'scope-switch'` rows of mcp-server/src/config/opRegistry.ts as of
- * 2026-07-28; the mcp-server's own contract test pins that side independently.
+ * Tools that PERSIST on the mcp-server side: every op in the contracts op effect table
+ * (OP_EFFECTS) whose effect is not 'read' — writes and scope-switches alike. DERIVED, not
+ * restated: the previous literal copy of this list drifted (it missed nine ops, among them
+ * decision_answer, so a decision_answer call with its scope guard removed and a `read`
+ * annotation added passed this guard). The mcp-server's own contract test pins the table's
+ * values independently, so a reclassification is still a deliberate two-file diff.
  */
-const WRITE_TOOLS = new Set([
-  'session_start', 'session_end', 'session_pin',
-  'context_store', 'context_update', 'context_delete', 'context_restore',
-  'project_create', 'project_update', 'project_delete', 'project_switch',
-  'decision_record', 'decision_update', 'decision_delete', 'decision_restore',
-  'task_create', 'task_update', 'task_bulk_update', 'task_delete', 'task_restore',
-  'cancel_task', 'task_claim', 'task_renew', 'task_release',
-  'link', 'unlink', 'thread_set', 'thread_clear',
-]);
+const WRITE_TOOLS: ReadonlySet<string> = new Set(
+  Object.entries(OP_EFFECTS)
+    .filter(([, effect]) => effect !== 'read')
+    .map(([op]) => op),
+);
 
 const ANNOTATION = /mcp-write-scope:\s*(read|self-scoped|exempt)\s*(?:—|--|-)\s*(\S.*)$/m;
 const SCOPE_HELPER = 'requireWriteProjectId';
@@ -240,35 +239,6 @@ describe('every backend→MCP callTool site declares its write scope (deny-by-de
     expect(
       violations.map((v) => `${v.file}:${v.line} [${v.tool}] ${v.why}`)
     ).toEqual([]);
-  });
-});
-
-/**
- * THE PREMISE BEHIND THE `exempt` ANNOTATIONS IN controllers/naming.ts.
- *
- * Seven callTool sites there are excused on the grounds that the naming_* surface does not
- * exist on the MCP server, so those calls persist nothing. That is a claim about ANOTHER
- * package, and a comment cannot hold it: if the surface is ever restored, `naming_register`
- * becomes a real write and seven `exempt` comments silently bless it. So the premise is
- * TESTED. This is a text search, and it is honest about being one — it guards a premise
- * ("no such opId is declared"), not a behaviour.
- */
-describe('the naming_* exemption premise', () => {
-  const REGISTRY = join(
-    SRC_ROOT, '..', '..', '..', 'mcp-server', 'src', 'config', 'opRegistry.ts'
-  );
-
-  it('the mcp-server registry file is actually readable (a missing file must not pass)', () => {
-    // Without this, a moved/renamed registry would make the assertion below vacuously true.
-    const text = readFileSync(REGISTRY, 'utf8');
-    expect(text).toContain('export const OP_REGISTRY');
-    expect(text).toContain("opId: 'context_store'"); // a control: the reader really sees opIds
-  });
-
-  it('declares NO naming_* op — the premise the exempt annotations rest on', () => {
-    const text = readFileSync(REGISTRY, 'utf8');
-    const found = [...text.matchAll(/opId: '(naming_[a-z_]+)'/g)].map((m) => m[1]);
-    expect(found).toEqual([]);
   });
 });
 

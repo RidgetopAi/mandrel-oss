@@ -3,7 +3,7 @@
  *
  * THE ARRANGEMENT THIS GUARDS: the creation-reason vocabulary exists in TWO
  * places by necessity — as a TypeScript constant (`SESSION_CREATION_REASONS`, which the
- * product reads) and as a Postgres CHECK constraint (migration 068, which is the fail-closed
+ * product reads) and as a Postgres CHECK constraint (a baseline constraint, which is the fail-closed
  * gate that stops an out-of-vocabulary value ever reaching a row). Two copies that agree
  * today. **You can weaken one without the other noticing.** That is not a bug in either copy;
  * it is a bug in the arrangement, and it is what this file removes.
@@ -13,7 +13,7 @@
  *      of what the migration ought to have produced. When the consumer is an interpreter, the
  *      test must BE the interpreter (second rule) — so we ask Postgres what it
  *      actually enforces.
- *   2. The migration FILE is parsed too, so a hand-edit to a live DB cannot mask a migration
+ *   2. The baseline FILE is parsed too, so a hand-edit to a live DB cannot mask a baseline
  *      that no longer ships the constraint.
  *   3. The TS side is IMPORTED from the product. There is no second list here.
  *   4. FAIL-CLOSED: if the constraint cannot be found, or its vocabulary cannot be parsed, the
@@ -32,7 +32,7 @@ import { fileURLToPath } from 'url';
 import { randomUUID } from 'crypto';
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutorInProject } from './helpers/routeExecutorInProject.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import {
@@ -40,8 +40,11 @@ import {
   isSessionCreationReason,
 } from '../config/sessionIdentityConfig.js';
 
+// The fixture project is each call's current project (see routeExecutorInProject).
+const routeExecutor = routeExecutorInProject(() => projectId);
+
 const here = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION = path.join(here, '..', '..', 'database', 'migrations', '068_add_session_creation_reason.sql');
+const MIGRATION = path.join(here, '..', '..', 'database', 'migrations', '000_baseline_through_132.sql');
 const CONSTRAINT = 'sessions_creation_reason_check';
 
 const STAMP = Date.now();
@@ -116,14 +119,14 @@ describe('creation-reason vocabulary — the TS constant and the DB CHECK cannot
     expect(dbVocabulary).toEqual([...SESSION_CREATION_REASONS].sort());
   });
 
-  test('the committed MIGRATION FILE ships that same vocabulary', () => {
+  test('the committed BASELINE FILE ships that same vocabulary', () => {
     const sql = readFileSync(MIGRATION, 'utf8');
-    // Isolate the ADD CONSTRAINT statement so the doc comment above it (which names the values
+    // Isolate the CONSTRAINT clause so the doc comment above it (which names the values
     // in prose) cannot satisfy this check. A text search must never stand in for the artifact.
-    const stmt = sql.match(/ADD CONSTRAINT\s+sessions_creation_reason_check[\s\S]*?;/i)?.[0];
-    expect(stmt, `no ADD CONSTRAINT ${CONSTRAINT} statement found in ${MIGRATION}`).toBeTruthy();
+    const stmt = sql.match(/CONSTRAINT\s+sessions_creation_reason_check\s+CHECK[^\n]*/i)?.[0];
+    expect(stmt, `no CONSTRAINT ${CONSTRAINT} clause found in ${MIGRATION}`).toBeTruthy();
 
-    const fileVocabulary = parseCheckVocabulary(stmt as string, 'the migration file');
+    const fileVocabulary = parseCheckVocabulary(stmt as string, 'the baseline file');
     expect(fileVocabulary).toEqual([...SESSION_CREATION_REASONS].sort());
   });
 

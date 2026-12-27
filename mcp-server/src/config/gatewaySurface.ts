@@ -28,6 +28,8 @@ import {
   FLAT_LAZY_DESCRIPTIONS,
   WRITE_ACTIONS,
   IDENTIFIER_PARAMS,
+  LAZY_PAGING_PARAMS,
+  LAZY_PAGING_ACTIONS,
 } from './gatewayConfig.js';
 import { actionsForGateway, resolveGatewayAction } from './gatewayResolver.js';
 import { getLazyCoreEnumMax, type ToolListMode } from './toolSurfaceConfig.js';
@@ -127,6 +129,21 @@ function liftCoreParams(gateway: string): Record<string, LiftedCoreProp> {
 }
 
 /**
+ * The paging params (LAZY_PAGING_PARAMS) a gateway's list/search actions (LAZY_PAGING_ACTIONS)
+ * accept, derived from each op's own zod-derived schema so the envelope cannot drift from it.
+ */
+function pagingParams(gateway: string): string[] {
+  const found = new Set<string>();
+  for (const action of actionsForGateway(gateway)) {
+    if (!LAZY_PAGING_ACTIONS.has(action)) continue;
+    const res = resolveGatewayAction(gateway, action)!;
+    const props = (buildInputSchema(res.opId as any, {}).properties ?? {}) as Record<string, unknown>;
+    for (const name of LAZY_PAGING_PARAMS) if (name in props) found.add(name);
+  }
+  return LAZY_PAGING_PARAMS.filter((n) => found.has(n));
+}
+
+/**
  * The lazy envelope for one gateway: the action-enum discriminator PLUS lazy+core required-param
  * hints for the gateway's un-guessable write actions (liftCoreParams). Optional/guessable params
  * stay lazy — the full per-action contract is one `discover.explain` call away (plan §1.2/§11).
@@ -145,6 +162,10 @@ function lazyGatewayTool(gateway: string): ToolDefinition {
       ...schema,
       description: `REQUIRED for ${actions.map((a) => `action:${a}`).join(', ')}.`,
     };
+  }
+  // Paging params are published by NAME with an empty schema (a typed schema busts the token ceiling).
+  for (const name of pagingParams(gateway)) {
+    if (!(name in properties)) properties[name] = {};
   }
   return {
     name: gateway,

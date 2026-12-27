@@ -56,8 +56,16 @@
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
+import {
+  countOrphans as countOrphansRepo,
+  findOrphans,
+  fetchRepairRows,
+  countRepairable,
+  readContextEmbeddingText,
+  type RepairRow,
+} from '../repos/graphBackfillRepo.js';
+import { mergeLinkMetadata, linkExists, deleteLinkById, repointLink } from '../repos/linksRepo.js';
 import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
-import { degenerateEmbeddingSql } from './embedding/degenerate.js';
 import { inferAndMintRelatedTo, inferenceCandidateSql, INFERENCE_EDGE_TYPE } from './threadInference.js';
 import { CREATED_BY as GUESSED_CREATED_BY } from './orphanBackfill.js';
 import { runTaskEdgeBackfill, type BackfillSummary as DeclaredSummary } from './taskEdgeBackfill.js';
@@ -145,62 +153,11 @@ export interface GraphBackfillSummary {
   durationMs: number;
 }
 
-// ── The orphan definition, in ONE place ────────────────────────────────────────────────
-
-/**
- * THE orphan predicate, as a SQL fragment over an aliased `contexts c`. Every count and every
- * enumeration in this file is built from this one string, so the number the report prints and
- * the set the job processes cannot disagree — the "before/after with their query" acceptance
- * criterion is measuring the same population the work ran over, by construction.
- *
- * It is the same predicate orphanBackfill.findOrphanIds uses: an active context with no row in
- * `links` referencing it on EITHER endpoint.
- */
-export const ORPHAN_PREDICATE_SQL =
-  `c.archived_at IS NULL
-     AND NOT EXISTS (
-           SELECT 1 FROM links l WHERE l.from_id = c.id OR l.to_id = c.id
-         )`;
-
-/**
- * The full, pasteable global orphan-count query — exported so the report and the proof match.
- *
- * SOFT-DELETE-VIA: ORPHAN_PREDICATE_SQL — the archived_at IS NULL filter is the first line of
- * that shared predicate, which exists precisely so the count, the enumeration and the report
- * cannot describe different populations. This query is FILTERED, not exempt.
- */
-export const ORPHAN_COUNT_SQL =
-  `SELECT count(*)::int AS orphans FROM contexts c WHERE ${ORPHAN_PREDICATE_SQL}`;
+// ── The orphan definition lives in repos/graphBackfillRepo (ORPHAN_PREDICATE_SQL / ORPHAN_COUNT_SQL) ──
 
 /** Global orphan count across every project. */
 export async function countOrphans(pool: Pool = db): Promise<number> {
-  const r = await pool.query(ORPHAN_COUNT_SQL);
-  return r.rows[0].orphans as number;
-}
-
-/**
- * Enumerate orphans across ALL projects, oldest first, optionally capped.
- *
- * ACROSS ALL PROJECTS IS THE POINT. The pre-existing orphan backfill is scoped to ONE project
- * via a required `--project` flag, so running it as a scheduled job would mean an operator
- * remembering to pass each of the 103 project names — which is the same "command nobody runs"
- * shape one level down. A scheduled job takes no arguments.
- */
-async function findOrphans(
-  pool: Pool,
-  limit: number
-): Promise<Array<{ id: string; projectId: string | null }>> {
-  const cap = limit > 0 ? ` LIMIT ${Number(limit)}` : '';
-  const r = await pool.query(
-    `SELECT c.id::text AS id, c.project_id::text AS project_id
-       FROM contexts c
-      WHERE ${ORPHAN_PREDICATE_SQL}
-      ORDER BY c.created_at ASC, c.id ASC${cap}`
-  );
-  return r.rows.map((row: { id: string; project_id: string | null }) => ({
-    id: row.id,
-    projectId: row.project_id,
-  }));
+  return countOrphansRepo(pool);
 }
 
 // ── LEG 1: GUESSED ─────────────────────────────────────────────────────────────────────
@@ -297,149 +254,6 @@ export async function runGuessedLeg(
 
 // ── LEG 3: REPAIR ──────────────────────────────────────────────────────────────────────
 
-/** One repairable edge plus the measurement of its own target. */
-interface RepairRow {
-  id: string;
-  fromId: string;
-  toId: string;
-  projectId: string | null;
-  metadata: Record<string, unknown> | null;
-  /** Current cosine from → to. null when either side has no usable vector. */
-  currentSimilarity: number | null;
-}
-
-/**
- * THE REPAIR POPULATION, AS ONE SQL FRAGMENT — the fix for the starvation defect
- * (Reviewer REJECT round 1, T1-1).
- *
- * ── WHAT WENT WRONG ──────────────────────────────────────────────────────────────────
- * The population used to be "every guessed-family edge", and the per-run cap took the first
- * N of it by `created_at`. That works for the GUESSED leg because a rescued orphan stops
- * satisfying the orphan predicate — the population itself shrinks. The repair population did
- * not shrink, so the cap was never a batching window; it was a permanent ceiling on the same
- * frozen N rows. Measured on the prod snapshot, three consecutive capped `--apply` runs:
- *
- *     RUN 1  examined 2000, unchanged 2000, remaining 6739
- *     RUN 2  examined 2000, unchanged 2000, remaining 6739
- *     RUN 3  examined 2000, unchanged 2000, remaining 6739
- *
- * 6,739 of 8,739 repairable edges — 77% — could never be examined by any number of scheduled
- * runs, while the report cheerfully printed "left for next run: 6739" about a next run that
- * could not come. That is the SAME lie `countRepairable` was fixed for one layer up; fixing
- * the count left the starvation that produces it.
- *
- * ── THE FIX ──────────────────────────────────────────────────────────────────────────
- * Make the population "edges that STILL NEED repair", so doing the work removes the row from
- * it exactly as rescuing an orphan does. Successive capped runs then strictly reduce the
- * remaining count to zero, and a converged run examines nothing.
- *
- * ── WHY THIS LIVES IN SQL AND NOT IN TYPESCRIPT ──────────────────────────────────────
- * There used to be an `isHonestlyLabeled()` helper in this file deciding, per row, whether an
- * edge needed re-labelling. Expressing the population in SQL *and* keeping that helper would
- * be two copies of one rule, free to drift — the failure a past incident and C5 name, and the one
- * that makes a filtered-out row and a skipped row disagree. So the helper is DELETED and the
- * rule lives here only; the query returns `needs_relabel` and the loop reads that boolean
- * back, the same way provenanceMeter reads `provenance_class` back from the 079 view rather
- * than re-spelling the classification.
- *
- * ── THE THREE STATES (C1) ────────────────────────────────────────────────────────────
- * `current_similarity` is NULL when either endpoint has no vector or a degenerate (zero-norm)
- * one. An edge we CANNOT MEASURE is not an edge we have judged. Such a row is not silently
- * dropped (it would be re-fetched forever, starving the cap all over again) and not treated
- * as a bad edge either — it is marked `repairUnmeasurable` and leaves the population until
- * the re-embed self-heal worker gives it a usable vector, at which point it re-qualifies.
- */
-const REPAIR_POPULATION_SQL = (col: string): string => `
-  FROM links l
-  JOIN contexts cf ON cf.id = l.from_id
-  JOIN contexts ct ON ct.id = l.to_id
- WHERE l.edge_type = $1
-   AND l.created_by = ANY($2)
-   -- SOFT-DELETE, HONOURED ON BOTH ENDPOINTS — and it must be, because the OTHER leg of
-   -- this same job already does. ORPHAN_PREDICATE_SQL carries \`c.archived_at IS NULL\`, so
-   -- without this line one leg of one job respected a user's deletion and the other
-   -- re-labeled and re-pointed edges into records the user had deleted.
-   --
-   -- MEASURED at 67e6f00 on the prod snapshot: 19 archived contexts, and ZERO edges in this
-   -- population touching one. That zero is the reason to fix it now rather than a reason not
-   -- to: the defect is currently unexercised, so nothing would have surfaced it, and the
-   -- archived population only grows. A guard written against today's corpus would pass
-   -- whether or not this line exists — which is why the contract test CONSTRUCTS an archived
-   -- endpoint instead of looking for one.
-   AND cf.archived_at IS NULL
-   AND ct.archived_at IS NULL
-   AND CASE
-         -- UNMEASURABLE: in the population only until we have recorded that we looked.
-         WHEN cf.${col} IS NULL OR ct.${col} IS NULL
-           OR ${degenerateEmbeddingSql(`cf.${col}`)} OR ${degenerateEmbeddingSql(`ct.${col}`)}
-           THEN l.metadata->>'repairUnmeasurable' IS NULL
-         -- MEASURABLE: in the population until the edge carries an honest label whose
-         -- recorded similarity matches what it actually measures now. The epsilon (not
-         -- equality) is deliberate: the value round-trips through jsonb as a double, and an
-         -- exactness test would re-qualify the same rows on every run forever.
-         ELSE NOT (
-                l.metadata->>'provenance' IN ('${EDGE_PROVENANCE.guess}', '${EDGE_PROVENANCE.backfill}')
-            AND l.metadata->>'method' IS NOT NULL
-            AND l.metadata->>'similarity' IS NOT NULL
-            AND abs((l.metadata->>'similarity')::numeric
-                    - (1 - (cf.${col} <=> ct.${col}))::numeric) < 1e-6
-              )
-       END`;
-
-/**
- * Fetch the next batch of edges that still need repair, together with the CURRENT cosine
- * between their endpoints. Shares {@link REPAIR_POPULATION_SQL} with {@link countRepairable}
- * so the batch and the number reported about it cannot describe different sets.
- */
-async function fetchRepairRows(pool: Pool, limit: number): Promise<RepairRow[]> {
-  const col = activeEmbeddingColumn();
-  const cap = limit > 0 ? ` LIMIT ${Number(limit)}` : '';
-  const r = await pool.query(
-    `SELECT l.id::text            AS id,
-            l.from_id::text       AS from_id,
-            l.to_id::text         AS to_id,
-            l.project_id::text    AS project_id,
-            l.metadata            AS metadata,
-            CASE
-              WHEN cf.${col} IS NULL OR ct.${col} IS NULL THEN NULL
-              WHEN ${degenerateEmbeddingSql(`cf.${col}`)} OR ${degenerateEmbeddingSql(`ct.${col}`)} THEN NULL
-              ELSE 1 - (cf.${col} <=> ct.${col})
-            END AS current_similarity
-       ${REPAIR_POPULATION_SQL(col)}
-      ORDER BY l.created_at ASC, l.id ASC${cap}`,
-    [INFERENCE_EDGE_TYPE, REPAIRABLE_CREATED_BY]
-  );
-  return r.rows.map((row: Record<string, unknown>) => ({
-    id: row.id as string,
-    fromId: row.from_id as string,
-    toId: row.to_id as string,
-    projectId: (row.project_id as string | null) ?? null,
-    metadata: (row.metadata as Record<string, unknown> | null) ?? null,
-    currentSimilarity:
-      row.current_similarity === null || row.current_similarity === undefined
-        ? null
-        : Number(row.current_similarity),
-  }));
-}
-
-/**
- * How many edges STILL NEED repair — the denominator behind `remainingUnprocessed`, and the
- * number whose strict decrease across runs is the proof that the cap batches rather than
- * starves. Built from the SAME fragment the batch is, so a count that says "come back for
- * these" is now a claim about rows a next run will genuinely take.
- */
-// SOFT-DELETE-VIA: REPAIR_POPULATION_SQL — the archived_at IS NULL predicate on BOTH
-// endpoints is carried by that shared fragment, which is deliberately the ONE spelling of
-// this population so the count and the batch cannot diverge. This query is FILTERED, not
-// exempt; the sweep simply cannot see through the interpolation to say so.
-async function countRepairable(pool: Pool): Promise<number> {
-  const r = await pool.query(
-    `SELECT count(*)::int AS n ${REPAIR_POPULATION_SQL(activeEmbeddingColumn())}`,
-    [INFERENCE_EDGE_TYPE, REPAIRABLE_CREATED_BY]
-  );
-  return r.rows[0].n as number;
-}
-
 /**
  * The repair leg: make historical guesses honest.
  *
@@ -478,8 +292,8 @@ export async function runRepairLeg(
   },
   pool: Pool = db
 ): Promise<RepairLegSummary> {
-  const total = await countRepairable(pool);
-  const rows = await fetchRepairRows(pool, opts.maxRepairs);
+  const total = await countRepairable(pool, activeEmbeddingColumn(), INFERENCE_EDGE_TYPE, REPAIRABLE_CREATED_BY);
+  const rows = await fetchRepairRows(pool, activeEmbeddingColumn(), opts.maxRepairs, INFERENCE_EDGE_TYPE, REPAIRABLE_CREATED_BY);
 
   let relabeled = 0;
   let repointed = 0;
@@ -499,18 +313,10 @@ export async function runRepairLeg(
       // this defers the edge, it does not abandon it.
       notComparable++;
       if (!opts.dryRun) {
-        await pool.query(
-          `UPDATE links
-              SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
-            WHERE id = $1`,
-          [
-            row.id,
-            JSON.stringify({
-              repairUnmeasurable: true,
-              repairCheckedAt: new Date().toISOString(),
-            }),
-          ]
-        );
+        await mergeLinkMetadata(pool, row.id, {
+          repairUnmeasurable: true,
+          repairCheckedAt: new Date().toISOString(),
+        });
       }
       continue;
     }
@@ -537,21 +343,13 @@ export async function runRepairLeg(
     {
       relabeled++;
       if (!opts.dryRun) {
-        await pool.query(
-          `UPDATE links
-              SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
-            WHERE id = $1`,
-          [
-            row.id,
-            JSON.stringify({
-              provenance: EDGE_PROVENANCE.guess,
-              method: GUESS_METHOD,
-              similarity: measured,
-              repairedBy: 'graph-backfill:repair',
-              repairedAt: new Date().toISOString(),
-            }),
-          ]
-        );
+        await mergeLinkMetadata(pool, row.id, {
+          provenance: EDGE_PROVENANCE.guess,
+          method: GUESS_METHOD,
+          similarity: measured,
+          repairedBy: 'graph-backfill:repair',
+          repairedAt: new Date().toISOString(),
+        });
       }
       continue;
     }
@@ -579,10 +377,7 @@ async function findBetterNeighbour(
   margin: number
 ): Promise<{ id: string; similarity: number } | null> {
   const col = activeEmbeddingColumn();
-  const src = await pool.query(`SELECT ${col}::text AS embedding FROM contexts WHERE id = $1`, [
-    row.fromId,
-  ]);
-  const embedding: string | null = src.rows[0]?.embedding ?? null;
+  const embedding: string | null = await readContextEmbeddingText(pool, col, row.fromId);
   if (!embedding) return null;
 
   // Ask for a few candidates, not one: the current target is usually still the nearest row,
@@ -617,32 +412,23 @@ async function repointEdge(
   row: RepairRow,
   better: { id: string; similarity: number }
 ): Promise<void> {
-  const clash = await pool.query(
-    `SELECT 1 FROM links WHERE from_id = $1 AND to_id = $2 AND edge_type = $3`,
-    [row.fromId, better.id, INFERENCE_EDGE_TYPE]
-  );
-  if (clash.rows.length > 0) {
-    await pool.query(`DELETE FROM links WHERE id = $1`, [row.id]);
+  const clash = await linkExists(pool, {
+    fromId: row.fromId,
+    toId: better.id,
+    edgeType: INFERENCE_EDGE_TYPE,
+  });
+  if (clash) {
+    await deleteLinkById(pool, row.id);
     return;
   }
-  await pool.query(
-    `UPDATE links
-        SET to_id = $2,
-            metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb
-      WHERE id = $1`,
-    [
-      row.id,
-      better.id,
-      JSON.stringify({
-        provenance: EDGE_PROVENANCE.guess,
-        method: GUESS_METHOD,
-        similarity: better.similarity,
-        repairedBy: 'graph-backfill:repair',
-        repairedAt: new Date().toISOString(),
-        repointedFrom: row.toId,
-      }),
-    ]
-  );
+  await repointLink(pool, row.id, better.id, {
+    provenance: EDGE_PROVENANCE.guess,
+    method: GUESS_METHOD,
+    similarity: better.similarity,
+    repairedBy: 'graph-backfill:repair',
+    repairedAt: new Date().toISOString(),
+    repointedFrom: row.toId,
+  });
 }
 
 // ── The job ────────────────────────────────────────────────────────────────────────────

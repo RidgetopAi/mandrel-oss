@@ -10,14 +10,13 @@ import {
   isFullUuid,
 } from '../utils/idResolver.js';
 import {
-  mintEdge,
-  unlinkEdge,
   getLinks,
   InvalidEdgeError,
   type ConnectedEdge,
 } from '../services/links.js';
 import { edgeTypeSpec, type EdgeNodeType, type EdgeType } from '../config/edgeTypes.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { writeLink, writeUnlink } from '../services/linkEdgeUow.js';
 
 /**
  * Typed-Edge Graph Routes (Mandrel Core Redesign T2a).
@@ -30,15 +29,11 @@ import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
  */
 class LinksRoutes {
   private async resolveProjectId(
-    argsProjectId: string | undefined,
-    context?: RouteContext
-  ): Promise<string | undefined> {
+    argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
 
@@ -76,7 +71,7 @@ class LinksRoutes {
    */
   async handleLink(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       const from = await this.resolveEndpoint(args.from, args.fromType, 'link', projectId);
       if ('error' in from) return from.error;
@@ -85,20 +80,27 @@ class LinksRoutes {
 
       let result;
       try {
-        result = await mintEdge({
-          fromId: from.id,
-          fromType: args.fromType,
-          toId: to.id,
-          toType: args.toType,
-          edgeType: args.edgeType,
-          projectId: projectId ?? null,
-          createdBy: 'link',
-          // SK4 (b): the `link` tool requires no metadata, so before this line a bare
-          // `link(from,to,'supersedes')` wrote created_by='link', metadata='{}' — a fully
-          // unlabelled edge that migration 079 nevertheless counted as DECLARED. The via is
-          // supplied here, by the route, and is not caller-overridable.
-          via: EDGE_MINT_VIA.linkTool,
-          metadata: args.metadata,
+        // A decision -> decision `supersedes` is a supersession: the pointer, status and date
+        // on the replaced decision and the edge are written in one transaction with the event.
+        // A refusal (backwards in time) comes back as `result.refused`; nothing was written.
+        result = await writeLink(context?.call, {
+          supersession:
+            args.edgeType === 'supersedes' && args.fromType === 'decision' && args.toType === 'decision',
+          mint: {
+            fromId: from.id,
+            fromType: args.fromType,
+            toId: to.id,
+            toType: args.toType,
+            edgeType: args.edgeType,
+            projectId: projectId ?? null,
+            createdBy: 'link',
+            // SK4 (b): the `link` tool requires no metadata, so before this line a bare
+            // `link(from,to,'supersedes')` wrote created_by='link', metadata='{}' — a fully
+            // unlabelled edge that migration 079 nevertheless counted as DECLARED. The via is
+            // supplied here, by the route, and is not caller-overridable.
+            via: EDGE_MINT_VIA.linkTool,
+            metadata: args.metadata,
+          },
         });
       } catch (e) {
         if (e instanceof InvalidEdgeError) {
@@ -173,7 +175,7 @@ class LinksRoutes {
    */
   async handleUnlink(args: any, context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       // We don't know the endpoint types here (unlink takes only ids + edge_type), so
       // resolve each id against ANY entity table by trying each. A short id is resolved
@@ -186,7 +188,12 @@ class LinksRoutes {
 
       let result;
       try {
-        result = await unlinkEdge({ fromId: fromId.id, toId: toId.id, edgeType: args.edgeType });
+        result = await writeUnlink(context?.call, {
+          fromId: fromId.id,
+          toId: toId.id,
+          edgeType: args.edgeType,
+          projectId: projectId ?? null,
+        });
       } catch (e) {
         if (e instanceof InvalidEdgeError) {
           return {
@@ -273,9 +280,9 @@ class LinksRoutes {
    * record's id/type/title. The READ primitive for T2b trust + T3 recall_thread; the
    * consumer needs zero raw SQL. Accepts id8 (resolved project-scoped).
    */
-  async handleGetLinks(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleGetLinks(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
 
       // The id can be any entity; resolve it like unlink (try each entity type).
       const resolved = await this.resolveAnyEndpoint(args.id, projectId);

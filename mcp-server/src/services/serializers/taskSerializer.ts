@@ -9,7 +9,7 @@
  * the key — a projection that never selected the column and a column holding NULL are
  * different facts ("nobody measured" vs "nothing recorded") and are not collapsed here.
  */
-import type { Task } from '../../handlers/tasks.js';
+import type { Task } from '../../types/task.js';
 import { recordUrl } from '../../config/commandUrlConfig.js';
 import { BRANCH_TAG_PREFIX } from '../../config/membershipSourceConfig.js';
 import { markSerialized, toIso } from './recordSerializer.js';

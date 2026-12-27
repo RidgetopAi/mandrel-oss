@@ -6,6 +6,7 @@
  * outcomeNotes, lessonsLearned).
  */
 import React from 'react';
+import type { DecisionStatus, OutcomeStatus } from '@mandrel/contracts';
 import { Drawer, Form, Field, Select, Textarea, Button, Alert } from '../../components/ui';
 import { useUpdateDecision } from './hooks';
 import type { Decision } from '../../types/decision';
@@ -23,20 +24,45 @@ export interface DecisionEditDrawerProps {
   pageProjectId: string | undefined;
 }
 
-const STATUS_OPTIONS = [
-  { value: 'active', label: 'Active' },
-  { value: 'under_review', label: 'Under review' },
-  { value: 'superseded', label: 'Superseded' },
-  { value: 'deprecated', label: 'Deprecated' },
-];
+// Record literals, so a status added to (or missing from) @mandrel/contracts is a compile
+// error here. Each picker lists its options in the record's key order.
+const STATUS_LABELS: Record<DecisionStatus, string> = {
+  active: 'Active',
+  under_review: 'Under review',
+  superseded: 'Superseded',
+  deprecated: 'Deprecated',
+};
 
-const OUTCOME_OPTIONS = [
-  { value: 'unknown', label: 'Unknown' },
-  { value: 'too_early', label: 'Too early' },
-  { value: 'successful', label: 'Successful' },
-  { value: 'mixed', label: 'Mixed' },
-  { value: 'failed', label: 'Failed' },
-];
+const OUTCOME_LABELS: Record<OutcomeStatus, string> = {
+  unknown: 'Unknown',
+  too_early: 'Too early',
+  successful: 'Successful',
+  mixed: 'Mixed',
+  failed: 'Failed',
+};
+
+const optionsOf = <K extends string>(labels: Record<K, string>) =>
+  (Object.keys(labels) as K[]).map((value) => ({ value, label: labels[value] }));
+
+const STATUS_OPTIONS = optionsOf(STATUS_LABELS);
+const OUTCOME_OPTIONS = optionsOf(OUTCOME_LABELS);
+
+/**
+ * The Status choices a decision is offered. 'Superseded' is a destination only the tool
+ * can reach with a named replacement, and this drawer has no field to name one — so it is
+ * offered only to a decision that is already superseded (by status or by a non-empty
+ * `supersededBy` pointer), whose current status must stay selectable because submit
+ * sends it on every save. Every other decision gets the remaining options in order.
+ */
+export const statusOptionsFor = (
+  decision: Pick<Decision, 'status' | 'supersededBy'> | null | undefined,
+) => {
+  const alreadySuperseded =
+    decision?.status === 'superseded' || Boolean(decision?.supersededBy);
+  return alreadySuperseded
+    ? STATUS_OPTIONS
+    : STATUS_OPTIONS.filter((o) => o.value !== 'superseded');
+};
 
 export const DecisionEditDrawer: React.FC<DecisionEditDrawerProps> = ({
   decision,
@@ -129,7 +155,7 @@ export const DecisionEditDrawer: React.FC<DecisionEditDrawerProps> = ({
           </Alert>
         )}
         <Field label="Status">
-          <Select options={STATUS_OPTIONS} value={status} onChange={setStatus} aria-label="Status" />
+          <Select options={statusOptionsFor(decision)} value={status} onChange={setStatus} aria-label="Status" />
         </Field>
         <Field label="Outcome">
           <Select

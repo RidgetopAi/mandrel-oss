@@ -93,7 +93,7 @@ import {
   type BranchPosition,
   type SpineType,
 } from './branchPosition.js';
-import { projectHandler } from '../handlers/project.js';
+import { resolvePositionKeys } from './projectLookup.js';
 import { MEMBERSHIP_SPINE_MISSING, danglingSpineRefused } from '../config/danglingSpineConfig.js';
 import { spineRecordExists } from './spineResolver.js';
 import {
@@ -107,8 +107,10 @@ import {
   BYPRODUCT_YIELDS_TO_ORIGINS,
 } from '../config/positionalMembershipConfig.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
+import { NOT_ON_BRANCH_WARNING_CODE } from '../config/notOnBranchConfig.js';
 import { TRUNK_CONTEXT_TYPE } from './handoffSupersession.js';
-import { positionAgeNotice } from '../config/positionAgeNoticeConfig.js';
+import { positionAgeNotice } from './positionAgeNotice.js';
+import { atTrunkLine, notOnBranchWarning, openByIdCall, stepOffCall } from './positionHintText.js';
 
 /**
  * THE ONE BODY-COMPOSITION CALL (SK1). Every write path hands this layer its
@@ -219,6 +221,20 @@ export const MEMBERSHIP_OUTCOMES = [
 ] as const;
 export type MembershipOutcome = (typeof MEMBERSHIP_OUTCOMES)[number];
 
+/**
+ * One entry of `PositionalReport.warnings`: a stable machine `code` plus the human `text`.
+ * 'positional-note' is the general ambiguity / failure surfacing; every other code names a
+ * specific condition callers may branch on.
+ */
+export interface PositionalWarning {
+  code: typeof NOT_ON_BRANCH_WARNING_CODE | 'positional-note';
+  text: string;
+}
+
+function note(text: string): PositionalWarning {
+  return { code: 'positional-note', text };
+}
+
 /** The full, honest report of what the positional layer did for one write. */
 export interface PositionalReport {
   /** SK1 item c: whether this write became a member, and — always — WHY. */
@@ -246,7 +262,7 @@ export interface PositionalReport {
   /** The `branch_open <id8>` offer line (null when a position is open / trunk / refused). */
   offer: string | null;
   /** Ambiguity + failure surfacing (never thrown). */
-  warnings: string[];
+  warnings: PositionalWarning[];
   /** R1 fired: this create auto-opened a position on ITSELF (origin='auto'). */
   autoOpened: boolean;
   /** R2 fired: this create was fan-out; the session reverted to TRUNK and nothing minted. */
@@ -356,7 +372,7 @@ export async function extractNamedTaskIds(
  * mistake all over again).
  */
 export async function setPositionByproduct(input: {
-  sessionId: string;
+  sessionId?: string;
   projectId: string | undefined;
   spineId: string;
   spineType: SpineType;
@@ -381,7 +397,7 @@ export async function setPositionByproduct(input: {
   const pool = input.pool ?? db;
   try {
     if (!input.projectId) return { position: null, refusal: 'no active project to key a position against', yieldedTo: null, contested: null };
-    const keying = projectHandler.resolvePositionKeys(input.sessionId);
+    const keying = resolvePositionKeys(input.sessionId);
     if (keying.refusal !== undefined) return { position: null, refusal: keying.refusal, yieldedTo: null, contested: null };
 
     // BYPRODUCT YIELDS TO A DECLARED POSITION (SK1 item d). Rule + the
@@ -484,18 +500,18 @@ export function byproductPositionLines(
       `and ${result.contested.spineType} ${result.contested.spineId.substring(0, 8)}, which was already ` +
       `held. A slot cannot say which agent it belongs to, so it has been moved to TRUNK: writes ` +
       `stamp NO declared membership until someone takes a position deliberately. ` +
-      `To work this one: branch_open ${requestedSpineId.substring(0, 8)}.`
+      `To work this one: ${openByIdCall(requestedSpineId.substring(0, 8))}.`
     );
   }
   if (result.yieldedTo) {
     return (
       `\nBranch position KEPT on ${result.yieldedTo.spineType} ${result.yieldedTo.spineId.substring(0, 8)} ` +
       `(you opened it deliberately) — a status change does not move a declared position. ` +
-      `To work this one instead: branch_open ${requestedSpineId.substring(0, 8)}.`
+      `To work this one instead: ${openByIdCall(requestedSpineId.substring(0, 8))}.`
     );
   }
   if (result.position) {
-    return '\nBranch position opened on this task — writes now stamp declared edges to it (branch_close to step off).';
+    return `\nBranch position opened on this task — writes now stamp declared edges to it (${stepOffCall()} to step off).`;
   }
   return result.refusal ? `\nPosition not set: ${result.refusal}` : '';
 }
@@ -507,8 +523,8 @@ export interface MintPositionalInput {
   /** The record's body text the multi-name matcher scans (content / description+rationale / title+description). */
   body: string;
   projectId: string | undefined;
-  /** The connection id (RouteContext.connectionId falls back upstream to 'default-session'). */
-  sessionId: string;
+  /** The connection id (RouteContext.connectionId); absent for a header-less caller, which is keyed by its principal. */
+  sessionId?: string;
   /**
    * The record's `context_type`, for a context write ONLY (undefined for a task or a
    * decision, so those paths are unaffected by construction).
@@ -602,18 +618,18 @@ export function positionalResponseLines(report: PositionalReport, recordId: stri
   if (report.autoOpened) {
     out.push(
       `\nBranch OPENED on this record (${recordId.substring(0, 8)}) — your following writes ` +
-        `attach to it automatically. branch_close to step off; branch_open <id> to move.`
+        `attach to it automatically. ${stepOffCall()} to step off; ${openByIdCall()} to move.`
     );
   }
   // R2 — say the revert out loud. A silent position move is the anchor's mistake.
   if (report.revertedToTrunk) {
     out.push(
       '\nSecond same-type record in a row — treating this session as COORDINATION, not ' +
-        'branch work: reverted to trunk, no membership edge minted. branch_open <id> to ' +
+        `branch work: reverted to trunk, no membership edge minted. ${openByIdCall()} to ` +
         'stand on one deliberately.'
     );
   } else if (report.atTrunk) {
-    out.push('\nAt trunk — no membership edge minted. branch_open <id> to stand on a branch.');
+    out.push(`\n${atTrunkLine()}`);
   }
   const reasonLine = membershipReasonLine(report);
   if (reasonLine) out.push(`\n${reasonLine}`);
@@ -621,7 +637,7 @@ export function positionalResponseLines(report: PositionalReport, recordId: stri
   if (ageLine) out.push(`\n${ageLine}`);
   if (report.warnings.length > 0) {
     out.push('\nPositional notes:');
-    for (const w of report.warnings) out.push(`\n   - ${w}`);
+    for (const w of report.warnings) out.push(`\n   - ${w.text}`);
   }
   if (report.offer) {
     out.push(`\nNo branch open — to start one on this record: ${report.offer}`);
@@ -775,7 +791,7 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
     //    code in this file aware of reconnects at all.
     let keys: readonly string[] | null = null;
     if (input.projectId) {
-      const keying = projectHandler.resolvePositionKeys(input.sessionId);
+      const keying = resolvePositionKeys(input.sessionId);
       if (keying.refusal !== undefined) {
         report.keyRefusal = keying.refusal;
       } else {
@@ -783,6 +799,13 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
         report.position = await readPositionAny(input.projectId, keying.keys, pool);
       }
     }
+
+    // Rule 6: the caller's standing when the write ARRIVED. Captured
+    // here, before applyAutoOpenRules can open a position on the record itself, because a
+    // create that auto-opens is still a write made while off-branch and the caller should be
+    // told. Only a keyed caller in a project can be "off-branch" — a refusal / no-project is
+    // reported through its own channel.
+    const unpositionedAtEntry = Boolean(input.projectId) && report.keyRefusal === null && !report.position;
 
     // 2. The multi-name matcher (id8 + uuid, never first-match).
     if (input.projectId) {
@@ -806,7 +829,7 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
         pool
       );
       report.namedTaskIds = named;
-      report.warnings.push(...warnings);
+      report.warnings.push(...warnings.map(note));
     }
 
     // 3. Policy: ≥2 named tasks is TRUNK material — attached to each named task, member of
@@ -854,6 +877,12 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
     report.trunk =
       input.contextType === TRUNK_CONTEXT_TYPE ||
       (report.multiName && report.position?.origin !== 'declared');
+
+    // Warn, never block. Trunk material (handoffs, multi-name trunk records) belongs off any
+    // branch by design, so it is exempt.
+    if (unpositionedAtEntry && !report.trunk) {
+      report.warnings.push({ code: NOT_ON_BRANCH_WARNING_CODE, text: notOnBranchWarning() });
+    }
 
     // 3b. THE AUTO-OPEN RULES (R1/R2/R5) — after the scan, before every mint. See
     //     applyAutoOpenRules; R2's revert happens here so no wrong edge is ever written.
@@ -922,12 +951,12 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
       for (const end of ends) {
         if (!(await spineRecordExists(end.id, end.type, pool))) {
           spineMissing = true;
-          report.warnings.push(
+          report.warnings.push(note(
             `branch position skipped: the ${end.type} ${end.id.substring(0, 8)} it stands on ` +
               `no longer exists, so this write was made a member of NOTHING rather than of a ` +
-              `record that is gone. branch_close to step off, or branch_open <id> to stand ` +
+              `record that is gone. ${stepOffCall()} to step off, or ${openByIdCall()} to stand ` +
               `somewhere real.`
-          );
+          ));
           break;
         }
       }
@@ -1033,11 +1062,11 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
         // because silently reporting a membership of the branch the caller asked about would
         // be the same lie in a new place.
         report.membership = { minted: false, reason: 'already-member-elsewhere' };
-        report.warnings.push(
+        report.warnings.push(note(
           `membership not recorded on ${pos.spineId.substring(0, 8)}: this record is already ` +
             `a member of ${recordedMembership.storedSpineId.substring(0, 8)} (a record belongs ` +
             `to one branch).`
-        );
+        ));
       }
 
       // (Step 4b — the positional `subtask_of` parent mint — was DELETED.
@@ -1100,7 +1129,7 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
     // 6. The no-branch OFFER (D2: identifier ambient, copy free). Only when a branch COULD
     //    be opened (no refusal) and none is.
     if (!report.position && report.keyRefusal === null) {
-      report.offer = `branch_open ${input.recordId.substring(0, 8)}`;
+      report.offer = openByIdCall(input.recordId.substring(0, 8));
     }
 
     return report;
@@ -1108,7 +1137,7 @@ export async function mintPositional(input: MintPositionalInput): Promise<Positi
     // Never break the write — the record is already persisted (same contract as every other
     // write-time minter). Surfaced in the report AND the log.
     logger.error('❌ positional mint failed (record already persisted; write not broken)', error as Error);
-    report.warnings.push(`positional mint failed: ${(error as Error).message}`);
+    report.warnings.push(note(`positional mint failed: ${(error as Error).message}`));
     // A throw is the one outcome that must never read as "you are simply not a member".
     report.membership = { minted: false, reason: 'mint-failed' };
     return report;

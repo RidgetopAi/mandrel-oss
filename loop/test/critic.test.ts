@@ -217,3 +217,54 @@ describe('verdict source of record', () => {
     expect(() => readVerdict(dir, '')).toThrow(/verdict must be one of/);
   });
 });
+
+describe('critic: bring-your-own builder branch on the remote', () => {
+  const sh = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd, encoding: 'utf8' }).trim();
+  const byo = mkdtempSync(join(ROOT, 'byo-'));
+  const origin = join(byo, 'origin.git');
+  const runner = join(byo, 'runner');
+  const builder = join(byo, 'builder');
+  mkdirSync(origin);
+  sh(origin, 'init', '-q', '--bare', '-b', 'main');
+  sh(byo, 'clone', '-q', origin, runner);
+  sh(runner, 'commit', '-q', '--allow-empty', '-m', 'base');
+  sh(runner, 'push', '-q', 'origin', 'HEAD:main');
+  sh(byo, 'clone', '-q', origin, builder);
+  sh(builder, 'checkout', '-q', '-b', 'amp/work');
+  sh(builder, 'commit', '-q', '--allow-empty', '-m', 'built elsewhere');
+  const REMOTE_ONLY_SHA = sh(builder, 'rev-parse', 'HEAD');
+  const cfg = parseConfig(
+    JSON.stringify({
+      mandrel: { url: 'http://localhost:8080', project: 'p' },
+      models: { worker: 'worker-model', critic: 'critic-model' },
+      repos: { 'repo:r': { path: runner, gate: 'true' } },
+      workdir: WORKDIR,
+    }),
+    ROOT,
+  );
+
+  it('fetches punch.branch from the remote when the sha exists only there, then verifies it', async () => {
+    sh(builder, 'push', '-q', 'origin', 'amp/work');
+    expect(() => sh(runner, 'cat-file', '-e', `${REMOTE_ONLY_SHA}^{commit}`)).toThrow();
+    chosen = verdictOf('PASS');
+    arm();
+    const { board, id, claimId } = await setup({ branch: 'amp/work', sha: REMOTE_ONLY_SHA });
+    const out = await runCritic(board, cfg, id, claimId, deps());
+    expect(out.verdict).toBe('PASS');
+    expect(sh(runner, 'cat-file', '-t', REMOTE_ONLY_SHA)).toBe('commit');
+  });
+
+  it('is COULD-NOT-MEASURE (builder branch not pushed), never FAIL, when the sha is missing everywhere', async () => {
+    chosen = verdictOf('PASS');
+    arm();
+    const missing = 'f'.repeat(40);
+    const { board, id, claimId } = await setup({ branch: 'amp/never-pushed', sha: missing });
+    const out = await runCritic(board, cfg, id, claimId, deps());
+    expect(out.verdict).toBe('COULD-NOT-MEASURE');
+    expect(out.note).toContain('builder branch not pushed');
+    const t = await stageOf(board, id);
+    expect(t.stage).toBe('verifying');
+    expect(t.metadata.punch?.walkthroughFailures).toBeUndefined();
+    expect(existsSync(ARGV_LOG)).toBe(false);
+  });
+});

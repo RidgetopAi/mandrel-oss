@@ -144,7 +144,7 @@ describeDb('record pages — the WRITE names the project the UI is acting on', (
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [
       [P_DEFAULT, P_PAGE, P_OTHER],
     ]);
-    await pool.query('DELETE FROM admin_users WHERE id = $1', [U_ADMIN]);
+    await pool.query('DELETE FROM principals WHERE id = $1', [U_ADMIN]);
   };
 
   beforeAll(async () => {
@@ -170,7 +170,7 @@ describeDb('record pages — the WRITE names the project the UI is acting on', (
     );
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active)
        VALUES ($1,'recpageadmin','recpageadmin@x.test',$2,'admin',true)`,
       [U_ADMIN, '$2b$04$notarealhashnotarealhashno']
     );

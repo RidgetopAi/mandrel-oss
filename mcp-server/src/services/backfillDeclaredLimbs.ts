@@ -27,6 +27,13 @@ import type { Pool } from 'pg';
 import { db, initializeDatabase } from '../config/database.js';
 import { DECLARED_LIMBS_CONFIG, LIMB_TAG_PATTERN } from '../config/declaredLimbsConfig.js';
 import {
+  BACKFILL_SOURCE_TYPES,
+  readBackfillPage,
+  readProjectIdsByName,
+  readResolverUniverse,
+  writeBackfillPage,
+} from '../repos/declaredLimbsRepo.js';
+import {
   buildId8Resolver,
   collectNamedId8s,
   composeLimbBody,
@@ -79,27 +86,6 @@ export interface DeclaredLimbsBackfillOptions {
   pool?: Pool;
 }
 
-/** Per-kind SELECT list + the columns `composeLimbBody` reads. One home, no drift. */
-const SOURCE_QUERIES: Record<LimbResolvableType, { table: string; columns: string; createdAt: string }> = {
-  context: {
-    table: 'contexts',
-    columns: 'id::text AS id, content, tags',
-    createdAt: 'created_at',
-  },
-  task: {
-    table: 'tasks',
-    columns: 'id::text AS id, title, description, tags',
-    createdAt: 'created_at',
-  },
-  decision: {
-    table: 'technical_decisions',
-    columns:
-      'id::text AS id, title, description, rationale, problem_statement, outcome_notes, tags',
-    // technical_decisions has NO created_at column; its birth timestamp is decision_date.
-    createdAt: 'decision_date',
-  },
-};
-
 function emptyCensus(): LimbCensus {
   return {
     scanned: 0,
@@ -115,14 +101,7 @@ function emptyCensus(): LimbCensus {
 
 /** Load id + type for EVERY record, the resolution universe (see declaredLimbs.loadId8Rows). */
 async function loadResolverUniverse(pool: Pool): Promise<Id8Resolver & { size: number }> {
-  const res = await pool.query(`
-    SELECT id::text AS id, 'task'::text     AS type FROM tasks
-    UNION ALL
-    SELECT id::text,        'decision'::text        FROM technical_decisions
-    UNION ALL
-    SELECT id::text,        'context'::text         FROM contexts
-  `);
-  const rows = res.rows.map(r => ({ id: r.id as string, type: r.type as LimbResolvableType }));
+  const rows = await readResolverUniverse(pool);
   const resolver = buildId8Resolver(rows);
   return { ...resolver, size: rows.length };
 }
@@ -149,52 +128,36 @@ export async function runDeclaredLimbsBackfill(
 
   let projectId: string | null = null;
   if (opts.projectName) {
-    const p = await pool.query('SELECT id::text AS id FROM projects WHERE name = $1', [
-      opts.projectName,
-    ]);
-    if (p.rows.length !== 1) {
+    const ids = await readProjectIdsByName(pool, opts.projectName);
+    if (ids.length !== 1) {
       throw new Error(
-        `--project ${opts.projectName} resolved to ${p.rows.length} projects; refusing to guess`
+        `--project ${opts.projectName} resolved to ${ids.length} projects; refusing to guess`
       );
     }
-    projectId = p.rows[0].id;
+    projectId = ids[0];
   }
 
   const batchSize = DECLARED_LIMBS_CONFIG.backfillBatchSize;
 
-  for (const type of Object.keys(SOURCE_QUERIES) as LimbResolvableType[]) {
-    const src = SOURCE_QUERIES[type];
+  for (const type of BACKFILL_SOURCE_TYPES) {
     const census = stats.perType[type];
 
     // KEYSET pagination on the primary key: stable under concurrent writes and never
     // re-reads a page, unlike OFFSET.
     let lastId = '00000000-0000-0000-0000-000000000000';
     for (;;) {
-      const where: string[] = ['id > $1'];
-      const params: any[] = [lastId];
-      if (projectId) {
-        params.push(projectId);
-        where.push(`project_id = $${params.length}`);
-      }
-      if (opts.onlyMissing) where.push('declared_limbs IS NULL');
-      if (opts.createdAtFrom) {
-        params.push(opts.createdAtFrom);
-        where.push(`${src.createdAt} >= $${params.length}::timestamptz`);
-      }
-      params.push(batchSize);
-
-      const page = await pool.query(
-        `SELECT ${src.columns} FROM ${src.table}
-          WHERE ${where.join(' AND ')}
-          ORDER BY id ASC
-          LIMIT $${params.length}`,
-        params
-      );
-      if (page.rows.length === 0) break;
-      lastId = page.rows[page.rows.length - 1].id;
+      const page = await readBackfillPage(pool, type, {
+        lastId,
+        projectId,
+        onlyMissing: opts.onlyMissing === true,
+        createdAtFrom: opts.createdAtFrom,
+        batchSize,
+      });
+      if (page.length === 0) break;
+      lastId = page[page.length - 1].id;
 
       const writes: Array<{ id: string; limbs: string[]; drops: number }> = [];
-      for (const row of page.rows) {
+      for (const row of page) {
         try {
           const tags: string[] = row.tags ?? [];
           const body = composeLimbBody(type, row);
@@ -222,23 +185,15 @@ export async function runDeclaredLimbsBackfill(
 
       if (!dryRun && writes.length > 0) {
         // One statement per page: UPDATE … FROM (unnest) rather than N round-trips.
-        const res = await pool.query(
-          `UPDATE ${src.table} t
-              SET declared_limbs = v.limbs::uuid[],
-                  declared_limbs_ambiguous_drops = v.drops
-             FROM (SELECT unnest($1::uuid[])   AS id,
-                          unnest($2::text[])   AS limbs,
-                          unnest($3::int[])    AS drops) v
-            WHERE t.id = v.id`,
-          [
-            writes.map(w => w.id),
-            // uuid[] per row cannot be unnested as a 2-D array (Postgres arrays are
-            // rectangular), so each row's set travels as its literal text form and is cast.
-            writes.map(w => `{${w.limbs.join(',')}}`),
-            writes.map(w => w.drops),
-          ]
+        // uuid[] per row cannot be unnested as a 2-D array (Postgres arrays are
+        // rectangular), so each row's set travels as its literal text form and is cast.
+        stats.rowsWritten += await writeBackfillPage(
+          pool,
+          type,
+          writes.map(w => w.id),
+          writes.map(w => `{${w.limbs.join(',')}}`),
+          writes.map(w => w.drops)
         );
-        stats.rowsWritten += res.rowCount ?? 0;
       }
     }
   }

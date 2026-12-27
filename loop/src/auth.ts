@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { AUTH_CONFIG, CONFIG_DEFAULTS } from './config.js';
+import { AUTH_CONFIG, CLAUDE_AGENT_CONFIG, CONFIG_DEFAULTS } from './config.js';
 import type { LoopConfig } from './settings.js';
 
 /** Everything the preflight touches outside itself, injectable for tests. */
@@ -27,13 +27,14 @@ export const defaultAuthDeps = (env: NodeJS.ProcessEnv): AuthDeps => ({
  */
 export const AUTH_ENV_NAMES: readonly string[] = [CONFIG_DEFAULTS.tokenEnv, ...AUTH_CONFIG.workerEnv, AUTH_CONFIG.ghTokenEnv];
 
-/** The allow-listed environment handed to child processes. Nothing else is inherited. */
-export function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+/** The allow-listed environment handed to child processes. Nothing else is inherited; `allowRoot` adds IS_SANDBOX so Claude Code runs as root. */
+export function childEnv(env: NodeJS.ProcessEnv, opts: { allowRoot?: boolean } = {}): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
-  for (const k of [...AUTH_CONFIG.childEnvBase, ...AUTH_CONFIG.workerEnv]) {
+  for (const k of [...AUTH_CONFIG.childEnvBase, ...AUTH_CONFIG.gitConfigEnv, ...AUTH_CONFIG.workerEnv, ...AUTH_CONFIG.agentEnv]) {
     const v = env[k];
     if (v) out[k] = v;
   }
+  if (opts.allowRoot) out[AUTH_CONFIG.rootSandboxEnv.name] = AUTH_CONFIG.rootSandboxEnv.value;
   return out;
 }
 
@@ -53,7 +54,7 @@ export function preflight(config: LoopConfig, deps: AuthDeps): PreflightResult {
     if (config.worker.allowRoot) {
       warnings.push('WARNING: running as root (uid 0) because worker.allowRoot is true; use only in throwaway containers');
     } else {
-      problems.push('refusing to run as root (uid 0): set worker.allowRoot to true to allow it in a throwaway container');
+      problems.push('refusing to run as root (uid 0): set worker.allowRoot to true in the config to allow it in a throwaway container (the loop then passes IS_SANDBOX=1 to the worker and critic)');
     }
   }
 
@@ -61,9 +62,10 @@ export function preflight(config: LoopConfig, deps: AuthDeps): PreflightResult {
   if (!env[tokenEnv]) problems.push(`missing Mandrel token: ${tokenEnv}`);
 
   const home = env.HOME;
+  const usesClaude = [config.plan.agent, config.worker.agent, config.critic.agent].includes(CLAUDE_AGENT_CONFIG.name);
   const hasWorkerEnv = AUTH_CONFIG.workerEnv.some((k) => Boolean(env[k]));
   const hasCredFile = Boolean(home) && deps.fileExists(join(home!, ...AUTH_CONFIG.workerCredentialsFile));
-  if (!hasWorkerEnv && !hasCredFile) {
+  if (usesClaude && !hasWorkerEnv && !hasCredFile) {
     problems.push(
       `missing worker credential: set ${AUTH_CONFIG.workerEnv.join(' or ')}, or sign in with Claude Code (${join('~', ...AUTH_CONFIG.workerCredentialsFile)})`,
     );

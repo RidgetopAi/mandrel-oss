@@ -18,8 +18,8 @@
  *
  *  The operator's "one session per connection across project switch":
  *    4. A: context_store (session S) → project_switch to a different project →
- *       context_store again ⇒ SAME session S, its project_id RE-PINNED to the new
- *       project. NOT a new session.
+ *       context_store again ⇒ S (it holds content) stays open in its project; the
+ *       connection continues in a NEW session in the new project.
  *
  *  5. Idempotency: the whole flow is run twice in-process; counts are stable.
  *
@@ -60,6 +60,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 // Two independent connections — these are the connectionIds the bridge injects.
 const STAMP = Date.now();
@@ -142,17 +143,17 @@ async function runFlow(): Promise<{
   // ----- Scenario 1: PASSIVE tools create ZERO sessions -----
   // Pin A to P1 first via project_switch (project_switch is PASSIVE — must NOT
   // create a session).
-  await routeExecutor('project_switch', { project: projectP1Id }, { connectionId: CONN_A });
-  await routeExecutor('project_current', {}, { connectionId: CONN_A });
-  await routeExecutor('context_search', { query: 'nothing here yet' }, { connectionId: CONN_A });
-  await routeExecutor('mandrel_ping', {}, { connectionId: CONN_A });
+  await routeExecutor('project_switch', { project: projectP1Id }, principalCtx(CONN_A));
+  await routeExecutor('project_current', {}, principalCtx(CONN_A));
+  await routeExecutor('context_search', { query: 'nothing here yet' }, principalCtx(CONN_A));
+  await routeExecutor('mandrel_ping', {}, principalCtx(CONN_A));
   const rowsAfterPassive = (await ourSessionRows()).length;
 
   // ----- Scenario 2: first ACTION lazily creates exactly ONE session for A -----
   const ctxAResp = await routeExecutor(
     'context_store',
     { content: 'A first real action', type: 'completion', tags: ['lazy', 'A'] },
-    { connectionId: CONN_A }
+    principalCtx(CONN_A)
   );
   const ctxAId = parseContextId(ctxAResp);
   const sessionA = ActiveSessionStore.get(CONN_A)!;
@@ -167,11 +168,11 @@ async function runFlow(): Promise<{
   )).rows[0]?.project_id ?? null;
 
   // ----- Scenario 3: B's first action makes a SEPARATE session (B's project) -----
-  await routeExecutor('project_switch', { project: projectP2Id }, { connectionId: CONN_B });
+  await routeExecutor('project_switch', { project: projectP2Id }, principalCtx(CONN_B));
   const ctxBResp = await routeExecutor(
     'context_store',
     { content: 'B first real action', type: 'completion', tags: ['lazy', 'B'] },
-    { connectionId: CONN_B }
+    principalCtx(CONN_B)
   );
   const ctxBId = parseContextId(ctxBResp);
   const sessionB = ActiveSessionStore.get(CONN_B)!;
@@ -181,11 +182,11 @@ async function runFlow(): Promise<{
   )).rows[0]?.project_id ?? null;
 
   // ----- Scenario 4: project_switch keeps SAME session, re-pins project -----
-  await routeExecutor('project_switch', { project: projectP3Id }, { connectionId: CONN_A });
+  await routeExecutor('project_switch', { project: projectP3Id }, principalCtx(CONN_A));
   const ctxA2Resp = await routeExecutor(
     'context_store',
     { content: 'A action after switch', type: 'completion', tags: ['lazy', 'A2'] },
-    { connectionId: CONN_A }
+    principalCtx(CONN_A)
   );
   const ctxA2Id = parseContextId(ctxA2Resp);
   const sessionAAfterSwitch = ActiveSessionStore.get(CONN_A)!;
@@ -261,37 +262,40 @@ describe('Lazy session lifecycle + per-connection attribution contract', () => {
     expect(ids.has(r.sessionB)).toBe(true);
   });
 
-  test('one session per connection across project_switch (re-pin, not re-create)', async () => {
+  test('project_switch leaves a content-bearing session open in its project; the next action starts a session in the new one', async () => {
     const r = await runFlow();
 
-    // Same session id before and after the switch.
-    expect(r.sessionAAfterSwitch).toBe(r.sessionA);
-    // The post-switch context attaches to that SAME session.
-    expect(r.ctxA2Session).toBe(r.sessionA);
-    // And the session row's project_id was RE-PINNED to the switched-to project.
-    expect(r.sessionAProjectAfterSwitch).toBe(projectP3Id);
+    // A's session already held a context, so the switch does NOT drag it
+    // into P3 (no re-pin) — it stays in P1, open, and the connection moves to a new session.
+    expect(r.sessionAProjectAfterSwitch).toBe(projectP1Id);
+    expect(r.sessionAAfterSwitch).not.toBe(r.sessionA);
+    expect(r.ctxA2Session).toBe(r.sessionAAfterSwitch);
+    const switched = (await db.query(
+      'SELECT project_id FROM sessions WHERE id = $1', [r.sessionAAfterSwitch]
+    )).rows[0];
+    expect(switched.project_id).toBe(projectP3Id);
 
-    // Proof it's not a new session: count A-lineage sessions (P1 or P3 owner with
-    // A's id) — there must be exactly ONE row carrying A's id.
+    // The original session row is intact (exactly one) and not ended.
     const aRows = (await db.query(
-      'SELECT id FROM sessions WHERE id = $1', [r.sessionA]
+      'SELECT id, ended_at FROM sessions WHERE id = $1', [r.sessionA]
     )).rows;
     expect(aRows.length).toBe(1);
+    expect(aRows[0].ended_at).toBeNull();
   });
 
   test('idempotent: a second full run yields the same structural outcome', async () => {
     const first = await runFlow();
     const second = await runFlow();
 
-    // Both runs: zero eager rows, distinct A/B sessions, A re-pinned to P3.
+    // Both runs: zero eager rows, distinct A/B sessions, A's session stays in P1.
     expect(first.rowsAfterPassive).toBe(0);
     expect(second.rowsAfterPassive).toBe(0);
 
     expect(second.ctxASession).toBe(second.sessionA);
     expect(second.ctxBSession).toBe(second.sessionB);
     expect(second.sessionA).not.toBe(second.sessionB);
-    expect(second.sessionAAfterSwitch).toBe(second.sessionA);
-    expect(second.sessionAProjectAfterSwitch).toBe(projectP3Id);
+    expect(second.sessionAAfterSwitch).not.toBe(second.sessionA);
+    expect(second.sessionAProjectAfterSwitch).toBe(projectP1Id);
 
     // Across runs the lazily-created session ids are fresh (real UUIDs, no reuse).
     expect(second.sessionA).not.toBe(first.sessionA);

@@ -1,6 +1,6 @@
 /**
- * The settings reference (docs/reference/configuration.md) is GENERATED from the env-helper calls in
- * src/config/*.ts by scripts/gen-config-reference.ts. This test is the gate that keeps it honest:
+ * The settings reference (docs/reference/configuration.md) is GENERATED from the env-helper calls and
+ * bare process.env reads in src/config/*.ts by scripts/gen-config-reference.ts. This test is the gate that keeps it honest:
  *
  *   - it fails when the committed file differs from a fresh run of the generator (a setting was
  *     added, removed, re-defaulted or re-documented without `npm run docs:config`);
@@ -34,20 +34,46 @@ async function loadGenerator(): Promise<Generator> {
 
 /**
  * A second, deliberately simple way to count the settings: text patterns over the config sources,
- * no TypeScript parse. `env<Helper>(` (optionally with a generic) whose first argument is a quoted
- * MANDREL_ name or a file-level constant holding one, plus every name passed to envIsSet(...).
+ * no TypeScript parse. Three shapes:
+ *   1. `env<Helper>(` (optionally with a generic), or a call to a file-local function that reads
+ *      `process.env[<its first parameter>]`, whose first argument is a quoted MANDREL_ name or a
+ *      file-level constant holding one; plus every name passed to envIsSet(...);
+ *   2. a bare `process.env.MANDREL_X` read;
+ *   3. `process.env[CONST]` / `process.env[OBJ.KEY]` where the constant or the object property holds
+ *      a quoted MANDREL_ name, or (when it does not) the MANDREL_ names in the line's
+ *      `// env-read:` note.
  */
 function namesByTextScan(configDir: string): Set<string> {
   const names = new Set<string>();
+  const NAME = '(MANDREL_[A-Z0-9_]+)';
   for (const file of fs.readdirSync(configDir).filter((f) => f.endsWith('.ts'))) {
     const src = fs.readFileSync(path.join(configDir, file), 'utf8');
-    for (const m of src.matchAll(/\benv[A-Za-z]*(?:<[^>()]*>)?\(\s*(['"])(MANDREL_[A-Z0-9_]+)\1/g)) names.add(m[2]);
-    for (const m of src.matchAll(/\benv[A-Za-z]*(?:<[^>()]*>)?\(\s*([A-Z][A-Z0-9_]*)\s*[,)]/g)) {
-      const def = new RegExp(`(?:const|let)\\s+${m[1]}\\b[^=]*=\\s*(['"])(MANDREL_[A-Z0-9_]+)\\1`).exec(src);
-      if (def) names.add(def[2]);
+    const constValue = (id: string): string | undefined =>
+      new RegExp(`(?:const|let)\\s+${id}\\b[^=]*=\\s*(['"])${NAME}\\1`).exec(src)?.[2];
+    const callPatterns: string[] = ['env[A-Za-z]*'];
+    // file-local helpers: `function f(p` / `const f = (p` whose body reads process.env[p]
+    for (const m of src.matchAll(/(?:function\s+(\w+)\s*(?:<[^>]*>)?\(\s*(\w+)|(?:const|let)\s+(\w+)\s*=\s*(?:async\s*)?\(\s*(\w+))/g)) {
+      const fn = m[1] ?? m[3];
+      const param = m[2] ?? m[4];
+      if (new RegExp(`process\\.env\\[\\s*${param}\\s*\\]`).test(src)) callPatterns.push(fn);
+    }
+    const callee = `\\b(?:${callPatterns.join('|')})(?:<[^>()]*>)?\\(`;
+    for (const m of src.matchAll(new RegExp(`${callee}\\s*(['"])${NAME}\\1`, 'g'))) names.add(m[2]);
+    for (const m of src.matchAll(new RegExp(`${callee}\\s*([A-Z][A-Z0-9_]*)\\s*[,)]`, 'g'))) {
+      const v = constValue(m[1]);
+      if (v) names.add(v);
     }
     for (const m of src.matchAll(/\benvIsSet\(([^)]*)\)/g)) {
       for (const n of m[1].matchAll(/(['"])(MANDREL_[A-Z0-9_]+)\1/g)) names.add(n[2]);
+    }
+    for (const m of src.matchAll(/process\.env\.(MANDREL_[A-Z0-9_]+)/g)) names.add(m[1]);
+    for (const line of src.split('\n')) {
+      for (const m of line.matchAll(/process\.env\[\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*\]/g)) {
+        const viaConst = m[2] === undefined ? constValue(m[1]) : new RegExp(`\\b${m[2]}\\s*:\\s*(['"])${NAME}\\1`).exec(src)?.[2];
+        const note = /\/\/\s*env-read:(.*)$/.exec(line)?.[1] ?? '';
+        if (viaConst) names.add(viaConst);
+        else for (const n of note.match(/MANDREL_[A-Z0-9_]+(?![A-Z0-9_*])/g) ?? []) names.add(n);
+      }
     }
   }
   return names;
@@ -83,7 +109,7 @@ describe('settings reference (docs/reference/configuration.md)', () => {
     expect(new Set(documented).size, 'a setting is listed twice').toBe(documented.length);
     const scanned = namesByTextScan(g.CONFIG_DIR);
     expect([...scanned].filter((n) => !documented.includes(n)), 'settings in src/config missing from the reference').toEqual([]);
-    expect(documented.filter((n) => !scanned.has(n)), 'reference lists names that no env helper reads').toEqual([]);
+    expect(documented.filter((n) => !scanned.has(n)), 'reference lists names that nothing in src/config reads').toEqual([]);
     expect(documented.length).toBe(scanned.size);
     expect(doc).toContain(`lists all ${documented.length} \`MANDREL_*\` settings`);
   });

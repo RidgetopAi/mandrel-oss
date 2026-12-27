@@ -1,6 +1,6 @@
 /**
  * DB-integration test for ProjectAccessService — the F-04 grant table end-to-end
- * (migration 075 user_project_access).
+ * (migration 075 project_members).
  *
  * Proves against the REAL migrated schema: deny-by-default for a non-admin with no
  * grant; grant → allow; revoke → deny again; grant idempotency; the admin role bypass
@@ -22,7 +22,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { ProjectAccessService } from '../services/projectAccess';
 import { describeDb } from './helpers/dbContractGate';
 
-describeDb('ProjectAccessService — user_project_access (DB integration)', () => {
+describeDb('ProjectAccessService — project_members (DB integration)', () => {
   let pool: Pool;
   let userId: string;
   let adminId: string;
@@ -48,7 +48,7 @@ describeDb('ProjectAccessService — user_project_access (DB integration)', () =
     const client = await pool.connect();
     try {
       await client.query(
-        `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+        `INSERT INTO principals (id, username, email, password_hash, role, is_active)
          VALUES ($1, $2, $3, 'x', 'user', true), ($4, $5, $6, 'x', 'admin', true)`,
         [
           userId, `fm-user-${userId.slice(0, 8)}`, `fm-user-${userId.slice(0, 8)}@test.invalid`,
@@ -71,7 +71,7 @@ describeDb('ProjectAccessService — user_project_access (DB integration)', () =
     try {
       // Grants cascade off both parents; delete the parents.
       await client.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[projectId, otherProjectId]]);
-      await client.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[userId, adminId]]);
+      await client.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[userId, adminId]]);
     } finally {
       client.release();
       await pool.end();
@@ -86,7 +86,7 @@ describeDb('ProjectAccessService — user_project_access (DB integration)', () =
 
   it('admin bypass: allowed with ZERO rows in the table (the role IS the grant)', async () => {
     const { rows } = await pool.query(
-      'SELECT count(*)::int AS n FROM user_project_access WHERE user_id = $1',
+      'SELECT count(*)::int AS n FROM project_members WHERE user_id = $1',
       [adminId]
     );
     expect(rows[0].n).toBe(0);
@@ -113,6 +113,24 @@ describeDb('ProjectAccessService — user_project_access (DB integration)', () =
     ).resolves.toBe(false);
   });
 
+  it('the stored grant role is the membership role: default editor allows, viewer denies, manager allows', async () => {
+    const asUser = { id: userId, role: 'user' };
+    const setRole = (role: string) =>
+      pool.query('UPDATE project_members SET role = $1 WHERE user_id = $2 AND project_id = $3', [role, userId, projectId]);
+    await ProjectAccessService.grantAccess(userId, projectId, adminId);
+    try {
+      const row = await pool.query('SELECT role FROM project_members WHERE user_id = $1 AND project_id = $2', [userId, projectId]);
+      expect(row.rows[0].role).toBe('editor');
+      await expect(ProjectAccessService.userHasProjectAccess(asUser, projectId)).resolves.toBe(true);
+      await setRole('viewer');
+      await expect(ProjectAccessService.userHasProjectAccess(asUser, projectId)).resolves.toBe(false);
+      await setRole('manager');
+      await expect(ProjectAccessService.userHasProjectAccess(asUser, projectId)).resolves.toBe(true);
+    } finally {
+      await ProjectAccessService.revokeAccess(userId, projectId);
+    }
+  });
+
   it('resolveProjectId resolves by UUID and by exact name; unknown → null', async () => {
     await expect(ProjectAccessService.resolveProjectId(projectId)).resolves.toBe(projectId);
     await expect(ProjectAccessService.resolveProjectId(projectName)).resolves.toBe(projectId);
@@ -129,7 +147,7 @@ describeDb('ProjectAccessService — user_project_access (DB integration)', () =
     await ProjectAccessService.grantAccess(userId, tempProject, adminId);
     await pool.query('DELETE FROM projects WHERE id = $1', [tempProject]);
     const { rows } = await pool.query(
-      'SELECT count(*)::int AS n FROM user_project_access WHERE project_id = $1',
+      'SELECT count(*)::int AS n FROM project_members WHERE project_id = $1',
       [tempProject]
     );
     expect(rows[0].n).toBe(0);

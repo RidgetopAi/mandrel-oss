@@ -114,8 +114,11 @@
 #
 # WHAT THIS DOES *NOT* PROVE — the honest scope
 #   * It is a parser, not bash. It does not expand aliases and does not follow
-#     `eval`. Instrument A still loses its state on multi-line strings — 25 files
-#     end the parse unbalanced today, reported as !STATE-LOST and ceilinged in 3c.
+#     `eval`. Instrument A still loses its state on code embedded in heredoc bodies
+#     (JS, python, awk read as shell on purpose) — those files end the parse
+#     unbalanced, are reported as !STATE-LOST and are judged PER FILE in 3c against
+#     the named list PIPEFAIL_BAN_STATE_LOST_KNOWN. A file on the list that now ends
+#     balanced is RED (delete the stale entry); a state-lost file off the list is RED.
 #     That is TOLERATED, not fixed, and it is tolerable only because every one of
 #     those files goes through the stateless reconciliation in 3b — unconditionally,
 #     because pfb_unresolved runs the dumb pass on EVERY file outside the parser's
@@ -169,13 +172,22 @@ PIPEFAIL_BAN_MARKER_WINDOW_PIN=6
 # and that is what makes it a usable second opinion. DO NOT SHARPEN THIS: its job is
 # to be wrong in the safe direction.
 PIPEFAIL_BAN_DUMB_RE="${PIPEFAIL_BAN_DUMB_RE:-\|[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sudo[[:space:]]+|command[[:space:]]+|env[[:space:]]+[^|]*)?(grep|egrep|fgrep|zgrep|rg|head|read)([[:space:]]|$)}"
-# CEILING on files whose parse ends unbalanced. This is a DRIFT DETECTOR, not the
-# guarantee — the reconciliation is the guarantee, and it covers state-lost files
-# exactly as it covers every other file. Measured 25 at the time of writing (the
-# cause is a quoted string spanning lines: instrument A resets quote state at each
-# line boundary, so parens inside a multi-line SQL/JSON/curl body count as nesting).
-# A jump here means a new construct instrument A cannot follow; go look.
-PIPEFAIL_BAN_STATE_LOST_CEILING="${PIPEFAIL_BAN_STATE_LOST_CEILING:-30}"
+# KNOWN state-lost files: repo-relative paths of files whose parse ENDS unbalanced
+# today. Measured on this tree: install.sh has a heredoc body whose prose carries an
+# apostrophe, which this scanner reads as shell on purpose (see "HEREDOC bodies" in the
+# scanner); scripts/oss-gate.sh and scripts/test/internal-refs-ban.test.sh each have a
+# `[[ ... =~ ^[[:space:]]*(#|$) ]]` test whose `#` the scanner takes for a comment, which
+# leaves the `[[` and the `(` open. This is a DRIFT
+# DETECTOR, not the guarantee — the reconciliation (3b) is the guarantee, and it
+# covers these files exactly as it covers every other. Section 3c judges each
+# state-lost file on its OWN: off this list is RED naming it, and a listed file
+# that now ends balanced is RED naming it (stale — delete the entry). There is no
+# count, so a new file is never judged by how many others are lost.
+PIPEFAIL_BAN_STATE_LOST_KNOWN=(
+  install.sh
+  scripts/oss-gate.sh
+  scripts/test/internal-refs-ban.test.sh
+)
 # Sanity FLOOR on the discovered population — a broken-discovery detector (wrong
 # dir, empty checkout, a find that silently returned nothing), NOT an anti-shrink
 # guarantee. The value is per-repository and lives in the floors config.
@@ -392,6 +404,30 @@ fi
 
 # =============================================================================
 hdr "3. THE LIVE CONTRACT — parser, dumb pass, and the difference between them"
+# pfb_judge_state_lost <records> <known-path>... — THE per-file verdict for lost parse
+# state; section 3c and its section-4 probe both call it. <records> is the
+# `!STATE-LOST:<relpath>:<detail>` lines from pfb_unresolved. Prints one line per
+# problem and returns 1 when any exists:
+#     UNLISTED <relpath>   ends unbalanced and is not on the known list
+#     STALE <relpath>      is on the known list but no longer ends unbalanced
+pfb_judge_state_lost() {
+  local records="$1" rc=0 k f e hit; shift
+  local -a lost=() known=("$@")
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    k="${k#!STATE-LOST:}"; lost+=( "${k%%:*}" )
+  done <<<"$records"
+  for f in ${lost[@]+"${lost[@]}"}; do
+    hit=0; for e in ${known[@]+"${known[@]}"}; do [[ "$e" == "$f" ]] && hit=1; done
+    (( hit )) || { printf 'UNLISTED %s\n' "$f"; rc=1; }
+  done
+  for k in ${known[@]+"${known[@]}"}; do
+    hit=0; for e in ${lost[@]+"${lost[@]}"}; do [[ "$e" == "$k" ]] && hit=1; done
+    (( hit )) || { printf 'STALE %s\n' "$k"; rc=1; }
+  done
+  return $rc
+}
+
 # =============================================================================
 UNRESOLVED="$(pfb_unresolved "$REPO_DIR")"
 FLAGS="$(grep -v '^!' <<<"$UNRESOLVED" || true)"
@@ -429,11 +465,11 @@ else
 fi
 
 N_STATELOST="$(grep -c . <<<"${STATELOST:-}" || true)"; [[ -n "$STATELOST" ]] || N_STATELOST=0
-if [[ "$N_STATELOST" -le "$PIPEFAIL_BAN_STATE_LOST_CEILING" ]]; then
-  pass "[3c state] $N_STATELOST file(s) end the parse unbalanced (ceiling $PIPEFAIL_BAN_STATE_LOST_CEILING) — each one's candidate lines still went through 3b, which is what makes that survivable"
+if SL_VERDICT="$(pfb_judge_state_lost "$STATELOST" "${PIPEFAIL_BAN_STATE_LOST_KNOWN[@]}")"; then
+  pass "[3c state] $N_STATELOST file(s) end the parse unbalanced, exactly the ${#PIPEFAIL_BAN_STATE_LOST_KNOWN[@]} on the known list — each one's candidate lines still went through 3b, which is what makes that survivable"
 else
-  fail "[3c state] $N_STATELOST file(s) end the parse unbalanced, over the ceiling of $PIPEFAIL_BAN_STATE_LOST_CEILING. Something new defeats the parser; confirm 3b still covers those files before raising it."
-  sed 's/^/      /' <<<"$STATELOST" | head -40
+  fail "[3c state] $N_STATELOST file(s) end the parse unbalanced and the set differs from PIPEFAIL_BAN_STATE_LOST_KNOWN. UNLISTED = something new defeats the parser (confirm 3b covers it, then fix the parse or list it); STALE = now balanced, delete the entry."
+  sed 's/^/      /' <<<"$SL_VERDICT"
 fi
 
 # An EXCEPTED site must still be a real, live exception.
@@ -645,9 +681,8 @@ for probe in "then_block.sh:4" "do_block.sh:4" "then_own_line.sh:5"; do
 done
 
 # --- 4h. A LINE ENDING INSIDE AN OPEN QUOTE. ---------------------------------
-# Any ordinary multi-line string. Instrument A resets quote state at each line
-# boundary and cannot follow this; it does not even raise STATE-LOST. Caught by the
-# reconciliation, which is the point of having one.
+# Any ordinary multi-line string. Instrument A now carries quote state across lines, so
+# this ends balanced; the reconciliation still covers the files where it cannot.
 rm -rf "$FIX"; mkdir -p "$FIX"
 printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'MSG="hello' 'world"' \
   'if seq 1 100000 | grep -q .; then :; fi' > "$FIX/openquote.sh"
@@ -724,6 +759,55 @@ if [[ -z "$(PIPEFAIL_BAN_SCANNER="$MUT_SCANNER_ABS" pfb_unresolved "$FIX")" ]]; 
   pass "[4j control GREEN] the same blinded detector reports NOTHING on the fixed form — 4j measures the difference, not a stuck RED"
 else
   fail "[4j control GREEN] the blinded run reports a finding on already-fixed code; the reconciliation over-fires"
+fi
+
+# --- 4k. A MULTI-LINE QUOTED STRING DOES NOT LOSE STATE. ---------------------
+# A single-quoted string spanning 3 lines with an unmatched `(` inside it: the
+# parens are data. Read as code (the old per-line quote reset) it left depth open.
+rm -rf "$FIX"; mkdir -p "$FIX"
+printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' "python3 -c '" 'print("(")' "'" \
+  > "$FIX/multiline_sq.sh"
+K_OUT="$(pfb_unresolved "$FIX")"
+if ! grep -q '^!STATE-LOST:' <<<"$K_OUT"; then
+  pass "[4k multi-line quote] a 3-line single-quoted string with an unmatched \`(\` ends balanced"
+else
+  fail "[4k multi-line quote] a multi-line quoted string still loses parse state"$'\n'"$(sed 's/^/      /' <<<"$K_OUT")"
+fi
+
+# --- 4l. 3c'S JUDGE, ON A FIXTURE: ONE UNLISTED UNBALANCED FILE IS RED. --------
+# Calls pfb_judge_state_lost — the SAME function section 3c calls — with an empty
+# known list, so the verdict cannot depend on how many other files are lost.
+rm -rf "$FIX"; mkdir -p "$FIX"
+printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'x=$( unbalanced' > "$FIX/lost_unlisted.sh"
+L_REC="$(pfb_unresolved "$FIX" | grep '^!STATE-LOST:' || true)"
+if L_V="$(pfb_judge_state_lost "$L_REC")"; then
+  fail "[4l judge] an unlisted unbalanced file was judged GREEN"
+elif grep -qxF 'UNLISTED lost_unlisted.sh' <<<"$L_V"; then
+  pass "[4l judge] the shared 3c judge is RED on one unlisted unbalanced file, naming it"
+else
+  fail "[4l judge] RED but did not name the file: $L_V"
+fi
+if pfb_judge_state_lost "$L_REC" lost_unlisted.sh >/dev/null; then
+  pass "[4l judge control] the same file on the list judges GREEN"
+else
+  fail "[4l judge control] a listed unbalanced file judged RED"
+fi
+S_V="$(pfb_judge_state_lost "" lost_unlisted.sh || true)"
+if grep -qxF 'STALE lost_unlisted.sh' <<<"$S_V"; then
+  pass "[4l judge stale] a listed file that ends balanced is RED, naming it"
+else
+  fail "[4l judge stale] a stale list entry was not reported"
+fi
+
+# --- 4m. 3c REALLY USES THE JUDGE PROBED IN 4l. -------------------------------
+# 4l proves the judge is right; this proves section 3c is wired to it (a 3c that
+# swapped the per-file verdict for a count would leave 4l green and the guard hollow).
+_3C_SRC="$(sed -n '/^# --- 3c\. /,/^hdr "4\. /p' -- "${BASH_SOURCE[0]}")"
+if grep -qF 'pfb_judge_state_lost "$STATELOST"' <<<"$_3C_SRC" \
+   && ! grep -qE 'N_STATELOST"? +-(le|lt|eq|ge|gt)' <<<"$_3C_SRC"; then
+  pass "[4m wiring] section 3c judges state-lost files through pfb_judge_state_lost and holds no count comparison"
+else
+  fail "[4m wiring] section 3c does not route its verdict through pfb_judge_state_lost (or compares a count)"
 fi
 
 # --- 4f. EMPTY / BROKEN POPULATION IS RED, NOT VACUOUSLY GREEN. --------------

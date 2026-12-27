@@ -12,7 +12,10 @@
  */
 import { describe, it, expect } from 'vitest';
 import { CATEGORY_TICK, categoryAxisConfig, tickCharBudget, truncateTick } from './parts';
+import { ACTOR_PREFIX_RULES } from '@mandrel/contracts';
 import { CHART_GEOMETRY } from './chartTheme';
+
+const AGENT_BRAVO = `${ACTOR_PREFIX_RULES[0].prefix}lane-bravo`;
 
 describe('categoryAxisConfig', () => {
   it('labels every band, at every gutter width a caller can ask for', () => {
@@ -88,9 +91,9 @@ describe('truncateTick', () => {
    */
   it('keeps prefix-sharing ids distinguishable', () => {
     const ids = [
-      'builder-a7e9f00d-0000-4000-8000-000000000001',
-      'builder-a7e9f00d-0000-4000-8000-000000000002',
-      'builder-a7e9f00d-0000-4000-8000-000000000003',
+      `${AGENT_BRAVO}-0000-4000-8000-000000000001`,
+      `${AGENT_BRAVO}-0000-4000-8000-000000000002`,
+      `${AGENT_BRAVO}-0000-4000-8000-000000000003`,
     ];
     const shown = ids.map((id) => truncateTick(id, 13));
     expect(new Set(shown).size).toBe(ids.length);

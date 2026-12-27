@@ -4,7 +4,7 @@
  *   ADMIN_USERNAME=admin ADMIN_PASSWORD=... node dist/scripts/createAdmin.js
  *
  * Goes through the dashboard's own user model (AuthService.createUser — the same bcrypt hashing
- * and admin_users insert as POST /auth/register), so there is no second path into admin_users.
+ * and principals insert as POST /auth/register), so there is no second path into principals.
  * Idempotent: an existing username is left untouched (its password is NOT changed).
  * Exit: 0 created or already present · 1 failed.
  */

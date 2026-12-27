@@ -9,8 +9,10 @@
  * BUILT endpoints; "Activity by actor" from LIVE `/api/sessions/contexts-by-actor`, which
  * returns the bars AND their coverage totals in ONE payload so the two cannot disagree.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useQuery } from '@tanstack/react-query';
 import type { AxiosRequestConfig } from 'axios';
+import type { TaskRangeValue } from '@mandrel/contracts';
 import { api } from '../../api';
 import type {
   SessionTrendPoint,
@@ -61,7 +63,7 @@ export function useActivityTrends(scope: AnalyticsScope) {
   return useQuery<SessionTrendPoint[]>({
     // `actor` is IN THE KEY as well as in the request. A filter that changes the answer
     // but not the cache key draws the previous actor's series under the new actor's label.
-    queryKey: ['analytics', 'trends', scope.days, scope.projectId ?? null, scope.actor ?? null],
+    queryKey: queryKeys.analytics.trends(scope.days, scope.projectId ?? null, scope.actor ?? null),
     enabled: scope.enabled,
     queryFn: () =>
       api.sessions.trends(
@@ -84,7 +86,7 @@ export function useActivityTrends(scope: AnalyticsScope) {
 export function useTaskStats({ projectId, scope, enabled, days }: AnalyticsScope) {
   const range = taskRangeParam(days);
   return useQuery<TaskStats>({
-    queryKey: ['analytics', 'taskStats', projectId ?? null, range],
+    queryKey: queryKeys.analytics.taskStats(projectId ?? null, range),
     enabled,
     queryFn: () =>
       api.tasks.stats(
@@ -122,7 +124,7 @@ export function useTaskStats({ projectId, scope, enabled, days }: AnalyticsScope
 export function useTaskLeadTime({ projectId, scope, enabled, days }: AnalyticsScope) {
   const range = taskRangeParam(days);
   return useQuery<TaskLeadTime>({
-    queryKey: ['analytics', 'taskLeadTime', projectId ?? null, range],
+    queryKey: queryKeys.analytics.taskLeadTime(projectId ?? null, range),
     enabled,
     queryFn: () =>
       api.tasks.leadTime({ range, ...(projectId ? { project_id: projectId } : {}) }, scope()),
@@ -146,11 +148,11 @@ export function useTaskLeadTime({ projectId, scope, enabled, days }: AnalyticsSc
  * and it keeps this query's cache key distinguishable from the windowed one (the range
  * control only ever produces `7d`/`30d`/`90d`, so the two can never collide).
  */
-export const UNWINDOWED_RANGE = 'all';
+export const UNWINDOWED_RANGE: TaskRangeValue = 'all';
 
 export function useOpenTaskCounts({ projectId, scope, enabled }: PageScope) {
   return useQuery<TaskStats>({
-    queryKey: ['analytics', 'taskStats', projectId ?? null, UNWINDOWED_RANGE],
+    queryKey: queryKeys.analytics.taskStats(projectId ?? null, UNWINDOWED_RANGE),
     enabled,
     queryFn: () =>
       api.tasks.stats(
@@ -170,7 +172,7 @@ export function useOpenTaskCounts({ projectId, scope, enabled }: PageScope) {
  * `all` default, i.e. NO window, which is exactly the bug this hook is fixing. The
  * translation is therefore pinned by a test rather than trusted.
  */
-export function taskRangeParam(days: RangeValue): string {
+export function taskRangeParam(days: RangeValue): TaskRangeValue {
   return `${days}d`;
 }
 
@@ -181,7 +183,7 @@ export function taskRangeParam(days: RangeValue): string {
  */
 export function useProductiveSessions({ projectId, scope, enabled, days }: AnalyticsScope) {
   return useQuery<ProductiveSession[]>({
-    queryKey: ['analytics', 'productive', projectId ?? null, days],
+    queryKey: queryKeys.analytics.productive(projectId ?? null, days),
     enabled,
     queryFn: () =>
       api.sessions.productive(
@@ -202,7 +204,7 @@ export function useProductiveSessions({ projectId, scope, enabled, days }: Analy
  */
 export function useContextsByActor(scope: AnalyticsScope) {
   return useQuery<ContextsByActor>({
-    queryKey: ['analytics', 'contextsByActor', scope.days, scope.projectId ?? null],
+    queryKey: queryKeys.analytics.contextsByActor(scope.days, scope.projectId ?? null),
     enabled: scope.enabled,
     queryFn: () =>
       api.sessions.contextsByActor(
@@ -223,7 +225,7 @@ export function useContextsByActor(scope: AnalyticsScope) {
  */
 export function useTokenPatterns(scope: AnalyticsScope) {
   return useQuery<TokenUsagePattern[]>({
-    queryKey: ['analytics', 'tokenPatterns', scope.days, scope.projectId ?? null],
+    queryKey: queryKeys.analytics.tokenPatterns(scope.days, scope.projectId ?? null),
     enabled: scope.enabled,
     queryFn: () =>
       api.sessions.tokenPatterns({ days: scope.days, projectId: scope.projectId }, scope.scope()),

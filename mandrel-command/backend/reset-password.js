@@ -36,7 +36,7 @@ async function resetPassword() {
   try {
     const hashedPassword = await bcrypt.hash(newPassword, 12);
     const result = await pool.query(
-      'UPDATE admin_users SET password_hash = $1 WHERE username = $2 RETURNING username',
+      'UPDATE principals SET password_hash = $1 WHERE username = $2 RETURNING username',
       [hashedPassword, username]
     );
 

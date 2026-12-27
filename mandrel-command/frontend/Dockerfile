@@ -1,12 +1,14 @@
 # Multi-stage build for Mandrel Command Frontend
 # Optimized React application with nginx - size and performance optimized.
 #
-# BUILD CONTEXT: the mandrel-command/ npm-workspace ROOT (set in docker-compose.yml:
-#   context: ./mandrel-command, dockerfile: frontend/Dockerfile). The workspace-root
-#   package-lock.json is the SINGLE SOURCE OF TRUTH; we install WORKSPACE-SCOPED
-#   (`npm ci -w mandrel-command-frontend`) so this image only gets the frontend's
-#   dependency tree resolved deterministically from the root lock — no backend/shared
-#   bloat. The frontend ships as a static nginx bundle, so node_modules is build-only.
+# BUILD CONTEXT: the REPO ROOT (docker-compose.yml / docker-compose.build.yml:
+#   context: ., dockerfile: mandrel-command/frontend/Dockerfile). The ROOT package-lock.json
+#   is the SINGLE SOURCE OF TRUTH (npm workspaces); we install WORKSPACE-SCOPED
+#   (`npm ci -w mandrel-command-frontend`) so this image only gets the frontend's dependency
+#   tree resolved deterministically from the root lock. The frontend imports the sibling
+#   workspace package @mandrel/contracts, built (ESM + CJS) in the builder stage; Vite bundles
+#   the ESM build. The frontend ships as a static nginx bundle, so node_modules is build-only.
+#   The ignore list is the root .dockerignore.
 
 # NODE BASE PINNED TO A PATCH: a floating `node:22-*` tag resolves to
 # whatever image the build host has CACHED — the fleet build does not --pull, so the
@@ -25,12 +27,13 @@ WORKDIR /app
 # every member and nothing here has established which remaining peer needs it; that is
 # a separate, measurable question. Do not re-justify it with the CRA story.
 COPY package.json package-lock.json .npmrc ./
-COPY backend/package.json ./backend/
-COPY frontend/package.json ./frontend/
-COPY shared/package.json ./shared/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY mcp-server/package.json ./mcp-server/
+COPY mandrel-command/backend/package.json ./mandrel-command/backend/
+COPY mandrel-command/frontend/package.json ./mandrel-command/frontend/
 
 # Install deps for ONLY the frontend workspace member, deterministic from root lock.
-RUN npm ci -w mandrel-command-frontend --include-workspace-root=false \
+RUN npm ci -w mandrel-command-frontend -w @mandrel/contracts --include-workspace-root=false \
         --ignore-scripts && \
     npm cache clean --force
 
@@ -41,17 +44,23 @@ WORKDIR /app
 # Reuse the resolved deps (hoisted to /app/node_modules + member-local under
 # /app/frontend/node_modules) and re-copy manifests so the workspace graph is intact.
 COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/frontend/node_modules ./frontend/node_modules
+COPY --from=deps /app/mandrel-command/frontend ./mandrel-command/frontend
 COPY package.json package-lock.json .npmrc ./
-COPY backend/package.json ./backend/
-COPY frontend/package.json ./frontend/
-COPY shared/package.json ./shared/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY mcp-server/package.json ./mcp-server/
+COPY mandrel-command/backend/package.json ./mandrel-command/backend/
+COPY mandrel-command/frontend/package.json ./mandrel-command/frontend/
 
 # Copy this member's source and build it. The build is VITE, not CRA
 # (frontend/package.json build = `tsc --noEmit && vite build`); react-scripts is in
 # neither dependencies nor devDependencies. Output dir is still `build`, set
 # explicitly at frontend/vite.config.ts:61, which is what the runtime stage copies.
-COPY frontend/ ./frontend/
+COPY mandrel-command/frontend/ ./mandrel-command/frontend/
+
+# Build the shared-contracts package (ESM + CJS) BEFORE the frontend: its `tsc --noEmit` and
+# the Vite bundle resolve @mandrel/contracts to packages/contracts/dist.
+COPY packages/contracts/ ./packages/contracts/
+RUN npm run build -w @mandrel/contracts
 
 # Build React application with optimizations
 ENV GENERATE_SOURCEMAP=false
@@ -69,8 +78,8 @@ RUN npm run build -w mandrel-command-frontend
 
 # Remove dev artifacts and trim the static bundle (build-only deps are discarded
 # anyway because the production stage copies ONLY frontend/build).
-RUN find frontend/build -name "*.map" -delete && \
-    find frontend/build -name "*.txt" ! -name "robots.txt" -delete
+RUN find mandrel-command/frontend/build -name "*.map" -delete && \
+    find mandrel-command/frontend/build -name "*.txt" ! -name "robots.txt" -delete
 
 # Stage 3: Nginx production runtime
 FROM nginx:1.31.8-alpine AS production
@@ -81,10 +90,10 @@ RUN apk add --no-cache \
     && rm -rf /var/cache/apk/*
 
 # Copy built React app to nginx html directory
-COPY --from=builder /app/frontend/build /usr/share/nginx/html
+COPY --from=builder /app/mandrel-command/frontend/build /usr/share/nginx/html
 
 # Install the nginx site config from a real file (listen 3000, SPA fallback, gzip)
-COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
+COPY mandrel-command/frontend/nginx.conf /etc/nginx/conf.d/default.conf
 
 # Create non-root user and adjust permissions
 RUN addgroup -g 1001 -S aidis && \

@@ -33,204 +33,66 @@ import type { AxiosRequestConfig } from 'axios';
 /**
  * A record's trust read — the CANONICAL band vocabulary (PHASE 2 item e):
  * the same bands every mcp-server recall surface renders, served by the backend's mirrored
- * canonical model (backend config/treewalkerTrustModel.ts, parity-pinned). Labels/colours
+ * canonical model, declared once in @mandrel/contracts (TRUST_BANDS). Labels/colours
  * live in pages/treewalker/config.
  */
-export type TrustLevel = 'trusted' | 'ok' | 'unproven' | 'stale' | 'superseded' | 'contradicted';
+import type { TrustBand as TrustLevel } from '@mandrel/contracts';
+export type { TrustLevel };
 
-/** The record kinds a thread node can be (colour-encoded on the canvas). */
-export type RecordKind = 'decision' | 'task' | 'context' | 'handoff';
-
-/** One node on the thread graph — a record, its kind (colour), and its trust read (ring). */
-export interface ThreadNode {
-  /** Full record id (the short id8 is derived for display). */
-  id: string;
-  kind: RecordKind;
-  title: string;
-  trust: TrustLevel;
-  /** ISO creation time (decisions: decision_date) — what a client lays the node out by. */
-  createdAt: string;
-  /** True for the spine + members; false for a GHOST cause (context the branch leans on). */
-  inBranch: boolean;
-  /** Contexts only — the context_type. */
-  contextType?: string | null;
-  /** Tasks only — the task status. */
-  status?: string | null;
-  /** Decisions only — outcome_status, null when unset. */
-  outcomeStatus?: string | null;
-  /** The highlighted spine node this thread is anchored on. */
-  isSpine?: boolean;
-  /** The "you are here" resume node. */
-  isCurrent?: boolean;
-}
-
-/**
- * One typed edge between two thread nodes. `edgeType` reuses the shared edge vocabulary
- * (config/graphEdges → EDGE_LABELS): decided_by / informs / caused / supersedes / …
+/*
+ * The thread wire types (GET .../thread) are declared once in @mandrel/contracts
+ * (treewalkerThread.ts) and shared with the backend builder; re-exported here under the
+ * names the screen already imports.
  */
-export interface ThreadEdge {
-  id: string;
-  /** Source/target are ThreadNode ids. */
-  source: string;
-  target: string;
-  edgeType: string;
-  /** links.mint_via — the derivation path that minted the edge. */
-  mintVia: string;
-  /** links.provenance_class — always 'declared' on the thread endpoint. */
-  provenance: string;
-}
+import type {
+  ThreadNode,
+  ThreadEdge,
+  ThreadAnchor,
+  ThreadGraph,
+  ThreadRecordKind as RecordKind,
+  ThreadStoryMarker as StoryMarker,
+  ThreadSpineNode as SpineNode,
+  ThreadStoryStep as StoryStep,
+  ThreadWorkedHereChange as WorkedHereChange,
+  ThreadWorkedHereRecord as WorkedHereRecord,
+} from '@mandrel/contracts';
+export type {
+  ThreadNode,
+  ThreadEdge,
+  ThreadAnchor,
+  ThreadGraph,
+  RecordKind,
+  StoryMarker,
+  SpineNode,
+  StoryStep,
+  WorkedHereChange,
+  WorkedHereRecord,
+};
 
-/**
- * A tier of the spine ribbon. `tier` is SERVER-DRIVEN vocabulary (PHASE 2):
- * the backend derives each tier from data and this client renders whatever
- * it is sent — no tier string is hardcoded here. Styling maps known tier names to
- * classes with a neutral fallback (SpineRibbon).
+/*
+ * The trunk, branch-list and Why wire types (GET .../trunk, .../branches, .../record/:id/why)
+ * are declared once in @mandrel/contracts (treewalkerMap.ts), shared with the backend.
  */
-export interface SpineNode {
-  label: string;
-  tier: string;
-  /** Optional anchor id this tier resolves to (for a jump). */
-  id?: string;
-}
-
-/** The spindle marker a story step draws (mirrors the mock's decided/informs/now/next dots). */
-export type StoryMarker = 'decided' | 'informs' | 'now' | 'next' | 'default';
-
-/** One step of the recall_thread-ordered story rail. */
-export interface StoryStep {
-  id: string;
-  kind: RecordKind;
-  title: string;
-  /** May be absent for a not-yet-walked "next" step. */
-  trust?: TrustLevel;
-  /** The relation caption ("the why · decided_by", "informs → spine", "you are here …"). */
-  relation: string;
-  /** The emphasised term inside the relation caption (the mock's `.rt`). */
-  relationTerm?: string;
-  marker: StoryMarker;
-}
-
-/** The anchor readout ("Walking <branch> · anchored on <id> · N records"). */
-export interface ThreadAnchor {
-  branchLabel: string;
-  anchorId: string;
-  recordCount: number;
-}
-
-/** The full thread the screen walks: anchor + spine lineage + graph (nodes/edges) + story. */
-export interface ThreadGraph {
-  anchor: ThreadAnchor;
-  spine: SpineNode[];
-  nodes: ThreadNode[];
-  edges: ThreadEdge[];
-  story: StoryStep[];
-  /** The trunk HEAD (newest handoff) — the real jump-to-trunk target; null = no handoffs. */
-  trunkAnchorId: string | null;
-  /** TRUE number of eligible branch members (spine included) before the server's maxMembers cap. */
-  memberTotal: number;
-  /** True when memberTotal exceeded the cap and only the newest members were returned. */
-  truncated: boolean;
-}
-
-/** One entry of the trunk timeline (newest first) — GET /api/treewalker/trunk. */
-export interface TrunkEntry {
-  id: string;
-  title: string;
-  createdAt: string;
-  /** Corroboration only (never ordering): a declared supersedes edge points at it. */
-  superseded: boolean;
-}
-
-/** The trunk timeline: FULL handoff count + bounded entries + the head id. */
-export interface TrunkTimeline {
-  count: number;
-  headId: string | null;
-  entries: TrunkEntry[];
-}
-
-/** One milestone member of a branch. */
-export interface BranchMilestone {
-  id: string;
-  createdAt: string;
-  title: string;
-}
-
-/** The share of recent records on no branch — served, never recomputed client-side. */
-export interface UnbranchedShare {
-  unbranched: number;
-  total: number;
-  windowDays: number;
-}
-
-/** One branch on the resume surface — GET /api/treewalker/branches. */
-export interface BranchSummary {
-  spineId: string;
-  spineType: 'context' | 'decision' | 'task';
-  /** The once-on-the-spine `branch:<name>` tag value, else the spine's title. */
-  name: string;
-  named: boolean;
-  members: number;
-  /** The oldest member's createdAt — where the branch's line starts on the Map. */
-  firstActiveAt: string;
-  lastActiveAt: string;
-  /** Member contexts typed 'milestone', oldest first (capped server-side) — the Map's stations. */
-  milestones: BranchMilestone[];
-  /** A session is currently standing on this branch. */
-  open: boolean;
-  /**
-   * ALWAYS true as served by GET /api/treewalker/branches (P2):
-   * a section (a spine that is itself a member of another branch) is filtered
-   * out server-side BEFORE the cap, so it never reaches this array. Kept on the wire as
-   * an explicit fact the rail still checks — defense-in-depth, not trust in an upstream
-   * filter it cannot see.
-   */
-  isTopLevel: boolean;
-  /** How many of THIS branch's own members are themselves branch spines (nested drawers). */
-  sectionCount: number;
-}
-
-/** The branch list plus the honest totals a caller needs to never mistake a capped page
- *  for the whole set (P1, an earlier decision / an earlier task; P2). */
-export interface BranchListResult {
-  branches: BranchSummary[];
-  /** TRUE count of top-level DRAWERS (sections excluded) in scope, computed over the
-   *  full population AFTER the drawer filter but BEFORE `cap` truncates the returned
-   *  array (P2). */
-  total: number;
-  /** The branch-list cap actually applied to `branches.length` this call. */
-  cap: number;
-  /** The `sinceDays` window the list was limited to (echoed by the server). */
-  sinceDays: number;
-  /** Non-archived records in the last `unbranched.windowDays` that sit on no branch. */
-  unbranched: UnbranchedShare;
-}
-
-/** A record as the Why view shows it (thread-v2 node fields, no branch membership). */
-export interface WhyNode {
-  id: string;
-  kind: RecordKind;
-  title: string;
-  createdAt: string;
-  trust: TrustLevel;
-  contextType?: string | null;
-  status?: string | null;
-  outcomeStatus?: string | null;
-}
-
-/** GET /api/treewalker/record/:id/why — one record's declared causes, spawned work, series, before. */
-export interface WhyResult {
-  record: WhyNode;
-  /** DECLARED causes only, grouped by edge type. A guessed link is never in here. */
-  causes: Array<{ edgeType: string; targets: WhyNode[] }>;
-  /** Per decision cause: the TRUE count of other records decided_by it, plus the newest few. */
-  spawned: Array<{ decisionId: string; total: number; records: WhyNode[] }>;
-  branch: { id: string; title: string } | null;
-  /** Suggested (possibly_supersedes) series, createdAt order, the record included. Empty when none. */
-  series: Array<WhyNode & { guessed: true; isCurrent: boolean }>;
-  /** Branch members just before the record, placed by TIME — not an edge. */
-  before: Array<WhyNode & { byTime: true }>;
-  counts: { declared: number; guessed: number };
-}
+import type {
+  TreewalkerTrunkEntry as TrunkEntry,
+  TreewalkerTrunkTimeline as TrunkTimeline,
+  TreewalkerBranchMilestone as BranchMilestone,
+  TreewalkerUnbranchedShare as UnbranchedShare,
+  TreewalkerBranchSummary as BranchSummary,
+  TreewalkerBranchListResult as BranchListResult,
+  WhyNode,
+  WhyResult,
+} from '@mandrel/contracts';
+export type {
+  TrunkEntry,
+  TrunkTimeline,
+  BranchMilestone,
+  UnbranchedShare,
+  BranchSummary,
+  BranchListResult,
+  WhyNode,
+  WhyResult,
+};
 
 export const treewalkerApi = {
   /** GET /api/treewalker/record/:id/why — header-scoped like every TreeWalker read; foreign record → 404. */
@@ -299,16 +161,30 @@ export const treewalkerApi = {
    */
   async getBranches(
     config?: AxiosRequestConfig,
-    query: { sinceDays?: number } = {},
+    query: { q?: string; ids?: string[]; sinceDays?: number } = {},
   ): Promise<BranchListResult> {
+    const extra: Record<string, string | number> = {};
+    if (query.sinceDays !== undefined) extra.sinceDays = query.sinceDays;
+    if (query.q !== undefined && query.q.trim() !== '') extra.q = query.q;
+    if (query.ids !== undefined && query.ids.length > 0) extra.ids = query.ids.join(',');
     const withQuery: AxiosRequestConfig | undefined =
-      query.sinceDays === undefined ? config : { ...config, params: { ...config?.params, sinceDays: query.sinceDays } };
+      Object.keys(extra).length === 0 ? config : { ...config, params: { ...config?.params, ...extra } };
     const body = await http.get<ApiEnvelope<BranchListResult>>(`/treewalker/branches`, withQuery);
     const data = unwrapData(body, 'Failed to load the branch list');
     if (!data) {
       throw new Error('Branch list payload missing in response');
     }
     return data;
+  },
+
+  /** PUT /api/treewalker/branches/:spineId/pin — pin a top-level branch (idempotent). */
+  async pin(spineId: string, config?: AxiosRequestConfig): Promise<void> {
+    await http.put(`/treewalker/branches/${encodeURIComponent(spineId)}/pin`, undefined, config);
+  },
+
+  /** DELETE /api/treewalker/branches/:spineId/pin — unpin (idempotent). */
+  async unpin(spineId: string, config?: AxiosRequestConfig): Promise<void> {
+    await http.del(`/treewalker/branches/${encodeURIComponent(spineId)}/pin`, config);
   },
 };
 

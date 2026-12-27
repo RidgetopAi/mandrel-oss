@@ -27,22 +27,17 @@
  * matches, WITHOUT forcing an 8-char floor onto the ordinary prose/tag substring
  * filter (which stays exactly as it was — see `matchesSearch`).
  */
+import { normalizeShortId, shortIdShapeRejection } from '@mandrel/contracts';
 import { navLinksConfig } from '../../config/navLinks';
 
-/** Full canonical UUID (8-4-4-4-12 hex). Mirrors the backend `isFullUuid`. */
-const FULL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** A run of hex with dashes allowed (a pasted full or dashed-partial id). */
-const HEX_WITH_DASHES = /^[0-9a-f-]+$/i;
-
 /**
- * Strip dashes + lowercase — mirrors the backend resolver's `normalizeShortId`, so the
+ * Trim, then the shared `normalizeShortId` (strip dashes + lowercase), so the
  * id sent to `/api/resolve/:id` is the canonical dash-stripped form (the backend
  * re-normalizes anyway; normalizing here keeps the react-query key stable across the
  * dashed/undashed forms of the same id).
  */
 export function normalizeSearchId(query: string): string {
-  return query.trim().replace(/-/g, '').toLowerCase();
+  return normalizeShortId(query.trim());
 }
 
 /**
@@ -55,7 +50,5 @@ export function isServerResolvableId(query: string): boolean {
   if (typeof query !== 'string') return false;
   const q = query.trim();
   if (!q) return false;
-  if (FULL_UUID.test(q)) return true;
-  if (!HEX_WITH_DASHES.test(q)) return false;
-  return normalizeSearchId(q).length >= navLinksConfig.shortIdMinLength;
+  return shortIdShapeRejection(q, navLinksConfig.shortIdMinLength) === null;
 }

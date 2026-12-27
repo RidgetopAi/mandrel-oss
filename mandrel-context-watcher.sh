@@ -72,12 +72,6 @@ collect_debug_context() {
             echo -e "${RED}✗ MCP Server: NOT RUNNING${NC}"
         fi
 
-        # Check for MCP server in port registry
-        if [[ -f "run/port-registry.json" ]]; then
-            echo "--- Port Registry Status ---"
-            cat run/port-registry.json 2>/dev/null || echo "Could not read port registry"
-        fi
-
         # Check for recent MCP server logs
         if [[ -f "mcp-server/server.log" ]]; then
             echo "--- Recent MCP Logs (last 30 lines) ---"
@@ -120,7 +114,7 @@ collect_debug_context() {
 
         echo "=== TYPESCRIPT BUILD STATUS ==="
         # Check if tsconfig files exist
-        for tsconfig in mcp-server/tsconfig.json mandrel-command/frontend/tsconfig.json mandrel-command/backend/tsconfig.json mandrel-command/shared/tsconfig.json; do
+        for tsconfig in mcp-server/tsconfig.json mandrel-command/frontend/tsconfig.json mandrel-command/backend/tsconfig.json; do
             if [[ -f "$tsconfig" ]]; then
                 echo "✓ $tsconfig exists"
             else

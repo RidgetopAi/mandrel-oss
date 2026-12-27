@@ -1,0 +1,51 @@
+.rowShort,
+.rowFull {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.rowFull {
+  flex-wrap: wrap;
+  margin-top: var(--sp-2);
+}
+.label {
+  font-size: var(--fs-label);
+  color: var(--tx-3);
+}
+.hint {
+  color: var(--tx-4);
+}
+.id {
+  font-family: var(--mono);
+  font-size: var(--fs-label);
+  color: var(--tx-3);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.btn {
+  font: inherit;
+  font-size: var(--fs-label);
+  color: var(--tx-2);
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: 0 var(--sp-2);
+  cursor: pointer;
+}
+.btn:hover {
+  border-color: var(--line-2);
+  color: var(--tx);
+}
+.btn:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+.live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

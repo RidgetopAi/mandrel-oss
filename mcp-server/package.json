@@ -1,6 +1,6 @@
 {
   "name": "mandrel-mcp-server",
-  "version": "0.74.0",
+  "version": "0.83.62",
   "description": "Mandrel Development Intelligence System - MCP Server for persistent context management",
   "main": "dist/main.js",
   "type": "module",
@@ -17,7 +17,7 @@
     "test:integration": "vitest run tests/integration",
     "test:contracts": "vitest run src/tests/httpContract.test.ts",
     "test:consolidation": "vitest run src/tests/complexity-consolidation.test.ts --reporter=verbose",
-    "lint": "eslint --max-warnings=-1 . && cd .. && eslint --no-config-lookup --config mcp-server/eslint.roottrees.config.mjs --max-warnings=-1 scripts evals",
+    "lint": "eslint --max-warnings=-1 . && cd .. && eslint --no-config-lookup --config mcp-server/eslint.roottrees.config.mjs --max-warnings=-1 scripts evals packages/contracts/src packages/contracts/scripts",
     "type-check": "tsc -p tsconfig.typecheck.json",
     "format": "prettier --write 'src/**/*.{ts,js,json}'",
     "db:create": "node scripts/create-database.js",
@@ -26,7 +26,8 @@
     "db:reset": "npm run db:drop && npm run db:create && npm run db:migrate && npm run db:seed",
     "mcp:validate": "node scripts/validate-mcp.js",
     "mcp:test": "node scripts/test-mcp.js",
-    "docs:config": "tsx scripts/gen-config-reference.ts"
+    "docs:config": "tsx scripts/gen-config-reference.ts",
+    "db:types": "tsx scripts/gen-core-table-types.ts"
   },
   "keywords": [
     "mcp",
@@ -59,21 +60,17 @@
   },
   "dependencies": {
     "@better-auth/oauth-provider": "^1.6.20",
+    "@mandrel/contracts": "*",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@xenova/transformers": "^2.17.2",
     "better-auth": "^1.6.20",
-    "bullmq": "^5.34.8",
     "dotenv": "^16.4.0",
     "dotenv-safe": "^9.1.0",
     "express": "^5.1.0",
-    "json-rpc-2.0": "^1.7.1",
-    "nearley": "^2.20.1",
+    "kysely": "0.28.17",
     "pg": "^8.12.0",
-    "pgvector": "^0.2.0",
     "sharp": "^0.35.1",
-    "simple-git": "^3.28.0",
     "umap-js": "^1.4.0",
-    "zod": "^3.25.76",
-    "zod-to-json-schema": "^3.25.2"
+    "zod": "^4.4.3"
   }
 }

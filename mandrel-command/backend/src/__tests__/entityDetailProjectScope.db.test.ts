@@ -12,9 +12,8 @@
  *
  * Measured with a zero-grant non-admin and ids seeded into a project it holds no grant on:
  * `/api/tasks/:id`, `/api/contexts/:id`, `/api/sessions/:id`,
- * `/api/session-code/session/:sessionId`, `/api/treewalker/:anchorId/thread` and
- * `/api/resolve/:id` all answered 200 with the victim's rows; `/api/r/:id` answered 302 to
- * `/tasks/<id>`, which discloses the id is real and what kind of record it is.
+ * `/api/treewalker/:anchorId/thread` and `/api/resolve/:id` all answered 200 with the
+ * victim's rows; `/api/r/:id` answered 302 to `/tasks/<id>`, which discloses the id is real and what kind of record it is.
  *
  * =============================================================================
  * THE POPULATION, AND WHY IT IS THE WHOLE ONE (C3)
@@ -102,22 +101,6 @@ const NOT_PROJECT_SCOPED: ReadonlyArray<{ path: string; why: string }> = [
     path: '/api/monitoring/services/:serviceName',
     why: 'a service health probe. The param names a PROCESS, not a record; no project owns it.',
   },
-  {
-    path: '/api/naming/check/:name',
-    why: 'a name-availability check against the naming registry; the param is a NAME, not a record id.',
-  },
-  {
-    path: '/api/naming/suggest/:name',
-    why: 'name suggestions from a NAME; same reason as /check/:name.',
-  },
-  {
-    path: '/api/naming/:id',
-    why:
-      'the naming registry is a single hardcoded bootstrap project (controllers/naming.ts:491 ' +
-      'pins one project uuid for the whole surface), so there is no per-caller project scope ' +
-      'to enforce here yet. NOT a clean bill of health: it is out of this task\'s scope and is ' +
-      'reported as uncovered rather than silently omitted.',
-  },
 ];
 
 // ── the derivation ─────────────────────────────────────────────────────────────────────
@@ -191,14 +174,14 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
       await pool.query(`DELETE FROM ${t} WHERE id = ANY($1::uuid[])`, [allIds]);
       await pool.query(`DELETE FROM ${t} WHERE project_id = ANY($1::uuid[])`, [[P_VICTIM, P_GRANTED]]);
     }
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_VICTIM, P_GRANTED]]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
 
@@ -250,13 +233,13 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
     );
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active) VALUES
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active) VALUES
         ($1,'entadmin','entadmin@x.test',$4,'admin',true),
         ($2,'entgrant','entgrant@x.test',$4,'user',true),
         ($3,'entzero','entzero@x.test',$4,'user',true)`,
       [U_ADMIN, U_GRANT, U_ZERO, '$2b$04$notarealhashnotarealhashno']
     );
-    await pool.query('INSERT INTO user_project_access (user_id, project_id) VALUES ($1,$2)', [
+    await pool.query('INSERT INTO project_members (user_id, project_id) VALUES ($1,$2)', [
       U_GRANT, P_GRANTED,
     ]);
 
@@ -279,14 +262,14 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
     for (const t of ['tasks', 'contexts', 'technical_decisions', 'sessions']) {
       await pool.query(`DELETE FROM ${t} WHERE id = ANY($1::uuid[])`, [allIds]);
     }
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_VICTIM, P_GRANTED]]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [
       [U_ADMIN, U_GRANT, U_ZERO],
     ]);
     // CLOSE THE POOL — see the note in unscopedListProjectScope.db.test.ts. An open pool
@@ -303,7 +286,7 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
   describe('the population', () => {
     it('every parameterised GET route is either attacked or declared unscoped — no third state', () => {
       // NON-EMPTY TRAPS on both halves.
-      expect(PARAM_ROUTES.length).toBeGreaterThan(25);
+      expect(PARAM_ROUTES.length).toBeGreaterThan(21);
       expect(UNDER_ATTACK.length).toBeGreaterThan(18);
 
       // DENY BY DEFAULT: the exempt list may only name routes that really exist, so a
@@ -326,9 +309,6 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
         '/api/decisions/:id',
         '/api/decisions/:id/links',
         '/api/sessions/:id',
-        '/api/session-code/session/:sessionId',
-        '/api/session-code/commits/:sessionId',
-        '/api/session-code/metrics/:sessionId',
         '/api/git/session/:sessionId/stats',
         '/api/v2/sessions/:sessionId/files',
         '/api/treewalker/:anchorId/thread',
@@ -417,9 +397,6 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
       [`/api/contexts/${G.context}/links`, false],
       [`/api/contexts/${G.context}/related`, false],
       [`/api/sessions/${G.session}`, true],
-      [`/api/session-code/session/${G.session}`, true],
-      [`/api/session-code/commits/${G.session}`, false],
-      [`/api/session-code/metrics/${G.session}`, false],
       [`/api/git/session/${G.session}/stats`, false],
       [`/api/treewalker/${G.context}/thread`, false],
       [`/api/resolve/${G.task}`, true],
@@ -447,9 +424,6 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
     // would notice — every other fixture row has an owner.
     for (const url of [
       `/api/sessions/${ORPHAN_SESSION}`,
-      `/api/session-code/session/${ORPHAN_SESSION}`,
-      `/api/session-code/commits/${ORPHAN_SESSION}`,
-      `/api/session-code/metrics/${ORPHAN_SESSION}`,
       `/api/git/session/${ORPHAN_SESSION}/stats`,
     ]) {
       const zero = await hit(url, 'zero');
@@ -484,7 +458,6 @@ describeDb('by-id reads are authorized against the record\'s project', () => {
       '/api/contexts/:id',
       '/api/sessions/:id',
       '/api/decisions/:id',
-      '/api/session-code/session/:sessionId',
       '/api/git/session/:sessionId/stats',
       '/api/treewalker/:anchorId/thread',
       '/api/projects/:id',

@@ -44,21 +44,9 @@ if ps -p $MANDREL_PID > /dev/null 2>&1; then
     echo "   • Claude Code → HTTP:8080 directly ✅"
     echo "   • Direct STDIO: DISABLED (clean!)"
 
-    # Check port registry for actual assigned port
-    sleep 2
-    if [ -f run/port-registry.json ]; then
-        ACTUAL_PORT=$(cat run/port-registry.json | grep -o '"port":[0-9]*' | head -1 | cut -d':' -f2)
-        if [ -n "$ACTUAL_PORT" ]; then
-            echo ""
-            echo "🏥 Health: curl http://localhost:${ACTUAL_PORT}/healthz"
-        else
-            echo ""
-            echo "🏥 Health: curl http://localhost:8080/healthz"
-        fi
-    else
-        echo ""
-        echo "🏥 Health: curl http://localhost:8080/healthz"
-    fi
+    # The health port is the configured one (MANDREL_MCP_PORT, default 8080)
+    echo ""
+    echo "🏥 Health: curl http://localhost:${MANDREL_MCP_PORT:-8080}/healthz"
 
     echo "🛑 Stop: ./stop-mandrel.sh"
 else

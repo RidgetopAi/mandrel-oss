@@ -57,13 +57,14 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
 import { INFERENCE_THRESHOLD } from '../config/reliableThreadingConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 const responseText = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 function parseId(resp: any): string {
@@ -82,7 +83,7 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `sk4-prov-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
   return { projectId, conn };
 }
 
@@ -276,7 +277,7 @@ describe('SK4 — every edge minted through a real tool call carries its mint_vi
 
     // supersededBy is a decision_UPDATE param (decision_record rejects it in strict mode),
     // so the superseded_by column mirror is exercised where it actually lives.
-    const upd = await viaTool('decision_update', { decisionId: id8(newer), supersededBy: id8(older) }, conn);
+    const upd = await viaTool('decision_update', { decisionId: id8(older), supersededBy: id8(newer) }, conn);
     expect(upd.isError).not.toBe(true);
     expect(await viasOf(newer)).toContain(EDGE_MINT_VIA.decisionSupersededBy);
   });

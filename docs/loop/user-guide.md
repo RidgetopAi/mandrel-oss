@@ -96,6 +96,24 @@ Every plan, worker and critic Claude run also logs one cost line to stderr:
 `claude run: role=<role> punch=<id8> cost=$<total_cost_usd>`. The `tick:` summary line adds the tick's
 run count and summed cost.
 
+## Bring your own builder
+
+Another agent (Amp, for example) can build the punches while the runner only verifies and merges. Set
+`"worker": { "enabled": false }` in the config. The tick then never claims or builds a `ready` punch;
+the critic and the merger run as usual, and `doctor` reports `worker: off (critic + merge only)`.
+
+The builder does this for each punch:
+
+1. **Claim** the punch on the board.
+2. **Push** its branch to the repo's remote (the one named by `repos.<tag>.remote`, `origin` by default).
+3. **Record** `punch.branch` and `punch.sha` (the pushed head) on the punch.
+4. **Move** the punch to `verifying`.
+
+The runner then verifies and merges. When the sha is not in the runner's checkout, the critic fetches
+`punch.branch` from the remote before checking it out. If the sha is still missing, the verdict is
+COULD-NOT-MEASURE with the reason `builder branch not pushed`, not FAIL: push the branch and the next tick
+verifies it.
+
 ## Reading a critic verdict
 
 The critic writes `verdict.json` (the source of record) into `<workdir>/critic/<id8>/evidence/`, and

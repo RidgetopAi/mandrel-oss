@@ -120,6 +120,59 @@ function missingDoneWhenClauseFields(clause: unknown, index: number, missing: st
 }
 
 /**
+ * THE ONE CLAUSE-SHAPE VALIDATOR. Returns the field paths of every malformed
+ * clause (`doneWhen[<i>].text|owner|proof`, or `doneWhen[<i>]` for a non-object entry), `[]`
+ * when `doneWhen` is not an array or every clause is well-formed. Pure. Both the ready gate
+ * (`missingPunchFields` / `assertPunchComplete`) and the any-stage write check
+ * (`assertDoneWhenShape` / `assertWriteDoneWhenShape`) go through THIS function — there is no
+ * second copy of the rule.
+ */
+export function doneWhenClauseProblems(doneWhen: unknown): string[] {
+  if (!Array.isArray(doneWhen)) return [];
+  const problems: string[] = [];
+  doneWhen.forEach((clause, i) => missingDoneWhenClauseFields(clause, i, problems));
+  return problems;
+}
+
+/**
+ * Typed refusal for a malformed `doneWhen` clause on ANY write, at ANY stage.
+ * A subclass of PunchIncompleteError so every route that already maps PUNCH_INCOMPLETE to a
+ * structured refusal (`missing` = the clause field paths) carries it unchanged. The message
+ * is identical whether the ready gate or the any-stage check raised it.
+ */
+export class PunchDoneWhenShapeError extends PunchIncompleteError {
+  constructor(tool: string, problems: readonly string[]) {
+    super(tool, problems);
+    this.message =
+      `${tool}: refusing to write metadata.punch.doneWhen — invalid clause field(s): ${problems.join(', ')}. ` +
+      `NOTHING WAS WRITTEN. Each clause needs a non-empty text and owner 'lane' or 'human'; ` +
+      `a 'lane' clause also needs a non-empty proof. [PUNCH_INCOMPLETE]`;
+    this.name = 'PunchDoneWhenShapeError';
+  }
+}
+
+/** Throws PunchDoneWhenShapeError when `doneWhen` is an array holding a malformed clause. Any stage. */
+export function assertDoneWhenShape(tool: string, doneWhen: unknown): void {
+  const problems = doneWhenClauseProblems(doneWhen);
+  if (problems.length > 0) throw new PunchDoneWhenShapeError(tool, problems);
+}
+
+/**
+ * Validates the `doneWhen` a WRITE carries — via the `punch` argument and/or
+ * `metadata.punch` — at every stage. Only the incoming value is judged (a write that does not
+ * touch doneWhen is unaffected; the ready gate still judges the merged state). A legacy bare
+ * string, null (delete) and undefined pass here: they are only refused at `ready`.
+ */
+export function assertWriteDoneWhenShape(
+  tool: string,
+  punch: Record<string, any> | undefined | null,
+  metadata: Record<string, any> | undefined | null,
+): void {
+  assertDoneWhenShape(tool, punch?.doneWhen);
+  assertDoneWhenShape(tool, (metadata?.[PUNCH_METADATA_KEY] as PunchFields | undefined)?.doneWhen);
+}
+
+/**
  * Computes which required fields are missing for a would-be `stage='ready'` row. Returns
  * `[]` when complete. Pure — no throw — so both the single-row gate (`assertPunchComplete`)
  * and the bulk gate (which must collect per-row results before deciding whether to refuse
@@ -152,7 +205,7 @@ export function missingPunchFields(
   } else if (!Array.isArray(doneWhen) || doneWhen.length === 0) {
     missing.push('doneWhen');
   } else {
-    doneWhen.forEach((clause, i) => missingDoneWhenClauseFields(clause, i, missing));
+    missing.push(...doneWhenClauseProblems(doneWhen));
   }
 
   if (!punch.proofKind || String(punch.proofKind).trim() === '') missing.push('proofKind');
@@ -181,6 +234,9 @@ export function assertPunchComplete(
   projectResolved: boolean,
 ): void {
   if (resultingStage !== PUNCH_GATE_STAGE) return;
+
+  // Clause shape first, through the SAME validator + error the any-stage write check uses.
+  assertDoneWhenShape(tool, (mergedMetadata?.[PUNCH_METADATA_KEY] as PunchFields | undefined)?.doneWhen);
 
   const missing = missingPunchFields(resultingTitle, mergedMetadata, projectResolved);
   if (missing.length > 0) throw new PunchIncompleteError(tool, missing);

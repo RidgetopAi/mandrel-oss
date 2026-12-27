@@ -5,6 +5,7 @@
  * and the typed-edge links feed the thread box (the moat) from REAL graph edges. NO
  * axios/generated clients here.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { UsePageProject } from '../../hooks/usePageProject';
@@ -56,7 +57,7 @@ export interface DecisionListParams {
 export function useDecisionList(params: DecisionListParams) {
   const query = params.query.trim();
   return useQuery<DecisionSearchResult>({
-    queryKey: ['decisions', 'list', params.projectId, query, params.status],
+    queryKey: queryKeys.decisions.list(params.projectId, query, params.status),
     queryFn: () =>
       api.decisions.search(
         {
@@ -84,7 +85,7 @@ export function useDecisionStats(
   enabled = true
 ) {
   return useQuery<DecisionStats>({
-    queryKey: ['decisions', 'stats', projectId],
+    queryKey: queryKeys.decisions.stats(projectId),
     queryFn: () => api.decisions.stats(undefined, scope()),
     enabled,
     staleTime: DECISIONS_CONFIG.staleTimeMs,
@@ -99,7 +100,7 @@ export function useDecisionStats(
  */
 export function useDecision(id: string | null) {
   return useQuery<Decision>({
-    queryKey: ['decisions', 'detail', id],
+    queryKey: queryKeys.decisions.detail(id),
     queryFn: () => api.decisions.get(id as string),
     enabled: Boolean(id),
     staleTime: DECISIONS_CONFIG.staleTimeMs,
@@ -112,7 +113,7 @@ export function useDecision(id: string | null) {
  */
 export function useDecisionLinks(id: string | null) {
   return useQuery<RecordLink[]>({
-    queryKey: ['decisions', 'links', id],
+    queryKey: queryKeys.decisions.links(id),
     queryFn: () => api.decisions.links(id as string),
     enabled: Boolean(id),
     staleTime: DECISIONS_CONFIG.staleTimeMs,
@@ -144,8 +145,8 @@ export function useUpdateDecision(scope: RequestScope) {
     mutationFn: ({ id, updates }: { id: string; updates: DecisionUpdate }) =>
       api.decisions.update(id, updates, scope()),
     onSuccess: (_data, { id }) => {
-      qc.invalidateQueries({ queryKey: ['decisions', 'list'] });
-      qc.invalidateQueries({ queryKey: ['decisions', 'detail', id] });
+      qc.invalidateQueries({ queryKey: queryKeys.decisions.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.decisions.detail(id) });
     },
   });
 }

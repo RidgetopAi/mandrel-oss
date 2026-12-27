@@ -11,7 +11,7 @@
  *                           (`X-Mandrel-Project` header  >  `MANDREL_PROJECT_ID` env;
  *                           see config/projectBindingConfig.ts).
  *   rung 3  INTERACTIVE   — the connection's current project
- *                           (projectHandler.initializeSession → getCurrentProjectId),
+ *                           (projectHandler.getCurrentProjectId, the principal's ladder),
  *                           i.e. what `project_switch` sets. THE HUMAN PATH.
  *
  * NO SILENT FALLBACK BETWEEN RUNGS. That is the whole point:
@@ -53,14 +53,14 @@
  *
  * NOT a replacement for the SERVER-side fix. an earlier Task ([Identity 2/3])
  * makes the connection's current project an ACTOR-KEYED PERSISTED default and
- * deletes the connection-keyed Map + the shared `http-default` slot. That is rung 3's
+ * deletes the connection-keyed Map + the shared header-less slot. That is rung 3's
  * permanent fix and it stays the plan. This module deliberately does not touch rung 3's
  * storage at all — it only decides which rung wins — so the two compose instead of
  * becoming a third source of truth.
  */
 
-import { projectHandler } from '../handlers/project.js';
-import { logger } from '../utils/logger.js';
+import { resolveProject } from './projectLookup.js';
+import { logger } from '../utils/logger.js'; import { opCall } from './callerOpCall.js';
 import { declaredParamKeys } from '../middleware/validation.js';
 import { PROJECT_REF_CONTRACT_PHRASE } from '../config/projectParamContract.js';
 import {
@@ -471,7 +471,7 @@ export class ProjectArgUnresolvedError extends ProjectBindingError {
       `Project '${requestedIdentifier}' named in '${paramName}' on '${toolName}' does not match ` +
         `any project (by id or by name). Refusing to run the call against an unresolved project ` +
         `scope — that is how a write lands nowhere and a reference silently fails to resolve.` +
-        `\n\n💡 Use project_list to see available projects, then pass an existing project id ` +
+        `\n\n💡 Use ${opCall('project_list')} to see available projects, then pass an existing project id ` +
         `(recommended — a rename cannot break it) or name as '${paramName}'.`,
       PROJECT_BINDING_ERROR_CODES.ARG_UNRESOLVED,
       // 404, for the same reason as TARGET_UNRESOLVED — this is its UNBOUND twin, and two
@@ -506,7 +506,7 @@ export class ProjectArgBlankError extends ProjectBindingError {
         `project is current": on a write that is how a row lands in a project the caller ` +
         `never chose.` +
         `\n\n💡 Either OMIT '${paramName}' entirely (to use the current project) or pass a ` +
-        `real ${PROJECT_REF_CONTRACT_PHRASE.toLowerCase()}; project_list shows both.`,
+        `real ${PROJECT_REF_CONTRACT_PHRASE.toLowerCase()}; ${opCall('project_list')} shows both.`,
       PROJECT_BINDING_ERROR_CODES.ARG_BLANK,
       // 400. The message above already says it in prose — "This is the argument, not a
       // server fault — retrying the same call cannot succeed" — and the transport spent this
@@ -591,7 +591,7 @@ export interface ProjectBindingResolution {
  * `projectHandler.getProject` already accepts both; null means "no such project".
  */
 async function lookup(identifier: string): Promise<{ id: string; name: string } | null> {
-  const p = await projectHandler.getProject(identifier);
+  const p = await resolveProject(identifier);
   return p ? { id: p.id, name: p.name } : null;
 }
 

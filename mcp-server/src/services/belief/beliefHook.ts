@@ -28,16 +28,13 @@
  * │    writes call this — there is NO backfill here (see scripts/beliefBackfill.ts).        │
  * └────────────────────────────────────────────────────────────────────────────────────────┘
  *
- * QUEUE INFRA CHOICE (documented per spec): the repo HAS BullMQ (services/queueManager.ts,
- * Redis-backed) but it is initialized BEST-EFFORT (backgroundServices wraps getQueueManager
- * in a try/catch that only WARNS on failure) — Redis is effectively OPTIONAL, and the tenant
- * fleet is not guaranteed to run it. Backing a FAIL-SAFE-critical write-path hook on an
- * optional external service is the wrong trade: a Redis outage could hang enqueues
- * (maxRetriesPerRequest:null) or silently drop belief work with no local visibility, and
- * BullMQ's worker runs IN-PROCESS here anyway (no isolation benefit — the adjudicator shares
- * this box + the embedder regardless). So BL-9 uses a SELF-CONTAINED bounded in-process async
- * queue: zero external deps, cannot hang on a Redis outage, and gives EXACTLY the single-flight
- * + depth-cap + drop-with-log semantics the spec demands. Flagged for the coordinator in the return.
+ * QUEUE INFRA CHOICE (documented per spec): the server has no external job queue and does not
+ * use Redis. Backing a FAIL-SAFE-critical write-path hook on an external service would be the
+ * wrong trade anyway: an outage could hang enqueues or silently drop belief work with no local
+ * visibility, and a worker runs IN-PROCESS here regardless (no isolation benefit — the
+ * adjudicator shares this box + the embedder). So this hook uses a SELF-CONTAINED bounded
+ * in-process async queue: zero external deps, and EXACTLY the single-flight + depth-cap +
+ * drop-with-log semantics the spec demands.
  */
 
 import { BELIEF_CONFIG, SUPERSESSION_MODE, describeSupersessionMode } from '../../config/beliefConfig.js';

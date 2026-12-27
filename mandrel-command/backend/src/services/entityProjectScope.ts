@@ -62,6 +62,7 @@
 import { db as pool } from '../database/connection';
 import { ProjectAccessService } from './projectAccess';
 import { isValidUuid } from '../utils/uuid';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 /**
  * ── THE POPULATION ───────────────────────────────────────────────────────────────────
@@ -181,7 +182,7 @@ export function authorizeEntityPathParam(kind: EntityParamKind) {
 
     // Admin holds every project by definition; skip the lookup entirely so an admin's
     // detail read costs exactly what it did before.
-    if (user.role === 'admin') {
+    if (roleReachesEveryProject(user.role)) {
       next();
       return;
     }

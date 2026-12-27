@@ -51,7 +51,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { TASK_LIST_SORTS } from '../config/blockedOnConfig.js';
 import { TASK_ROW_VIEW_OMITS } from '../services/serializers/taskSerializer.js';
 
@@ -66,7 +66,7 @@ async function viaPublicTool(toolName: string, rawArgs: any): Promise<any> {
 
 function shapeOf(tool: 'task_create' | 'task_update'): Record<string, any> {
   const s: any = validationSchemas[tool];
-  return (s.shape ?? s._def.schema.shape) as Record<string, any>;
+  return s.shape as Record<string, any>;
 }
 
 /**
@@ -318,12 +318,12 @@ describe('"what is due in the next N days" is answerable through task_list', () 
 
   test('the advertised sort vocabulary and the accepted one are one declaration', async () => {
     const s: any = validationSchemas.task_list;
-    const shape = (s.shape ?? s._def.schema.shape) as Record<string, any>;
+    const shape = s.shape as Record<string, any>;
     let node: any = shape.sort;
-    for (let i = 0; i < 8 && node?._def && !Array.isArray(node._def.values); i++) {
-      node = node._def.innerType ?? node._def.schema ?? node._def.type;
+    for (let i = 0; i < 8 && node?._def && !node._def.entries; i++) {
+      node = node._def.innerType;
     }
-    expect(node._def.values).toEqual([...TASK_LIST_SORTS]);
+    expect(node.options).toEqual([...TASK_LIST_SORTS]);
   });
 });
 

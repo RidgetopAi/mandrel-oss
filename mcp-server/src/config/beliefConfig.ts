@@ -840,9 +840,9 @@ export const BELIEF_SUBQ_CONFIG: BeliefSubqConfig = {
  * The provenance label stamped on every `supersedes` edge the belief adjudicator mints
  * (links.created_by) — so an auto-minted belief edge is always distinguishable from an
  * explicitly-curated one and is trivially revertible (design §9d). A trusted constant
- * (never user input).
+ * (never user input). Declared ONCE in @mandrel/contracts (shared with the Command backend).
  */
-export const BELIEF_EDGE_CREATED_BY = 'auto:belief-adjudicator';
+export { BELIEF_EDGE_CREATED_BY } from '@mandrel/contracts';
 
 /**
  * BELIEF ATTEMPT LEDGER config (observability) — the knobs for the append-only

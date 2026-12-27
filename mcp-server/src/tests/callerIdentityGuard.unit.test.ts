@@ -77,6 +77,22 @@ describe('G2 — an unidentified ambient WRITE must carry an explicit project', 
   });
 });
 
+describe('G2 — project_create is EXEMPT (it creates a new project and consults no ambient scope)', () => {
+  test('unidentified + no explicit project → permitted, while context_store with the same input is still rejected', () => {
+    const input = { identified: false, hasExplicitProject: false };
+    expect(callerIdentityRejection({ toolName: 'project_create', ...input })).toBeNull();
+    expect(callerIdentityRejection({ toolName: WRITE, ...input })).toBeInstanceOf(AmbientWriteUnidentifiedError);
+  });
+
+  test('the exemption is G2 only: the other header-less ops without a project param stay guarded', () => {
+    for (const toolName of ['session_end', 'session_pin', 'thread_clear']) {
+      expect(
+        callerIdentityRejection({ toolName, identified: false, hasExplicitProject: false })
+      ).toBeInstanceOf(AmbientWriteUnidentifiedError);
+    }
+  });
+});
+
 describe('G3 — reads are untouched', () => {
   test('an unidentified READ is permitted with or without an explicit project', () => {
     for (const hasExplicitProject of [true, false]) {

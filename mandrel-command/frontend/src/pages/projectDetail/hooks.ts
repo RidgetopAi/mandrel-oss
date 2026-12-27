@@ -5,6 +5,7 @@
  * update mutation writes through the same client. NO axios / generated / old useProjects
  * hooks here.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { ProjectEntity, CreateProjectRequest } from '../../api/generated';
@@ -55,7 +56,7 @@ export interface ProjectSession {
 /** GET /api/projects/:id — the project record (vital signs live on the row). */
 export function useProjectRecord(id: string | null | undefined) {
   return useQuery<ProjectEntity>({
-    queryKey: ['projects', 'detail', id],
+    queryKey: queryKeys.projects.detail(id),
     queryFn: () => api.projects.get(id as string),
     enabled: Boolean(id),
     staleTime: PROJECT_DETAIL_CONFIG.recordStaleMs,
@@ -65,7 +66,7 @@ export function useProjectRecord(id: string | null | undefined) {
 /** GET /api/projects/:id/insights — task/decision/context/git breakdown. */
 export function useProjectInsights(id: string | null | undefined) {
   return useQuery<ProjectDetailInsights>({
-    queryKey: ['projects', 'insights', id],
+    queryKey: queryKeys.projects.insights(id),
     queryFn: () => api.projects.insights(id as string) as Promise<ProjectDetailInsights>,
     enabled: Boolean(id),
     staleTime: PROJECT_DETAIL_CONFIG.insightsStaleMs,
@@ -75,7 +76,7 @@ export function useProjectInsights(id: string | null | undefined) {
 /** GET /api/projects/:id/sessions — the project's context-based sessions. */
 export function useProjectSessions(id: string | null | undefined) {
   return useQuery<ProjectSession[]>({
-    queryKey: ['projects', 'sessions', id],
+    queryKey: queryKeys.projects.sessions(id),
     queryFn: () => api.projects.sessions(id as string) as Promise<ProjectSession[]>,
     enabled: Boolean(id),
     staleTime: PROJECT_DETAIL_CONFIG.sessionsStaleMs,
@@ -88,7 +89,7 @@ export function useProjectSessions(id: string | null | undefined) {
  */
 export function useProjectDecisions(id: string | null | undefined) {
   return useQuery<Decision[]>({
-    queryKey: ['projects', 'decisions', id],
+    queryKey: queryKeys.projects.decisions(id),
     queryFn: async () => {
       const res = await api.decisions.search({
         project_id: id as string,
@@ -109,9 +110,9 @@ export function useUpdateProject(id: string | null | undefined) {
     mutationFn: (updates: Partial<CreateProjectRequest>) =>
       api.projects.update(id as string, updates),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['projects', 'detail', id] });
-      qc.invalidateQueries({ queryKey: ['projects', 'list'] });
-      qc.invalidateQueries({ queryKey: ['projects', 'insights', id] });
+      qc.invalidateQueries({ queryKey: queryKeys.projects.detail(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.projects.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.projects.insights(id) });
     },
   });
 }

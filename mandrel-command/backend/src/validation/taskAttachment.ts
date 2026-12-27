@@ -9,10 +9,7 @@ import { z } from 'zod';
 import {
   ATTACHMENT_KINDS,
   AttachmentKind,
-  DEFAULT_ATTACHMENT_FILENAME,
   DEFAULT_ATTACHMENT_KIND,
-  MAX_ATTACHMENT_FILENAME_CHARS,
-  MAX_ATTACHMENT_FILENAME_EXT_CHARS,
   MAX_BULK_ATTACHMENT_IDS,
 } from '../config/taskAttachments';
 import { isValidUuid } from '../utils/uuid';
@@ -66,33 +63,4 @@ export function parseBulkAttachmentIds(
   // De-duplicated, lowercased — matches how every other id lookup on this surface
   // normalizes before querying (see middleware/taskAttachmentAuthz.ts).
   return { ok: true, ids: [...new Set(parts.map((id) => id.toLowerCase()))] };
-}
-
-/**
- * The filename boundary. Everything that reaches `task_attachments.filename` passes
- * through here (the service calls it, so a direct service caller is covered too):
- *  - control characters (NUL, CR, LF, TAB, DEL, ...) are STRIPPED. A stored CR/LF made
- *    every later `GET /attachments/:id` for that row throw inside `res.set(...)` — a
- *    permanently unreadable attachment from one bad upload name (Reviewer #4c).
- *  - bounded to MAX_ATTACHMENT_FILENAME_CHARS code points, keeping a short extension,
- *    instead of letting pg's varchar(255) reject the INSERT as a 500 (#4b).
- *  - a name that sanitizes to nothing becomes DEFAULT_ATTACHMENT_FILENAME.
- * Non-ASCII is preserved as-is — multer is configured with `defParamCharset: 'utf8'` so
- * the name arrives decoded rather than as latin1 mojibake (#4a).
- */
-export function sanitizeAttachmentFilename(raw: string | null | undefined): string {
-  // eslint-disable-next-line no-control-regex
-  const stripped = (raw ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  if (stripped.length === 0) return DEFAULT_ATTACHMENT_FILENAME;
-
-  // Code points, not UTF-16 units: varchar(n) counts characters, and slicing a string by
-  // index would split a surrogate pair (an emoji) in half at the boundary.
-  const chars = Array.from(stripped);
-  if (chars.length <= MAX_ATTACHMENT_FILENAME_CHARS) return stripped;
-
-  const dot = chars.lastIndexOf('.');
-  const extChars = dot > 0 ? chars.slice(dot) : [];
-  const ext = extChars.length > 1 && extChars.length <= MAX_ATTACHMENT_FILENAME_EXT_CHARS ? extChars : [];
-  const base = chars.slice(0, MAX_ATTACHMENT_FILENAME_CHARS - ext.length);
-  return base.join('') + ext.join('');
 }

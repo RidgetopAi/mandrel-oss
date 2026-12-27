@@ -188,3 +188,42 @@ describe('tick: merge results', () => {
     expect(errs).toContain(`tick: ${evidence.id.slice(0, 8)} pr-opened: https://github.com/o/r/pull/42`);
   });
 });
+
+describe('tick: worker.enabled=false (bring your own builder)', () => {
+  const fixtures = () => {
+    const repo = makeRepo();
+    const bin = mkdtempSync(join(tmpdir(), 'tick-claude-'));
+    const claude = script(bin, 'claude', 'cat >/dev/null\ncat > "$MANDREL_LOOP_EVIDENCE_DIR/verdict.json" <<\'J\'\n{"verdict":"PASS","note":"ok","clauses":[{"index":0,"verified":true}]}\nJ');
+    const gh = script(bin, 'gh', 'if [ "$1 $2" = "pr create" ]; then echo "https://github.com/o/r/pull/7"; fi');
+    const ready = task(1);
+    const verifying = task(2, { stage: 'verifying' }, { branch: 'feat', sha: repo.branchSha });
+    const evidence = evidenceTask(repo.branchSha, { tags: ['repo:r'] });
+    const cfg = (worker?: Record<string, unknown>) =>
+      config({ repos: { r: { path: repo.work, remote: 'origin', main: 'main', gate: 'true' } }, merge: { mode: 'pr' }, workdir: mkdtempSync(join(tmpdir(), 'tick-wd-')), ...(worker ? { worker } : {}) });
+    const env = { ...process.env, MANDREL_LOOP_CLAUDE_BIN: claude, MANDREL_LOOP_GH_BIN: gh };
+    return { ready, verifying, evidence, cfg, env };
+  };
+
+  it('leaves a ready punch untouched, still critiques a verifying one and merges an evidence one', async () => {
+    const f = fixtures();
+    const board = new FakeBoard({ tasks: [f.ready, f.verifying, f.evidence] });
+    const seen: string[] = [];
+    const errs: string[] = [];
+    const r = await tick({ board, config: f.cfg({ enabled: false }), env: f.env, err: (l) => errs.push(l), worker: building(seen) });
+    expect(r.dispatched).toBe(0);
+    expect(seen).toEqual([]);
+    expect(await stagesOf(board, f.ready.id)).toBe('ready');
+    expect((await board.get(f.ready.id))!.claimLive).toBe(false);
+    expect(await stagesOf(board, f.verifying.id)).toBe('evidence');
+    expect(errs).toContain(`tick: ${f.evidence.id.slice(0, 8)} pr-opened: https://github.com/o/r/pull/7`);
+  });
+
+  it('with worker.enabled unset still claims and builds the ready punch', async () => {
+    const f = fixtures();
+    const board = new FakeBoard({ tasks: [f.ready] });
+    const seen: string[] = [];
+    const r = await tick({ board, config: f.cfg(), env: f.env, err: () => undefined, worker: building(seen) });
+    expect(r.dispatched).toBe(1);
+    expect(seen).toEqual([f.ready.id]);
+  });
+});

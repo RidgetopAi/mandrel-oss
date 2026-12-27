@@ -1,6 +1,6 @@
 /**
  * DB-integration guard for the PER-USER default project (an earlier epic §A,
- * migration 076 `admin_users.default_project_id`).
+ * migration 076 `principals.default_project_id`).
  *
  * ── WHAT THIS GUARD IS ANCHORED ON, AND WHY ──────────────────────────────────────────
  * The thing being guarded is an AUTHORIZATION boundary: a user must not be able to pin a
@@ -11,7 +11,7 @@
  * So every scoping assertion here reads the RAW COLUMN with its own SQL, through a pool
  * this test owns, against the REAL migrated schema. The anchor is a PLANTED SECOND
  * PROJECT (`deniedProjectId`) that the non-admin user has no grant for: the assertion is
- * that this id is **ABSENT** from `admin_users.default_project_id` after the attempt, and
+ * that this id is **ABSENT** from `principals.default_project_id` after the attempt, and
  * that the previously-set value is still exactly there. Non-interference, not
  * self-agreement — the service cannot move the value this test reads.
  *
@@ -37,7 +37,7 @@ import { ProjectAccessService } from '../services/projectAccess';
 import { db } from '../database/connection';
 import { describeDb } from './helpers/dbContractGate';
 
-describeDb('per-user default project — admin_users.default_project_id (DB integration)', () => {
+describeDb('per-user default project — principals.default_project_id (DB integration)', () => {
   let pool: Pool;
 
   let userId: string;      // non-admin: granted grantedProjectId ONLY
@@ -52,7 +52,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
    * the instrument that reports on the code under test.
    */
   const rawStoredDefault = async (id: string): Promise<string | null> => {
-    const r = await pool.query('SELECT default_project_id FROM admin_users WHERE id = $1', [id]);
+    const r = await pool.query('SELECT default_project_id FROM principals WHERE id = $1', [id]);
     return r.rows[0]?.default_project_id ?? null;
   };
 
@@ -73,7 +73,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     const client = await pool.connect();
     try {
       await client.query(
-        `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+        `INSERT INTO principals (id, username, email, password_hash, role, is_active)
          VALUES ($1, $2, $3, 'x', 'user', true), ($4, $5, $6, 'x', 'admin', true)`,
         [
           userId, `fm-41293984-u-${userId.slice(0, 8)}`, `fm-41293984-u-${userId.slice(0, 8)}@test.invalid`,
@@ -93,7 +93,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
       // every EXISTING project, but both this user and both projects are created AFTER
       // that seed ran, so the user starts with zero grants and gets exactly one here.
       await client.query(
-        `INSERT INTO user_project_access (user_id, project_id) VALUES ($1, $2)
+        `INSERT INTO project_members (user_id, project_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING`,
         [userId, grantedProjectId]
       );
@@ -108,7 +108,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
       await client.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [
         [grantedProjectId, deniedProjectId],
       ]);
-      await client.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[userId, adminId]]);
+      await client.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[userId, adminId]]);
     } finally {
       client.release();
       await pool.end();
@@ -124,7 +124,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     await expect(ProjectAccessService.userHasProjectAccess(nonAdmin, deniedProjectId)).resolves.toBe(false);
     // ...and asymmetric in the grant TABLE itself, not just in the service's opinion.
     const rows = await pool.query(
-      'SELECT project_id FROM user_project_access WHERE user_id = $1',
+      'SELECT project_id FROM project_members WHERE user_id = $1',
       [userId]
     );
     expect(rows.rows.map((r) => r.project_id)).toEqual([grantedProjectId]);
@@ -155,7 +155,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
 
     // ...and nowhere else in the table either (no other row picked it up).
     const anyRow = await pool.query(
-      'SELECT count(*)::int AS n FROM admin_users WHERE default_project_id = $1',
+      'SELECT count(*)::int AS n FROM principals WHERE default_project_id = $1',
       [deniedProjectId]
     );
     expect(anyRow.rows[0].n).toBe(0);
@@ -182,7 +182,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     });
     // Admin has ZERO rows in the grant table — the bypass is by role, not by seeding.
     const grants = await pool.query(
-      'SELECT count(*)::int AS n FROM user_project_access WHERE user_id = $1',
+      'SELECT count(*)::int AS n FROM project_members WHERE user_id = $1',
       [adminId]
     );
     expect(grants.rows[0].n).toBe(0);
@@ -193,7 +193,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     ['not-a-uuid', 'a bare word'],
     ['', 'the empty string'],
     ['aaaaaaaa-1111-4111-8111-11111111111', 'one hex digit short'],
-    ["'; DROP TABLE admin_users; --", 'a SQL fragment'],
+    ["'; DROP TABLE principals; --", 'a SQL fragment'],
   ])('refuses %s (%s) as invalid, before any DB write', async (value) => {
     expect(await UserPreferencesService.mayUseAsDefault({ id: userId, role: 'user' }, value)).toEqual({
       ok: false,
@@ -211,7 +211,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
   });
 
   // ── PARTIAL UPDATE, BOTH DIRECTIONS (§A5) ────────────────────────────────────────
-  // The pre-existing handler ran `UPDATE admin_users SET theme = $1` UNCONDITIONALLY, so
+  // The pre-existing handler ran `UPDATE principals SET theme = $1` UNCONDITIONALLY, so
   // an absent `theme` wrote NULL. Extended naively, a `{defaultProjectId}` PATCH would
   // null the theme and a `{theme}` PATCH would null the default. BOTH directions are
   // asserted because a partial-update bug is trivially half-fixed, and the untested half
@@ -225,19 +225,19 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     await UserPreferencesService.update(userId, { theme: 'dark' });
 
     expect(await rawStoredDefault(userId)).toBe(grantedProjectId);
-    const theme = await pool.query('SELECT theme FROM admin_users WHERE id = $1', [userId]);
+    const theme = await pool.query('SELECT theme FROM principals WHERE id = $1', [userId]);
     expect(theme.rows[0].theme).toBe('dark');
   });
 
   it('an OMITTED theme does NOT wipe it (defaultProjectId-only update — the §A5 twin)', async () => {
     await UserPreferencesService.update(userId, { theme: 'dark', defaultProjectId: null });
-    expect((await pool.query('SELECT theme FROM admin_users WHERE id = $1', [userId])).rows[0].theme)
+    expect((await pool.query('SELECT theme FROM principals WHERE id = $1', [userId])).rows[0].theme)
       .toBe('dark');
 
     // The exact shape a default-project-only PATCH produces.
     await UserPreferencesService.update(userId, { defaultProjectId: grantedProjectId });
 
-    const after = await pool.query('SELECT theme, default_project_id FROM admin_users WHERE id = $1', [userId]);
+    const after = await pool.query('SELECT theme, default_project_id FROM principals WHERE id = $1', [userId]);
     expect(after.rows[0].theme).toBe('dark');
     expect(after.rows[0].default_project_id).toBe(grantedProjectId);
   });
@@ -250,7 +250,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
     const result = await UserPreferencesService.update(userId, {});
 
     expect(result).toEqual({ theme: 'light', defaultProjectId: grantedProjectId });
-    const after = await pool.query('SELECT theme, default_project_id FROM admin_users WHERE id = $1', [userId]);
+    const after = await pool.query('SELECT theme, default_project_id FROM principals WHERE id = $1', [userId]);
     expect(after.rows[0].theme).toBe('light');
     expect(after.rows[0].default_project_id).toBe(grantedProjectId);
   });
@@ -275,7 +275,7 @@ describeDb('per-user default project — admin_users.default_project_id (DB inte
       [doomedId, `fm-41293984-doomed-${doomedId.slice(0, 8)}`]
     );
     await pool.query(
-      'INSERT INTO user_project_access (user_id, project_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      'INSERT INTO project_members (user_id, project_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
       [userId, doomedId]
     );
 

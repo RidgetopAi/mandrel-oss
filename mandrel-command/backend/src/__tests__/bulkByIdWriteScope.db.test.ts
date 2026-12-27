@@ -43,6 +43,7 @@ import express, { Express } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { execFileSync } from 'child_process';
 import path from 'path';
+import { existsSync } from 'fs';
 
 import { projectContextMiddleware } from '../middleware/project';
 import { db } from '../database/connection';
@@ -106,11 +107,19 @@ describeDb('Bulk-by-id writes are constrained to the caller scope (REALIGN 9 AUT
    * the shipped ones, so the "attachments follow" assertion below is against the product, not
    * a stub that agrees with itself.
    */
+  // npm workspaces hoist tsx to the repo root: walk up from mcp-server exactly as node does.
+  const hoistedBin = (name: string, from: string): string => {
+    for (let d = from; ; d = path.dirname(d)) {
+      const c = path.join(d, 'node_modules', '.bin', name);
+      if (existsSync(c)) return c;
+      if (path.dirname(d) === d) throw new Error(`node_modules/.bin/${name} not found above ${from} — run npm ci at the repo root`);
+    }
+  };
   const MCP_SERVER_DIR = path.resolve(__dirname, '../../../../mcp-server');
   const realProjectMoveRecord = (args: unknown): { success: boolean; data?: Record<string, unknown>; error?: string } => {
     try {
       const out = execFileSync(
-        path.join(MCP_SERVER_DIR, 'node_modules/.bin/tsx'),
+        hoistedBin('tsx', MCP_SERVER_DIR),
         ['scripts/move-record-cli.ts', JSON.stringify(args)],
         { cwd: MCP_SERVER_DIR, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
       );
@@ -145,12 +154,12 @@ describeDb('Bulk-by-id writes are constrained to the caller scope (REALIGN 9 AUT
     userId = uuidv4();
     username = `rl9authz_${userId.slice(0, 8)}`;
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'user', true, false)`,
       [userId, username, `${username}@example.com`, await AuthService.hashPassword(password)],
     );
     await db.query(
-      'INSERT INTO user_project_access (user_id, project_id) VALUES ($1, $2), ($1, $3)',
+      'INSERT INTO project_members (user_id, project_id) VALUES ($1, $2), ($1, $3)',
       [userId, projectA, projectC],
     );
 
@@ -163,14 +172,30 @@ describeDb('Bulk-by-id writes are constrained to the caller scope (REALIGN 9 AUT
   afterAll(async () => {
     if (contextIds.length) await db.query('DELETE FROM contexts WHERE id = ANY($1::uuid[])', [contextIds]);
     if (taskIds.length) await db.query('DELETE FROM tasks WHERE id = ANY($1::uuid[])', [taskIds]);
-    await db.query('DELETE FROM user_project_access WHERE user_id = $1', [userId]);
+    await db.query('DELETE FROM project_members WHERE user_id = $1', [userId]);
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [userId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [userId]);
     await db.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[projectA, projectB, projectC]]);
     await db.end();
   });
 
   afterEach(() => jest.restoreAllMocks());
+
+  // bulk context edits now go through mcp-server tools. `context_update` is
+  // applied straight to THIS test's DB (the field semantics are the mcp-server's, covered by
+  // its own tests); `project_move_record` runs the REAL reproject service. Tests below that
+  // install their own spy override this one.
+  beforeEach(() => {
+    jest.spyOn(McpService, 'callTool').mockImplementation(async (tool: string, args: any) => {
+      if (tool === 'project_move_record') return realProjectMoveRecord(args);
+      if (tool === 'context_update') {
+        if (args.tags !== undefined) await db.query('UPDATE contexts SET tags = $1 WHERE id = $2', [args.tags, args.contextId]);
+        if (args.relevanceScore !== undefined) await db.query('UPDATE contexts SET relevance_score = $1 WHERE id = $2', [args.relevanceScore, args.contextId]);
+        return { success: true, data: { action: 'updated', context: { id: args.contextId } } };
+      }
+      return { success: false, error: `unexpected tool ${tool}` };
+    });
+  });
 
   // ──────────────────────────────────────────────────────────────────────────
   // 1. contexts bulk update

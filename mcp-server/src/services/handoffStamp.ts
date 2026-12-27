@@ -78,6 +78,7 @@
 
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import { readTaskStampRow } from '../repos/handoffStampRepo.js';
 import {
   scanNamedIdTokens,
   namedIdCombinedRe,
@@ -146,12 +147,7 @@ export async function resolveHandoffStamps(
       // resolver, because `archived_at` is not the resolver's business — it resolves ids, it
       // does not decide what a caller considers live. Case (b) is decided HERE, in the file
       // that documents it.
-      const row = (
-        await pool.query(
-          `SELECT status, archived_at FROM tasks WHERE id = $1`,
-          [id],
-        )
-      ).rows[0];
+      const row = await readTaskStampRow(pool, id);
       if (!row) continue; // Resolved then vanished (a delete racing the render): no stamp.
       stamps[token] = row.archived_at === null ? String(row.status) : deletedLabel;
     } catch (e) {

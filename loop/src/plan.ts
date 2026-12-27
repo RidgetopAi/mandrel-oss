@@ -5,12 +5,14 @@ import type { Board, Task } from './board.js';
 import {
   APPLY_STAGE,
   CLAUDE_RUN_CONFIG,
+  CONFIG_DEFAULTS,
   PLAN_CONFIG,
   PUNCH_SOURCE_MACHINE,
   REPO_TAG_PREFIX,
   SIZE_TAG_PREFIX,
 } from './config.js';
-import { parseClaudeResult, type CostSink } from './claudeRun.js';
+import { requireAgent } from './agents/index.js';
+import type { CostSink } from './claudeRun.js';
 import { formatViolation, lintPunches, type PlannedPunch } from './lint.js';
 import { DEFAULT_LINT_CONFIG, type LintConfig } from './lint.config.js';
 
@@ -68,19 +70,22 @@ export function extractJsonArray(output: string): unknown {
 
 export type PlannerRunner = (prompt: string) => string;
 
-/** Runs the configured claude binary with the prompt on stdin and returns its result text; the run's cost goes to `onCost`. */
-export function claudeRunner(env: NodeJS.ProcessEnv = process.env, onCost?: CostSink): PlannerRunner {
-  const bin = env[PLAN_CONFIG.binEnv] || PLAN_CONFIG.defaultBin;
+/** Runs the configured plan agent's binary with the prompt on stdin and returns its result text; the run's cost goes to `onCost`. */
+export function claudeRunner(env: NodeJS.ProcessEnv = process.env, onCost?: CostSink, agentName: string = CONFIG_DEFAULTS.agent): PlannerRunner {
+  const agent = requireAgent(agentName);
   return (prompt) => {
-    const r = spawnSync(bin, [...PLAN_CONFIG.args], {
-      input: prompt,
+    const cmd = agent.buildCommand({ role: 'plan', brief: prompt, env });
+    const bin = cmd.bin;
+    const r = spawnSync(bin, cmd.args, {
+      input: cmd.input,
       encoding: 'utf8',
       timeout: PLAN_CONFIG.timeoutMs,
       maxBuffer: PLAN_CONFIG.maxBufferBytes,
     });
     if (r.error) throw new Error(`could not run ${bin}: ${r.error.message}`);
-    const result = parseClaudeResult(r.stdout ?? '');
+    const result = agent.parseResult(r.stdout ?? '');
     onCost?.(CLAUDE_RUN_CONFIG.roles.plan, CLAUDE_RUN_CONFIG.noPunch, result.costUsd);
+    if (result.error !== undefined) throw new Error(`${agent.name} run failed: ${result.error}`);
     if (r.status !== 0) throw new Error(`${bin} exited ${r.status}: ${r.stderr.trim()}`);
     return result.text;
   };

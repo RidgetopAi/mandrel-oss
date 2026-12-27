@@ -15,11 +15,24 @@
  */
 
 import {
+  aggregateOutcome,
+  freshnessFromAge,
+  mapDecisionOutcome,
+  mapTaskOutcome,
+  trustVerdict,
+  type OutcomeSample,
+} from '@mandrel/contracts';
+import {
   TRUST_CONFIG,
   TRUST_BAND_HINT,
   type TrustConfig,
   type TrustBand,
 } from '../config/trustConfig.js';
+
+// The outcome mappers, the freshness/aggregate helpers and the band/score/abstain core are
+// declared ONCE in @mandrel/contracts; re-exported so existing importers keep their names.
+export { aggregateOutcome, freshnessFromAge, mapDecisionOutcome, mapTaskOutcome };
+export type { OutcomeSample };
 // Types only — this module stays DB-free AND walk-free. The reachability walk itself lives in
 // services/declaredReachability.ts and is driven by services/trust.ts (which holds the pool);
 // the pure math only carries the VERDICT it was handed, exactly as it only forwards the BL-5
@@ -137,15 +150,6 @@ export const TRUST_REASONS = [
 ] as const;
 export type TrustReason = (typeof TRUST_REASONS)[number];
 
-/** One downstream ground-truth outcome, already mapped to [0,1] (or null = ignored). */
-export interface OutcomeSample {
-  /** The mapped outcome value in [0,1], or null when this signal must be IGNORED
-   *  (too_early / unknown decision outcome — no evidence, not a zero). */
-  value: number | null;
-  /** Where it came from (for observability / tests). */
-  source: 'decision' | 'task';
-}
-
 /** The raw signals computeTrust() blends — gathered by trustForRecord(), or hand-built
  *  by a unit test. Keeping this a plain data bag is what makes the math unit-testable. */
 export interface TrustSignals {
@@ -262,80 +266,6 @@ export interface Trust {
 }
 
 /**
- * FRESHNESS — exponential decay by age. freshness = 0.5^(age_days / halflife_days).
- * At age 0 → 1.0; at one half-life → 0.5; at two → 0.25. Age is clamped to >= 0 so a
- * future-dated row never reads as MORE than fresh. Pure; halflife injected via config.
- */
-export function freshnessFromAge(ageDays: number, config: TrustConfig): number {
-  const age = Math.max(0, ageDays);
-  const hl = config.freshnessHalflifeDays; // config guarantees > 0
-  return Math.pow(0.5, age / hl);
-}
-
-/**
- * OUTCOME aggregation — mean of the COUNTED downstream outcomes.
- *
- * Counts only samples with a non-null mapped value (too_early/unknown were already
- * dropped to null by the gatherer / the mapper). If the count is BELOW
- * min_outcome_samples → returns { score: null, samples } so the record reads as
- * cold-start `unproven` (NO evidence yet), NOT distrusted. Pure; config injected.
- */
-export function aggregateOutcome(
-  outcomes: OutcomeSample[],
-  config: TrustConfig
-): { score: number | null; samples: number } {
-  const counted = outcomes.filter((o) => o.value !== null) as { value: number }[];
-  const samples = counted.length;
-  if (samples < config.minOutcomeSamples) {
-    return { score: null, samples };
-  }
-  const mean = counted.reduce((acc, o) => acc + o.value, 0) / samples;
-  return { score: mean, samples };
-}
-
-/** Map a decision.outcome_status to a [0,1] value, or null when it must be IGNORED. */
-export function mapDecisionOutcome(status: string | null | undefined): number | null {
-  switch (status) {
-    case 'successful':
-      return 1;
-    case 'mixed':
-      return 0.5;
-    case 'failed':
-      return 0;
-    // too_early / unknown / null → NO evidence → ignored (not a zero).
-    default:
-      return null;
-  }
-}
-
-/** Map a task.status to a [0,1] value, or null when it doesn't carry an outcome yet.
- *  Secondary signal: only `completed` is ground-truth EVIDENCE; everything else is either
- *  in-flight or evidence-free.
- *
- *  WHY `cancelled` MAPS TO NULL, NOT 0. A cancellation says the work
- *  STOPPED; it does not say the idea was WRONG. Measured on this project's own data: a
- *  task reap cancelled 10 tasks — 4 throwaway smoke fixtures whose own descriptions said
- *  "safe to delete", 3 duplicates, 1 superseded proposal, 2 whose premise never
- *  materialised. ZERO were failures. Mapping that to 0 makes it a full-weight FAILURE
- *  sample, and with min_outcome_samples=1 a SINGLE hygiene cancellation drove a record's
- *  whole outcome signal to 0 — which briefing selection then drops first. Absence of
- *  evidence must not be recorded as evidence of failure. `null` here means "contributes
- *  NO sample" (aggregateOutcome filters non-null before it counts or means), which is a
- *  different thing from a sample worth zero.
- *
- *  DELIBERATELY NOT MODELLED: the subset of cancellations that genuinely ARE failures.
- *  Recovering that needs a cancellation-REASON taxonomy the data does not carry today;
- *  until it does, the honest reading of `cancelled` is "no evidence either way". */
-export function mapTaskOutcome(status: string | null | undefined): number | null {
-  switch (status) {
-    case 'completed':
-      return 1;
-    default:
-      return null;
-  }
-}
-
-/**
  * THE PURE TRUST MATH (spec §8.1). Gathered signals + injected config → Trust object.
  *
  * Order of operations (overrides BEFORE blend, per spec "overrides (caps), not blends"):
@@ -364,72 +294,13 @@ export function mapTaskOutcome(status: string | null | undefined): number | null
  *   6. ABSTAIN = score < abstain_below OR superseded OR contradicted.
  */
 export function computeTrust(signals: TrustSignals, config: TrustConfig = TRUST_CONFIG): Trust {
-  const outcome = aggregateOutcome(signals.outcomes, config);
-  const freshness = freshnessFromAge(signals.ageDays, config);
-
-  // PROVENANCE of supersession (BL-4). DECLARED is the hard, human-grade cap; SOFT is the
-  // fallible auto/possible signal that only demotes. DECLARED WINS — a record with both is
-  // treated as hard-superseded, so `soft` is only the pure soft-only case.
+  // band / score / abstain (and the outcome + freshness they were derived from) come from
+  // the ONE contracts core; this function adds only the receipts, reasons and promotion text.
+  const verdict = trustVerdict(signals, config);
+  const { outcome, freshness, band, score, abstain } = verdict;
   const declared = signals.supersededDeclared;
-  const soft = signals.supersededSoft && !declared;
+  const soft = verdict.softApplied;
 
-  // COMBINE → blended score.
-  let score: number;
-  if (outcome.score === null) {
-    // COLD-START: no outcome evidence → lean entirely on freshness.
-    score = freshness;
-  } else {
-    const wo = config.weightOutcome;
-    const wf = config.weightFreshness;
-    const denom = wo + wf;
-    // Guard a degenerate all-zero weight config: fall back to a plain mean so we never
-    // divide by zero (config is the contract, but be defensive).
-    score = denom > 0 ? (wo * outcome.score + wf * freshness) / denom : (outcome.score + freshness) / 2;
-  }
-
-  // SOFT SUPERSEDE DEMOTION (BL-4): a below-hard-bar auto/possible supersession is a strong
-  // hint, not a verdict — DEMOTE the SCORE (config multiplier, in [0,1] so this only shrinks),
-  // but never abstain/drop the record here. It said "ranks below its un-superseded peers"
-  // until an earlier task measured that NO read path sorts by trust — the demotion moves the
-  // score and the band, and nothing else. The
-  // demoted score flows into band + the score-based abstain threshold below (so a demotion
-  // MAY independently trip abstain — that's allowed; soft supersession just never forces it).
-  if (soft) {
-    score = score * config.softSupersedeDemotion;
-  }
-
-  // OVERRIDES (caps) take precedence for band + abstain. DECLARED supersession is the hard
-  // cap; a SOFT supersession is NOT an override (it demoted the score above instead).
-  const overridden: TrustBand | null = declared
-    ? 'superseded'
-    : signals.contradicted
-    ? 'contradicted'
-    : null;
-
-  let band: TrustBand;
-  if (overridden) {
-    band = overridden;
-  } else if (freshness < config.staleBelow || score < config.staleBelow) {
-    // Too old (or too weak) to lean on → stale, regardless of outcome evidence.
-    band = 'stale';
-  } else if (outcome.score === null) {
-    // COLD-START: no outcome evidence yet → `unproven`, NEVER `trusted` (trusted requires
-    // demonstrated outcomes). Honest: a fresh record can have a high freshness-driven score
-    // but it has not been validated by what it informed. NOT distrusted (abstain false if fresh).
-    band = 'unproven';
-  } else if (score >= config.trustedAt) {
-    band = 'trusted';
-  } else {
-    band = 'ok';
-  }
-
-  // ABSTAIN is forced by DECLARED supersession / contradiction, or an independently-weak
-  // (possibly demoted) score. SOFT supersession never forces abstain — it only demoted score.
-  const abstain = score < config.abstainBelow || declared || signals.contradicted;
-
-  // EXPLAINABILITY — name the branch we JUST took, and derive what would
-  // promote the record from the config. Pure bookkeeping on the verdict above: it reads the
-  // same flags/band the math already produced and changes NO number.
   const reason = reasonFor({
     degraded: signals.degraded === true,
     declared,

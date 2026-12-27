@@ -15,8 +15,8 @@
  *   NEW: the panel uses the project THE PAGE GAVE IT, reaches for nothing else, and empties
  *        honestly when it has none.
  *
- * The last clause is the one that still bites. `embeddingsClient.requireProjectId` falls
- * back to `resolveProjectHeader()` — the ambient default — for a caller that names nothing.
+ * The last clause is the one that still bites. A request with no explicit project falls
+ * back to `resolveProjectHeader()` — the ambient default — in the shared client.
  * So a panel that ignored its prop would NOT throw and would NOT render an error; it would
  * quietly render the default project's numbers. Hence the negative assertion below is on
  * the outgoing call, not on what the component renders.

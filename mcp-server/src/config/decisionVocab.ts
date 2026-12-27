@@ -55,20 +55,17 @@ export type ImplementationStatus = (typeof IMPLEMENTATION_STATUSES)[number];
 export const IMPLEMENTATION_STATUS_DEFAULT: ImplementationStatus = 'planned';
 
 /**
- * technical_decisions.outcome_status — the learning-loop RESULT: "how did it turn out?"
- * A SEPARATE column from both `status` (lifecycle) and `implementation_status` (build).
+ * technical_decisions.status (the record's lifecycle) and technical_decisions.outcome_status
+ * (the learning-loop RESULT: "how did it turn out?") are declared once in @mandrel/contracts,
+ * which the Command backend and frontend also build from, and re-exported here under the
+ * names this server's modules already import. Both are SEPARATE columns from each other and
+ * from `implementation_status` above.
  *
- * Must match `technical_decisions_outcome_status_check` in the baseline schema.
+ * Must match `technical_decisions_status_check` and `technical_decisions_outcome_status_check`
+ * in the baseline schema.
  */
-export const OUTCOME_STATUSES = [
-  'unknown',
-  'successful',
-  'failed',
-  'mixed',
-  'too_early',
-] as const;
-
-export type OutcomeStatus = (typeof OUTCOME_STATUSES)[number];
+export { DECISION_STATUSES, OUTCOME_STATUSES } from '@mandrel/contracts';
+export type { DecisionStatus, OutcomeStatus } from '@mandrel/contracts';
 
 /**
  * Render a value domain as the comma-joined list the model-facing help text shows.

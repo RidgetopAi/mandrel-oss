@@ -15,9 +15,9 @@
  * of the dependency-free PNG export (utils/domToPng); the Export/Copy actions carry
  * `data-export-exclude` so they never appear in the shareable artifact.
  *
- * States: loading (spinner), error (honest Alert), and a real low-activity/quiet-day
- * state (NOT a stub, NOT an error) when a day recorded little/nothing.
+ * States: loading (spinner), error (honest Alert), and a real quiet-day state (NOT a stub, NOT an error).
  */
+import { queryKeys } from '../../lib/queryKeys';
 import React from 'react';
 import type { AxiosRequestConfig } from 'axios';
 import { createPortal } from 'react-dom';
@@ -204,7 +204,7 @@ export const DaySummary: React.FC<DaySummaryProps> = ({ date, tz, project, scope
   // Calendar's selector reads, rather than a second `/api/projects` fetch for one label.
   const { allProjects } = useProjectContext();
   const { data, isLoading, isError, error } = useQuery<DaySummaryData>({
-    queryKey: ['calendar', 'daySummary', dateKey, project, tz ?? null],
+    queryKey: queryKeys.calendar.daySummary(dateKey, project, tz ?? null),
     queryFn: () => api.daySummary.get({ date: dateKey, project, tz }, scope()),
     staleTime: DAY_SUMMARY_UI.staleTimeMs,
   });

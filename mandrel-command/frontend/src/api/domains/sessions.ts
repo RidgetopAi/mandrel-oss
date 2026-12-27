@@ -3,25 +3,24 @@
  * split. Two backends own "sessions":
  *
  *   • the Command backend (`/api/sessions/*`) owns the ANALYTICS reads (Postgres);
- *   • mcp-server (`/api/v2/sessions/*`, proxied) owns the LIFECYCLE (start/end/active).
+ *   • mcp-server (`/api/v2/sessions/*`, proxied) owns the LIFECYCLE reads (active/files).
  *
  * `/api/v2` is NOT a version — it is that ownership boundary leaking into the URL.
- * The caller of `api.sessions.list()` (→ `/api/sessions`) vs `api.sessions.start()`
- * (→ `/api/v2/sessions/start`) CANNOT tell which backend serves it: both go through
+ * The caller of `api.sessions.list()` (→ `/api/sessions`) vs `api.sessions.active()`
+ * (→ `/api/v2/sessions/active`) CANNOT tell which backend serves it: both go through
  * the same shared instance whose baseURL is `/api`, so the domain method just picks
- * `/sessions` vs `/v2/sessions/start` as the path. When the backends are eventually
+ * `/sessions` vs `/v2/sessions/active` as the path. When the backends are eventually
  * deduped, only these paths change — no screen does.
  */
 import { http, unwrapData, type ApiEnvelope } from '../request';
 import type { AxiosRequestConfig } from 'axios';
 import { withParams } from './scopeConfig';
 import { getBrowserTimeZone } from '../../utils/browserTimeZone';
+import type { ActorKind } from '@mandrel/contracts';
 import type {
   Session,
   SessionDetail,
   SessionFile,
-  FileSyncResponse,
-  UpdateSessionRequest,
 } from '../../types/session';
 
 interface SessionListData {
@@ -103,12 +102,12 @@ export interface TokenUsagePattern {
 }
 
 /**
- * The principal kinds an actor classifies to. MIRRORS the backend `ActorKind` union as a
- * TYPE only — this file carries no registry and no classification rule, because the
- * registry is already mirrored twice behind a set-equality drift guard and a third copy
- * would be one that guard does not cover. The server sends the answer; this names it.
+ * The principal kinds an actor classifies to. Re-exported from `@mandrel/contracts`, where
+ * the actor registry (the roster and its classification rules) lives — this file carries
+ * no registry and no rule, so a kind renamed there is a type error here rather than a
+ * silent drift. The server sends the answer; this names it.
  */
-export type ActorKind = 'human' | 'agent' | 'automation';
+export type { ActorKind };
 
 /** One actor's share of the contexts created in the window (verbatim actor slug). */
 export interface ActorContextCount {
@@ -272,63 +271,6 @@ export const sessionsApi = {
     return (unwrapData(body, 'Failed to fetch current session')?.session ?? null) as Session | null;
   },
 
-  /** PUT /api/sessions/:id — edit title/description/tags (Command backend). */
-  async update(
-    id: string,
-    updates: UpdateSessionRequest,
-    config?: AxiosRequestConfig
-  ): Promise<Session> {
-    const body = await http.put<ApiEnvelope<{ session?: Session }>>(
-      `/sessions/${encodeURIComponent(id)}`,
-      updates,
-      config
-    );
-    const session = unwrapData(body, 'Failed to update session')?.session;
-    if (!session) {
-      throw new Error('Session update payload missing in response');
-    }
-    return session;
-  },
-
-  // ---- mcp-server: lifecycle (`/api/v2/sessions/*`, proxied) ------------------
-  // Same shared instance; the caller cannot tell these hit a different backend.
-
-  /** POST /api/v2/sessions/start — start a session (stamps X-Actor-ID from JWT). */
-  async start(params?: {
-    projectId?: string;
-    title?: string;
-    description?: string;
-    sessionGoal?: string;
-    tags?: string[];
-    aiModel?: string;
-    sessionType?: 'mcp-server' | 'AI Model';
-  }, config?: AxiosRequestConfig): Promise<SessionDetail> {
-    const body = await http.post<ApiEnvelope<SessionDetail>>(
-      '/v2/sessions/start',
-      params ?? {},
-      config
-    );
-    const session = unwrapData(body, 'Failed to start session');
-    if (!session) {
-      throw new Error('Session start failed: No session data returned');
-    }
-    return session;
-  },
-
-  /** POST /api/v2/sessions/:id/end — end a session. */
-  async end(id: string, config?: AxiosRequestConfig): Promise<SessionDetail> {
-    const body = await http.post<ApiEnvelope<SessionDetail>>(
-      `/v2/sessions/${encodeURIComponent(id)}/end`,
-      undefined,
-      config
-    );
-    const session = unwrapData(body, 'Failed to end session');
-    if (!session) {
-      throw new Error('Session end failed: No session data returned');
-    }
-    return session;
-  },
-
   /** GET /api/v2/sessions/active — the active session. */
   async active(config?: AxiosRequestConfig): Promise<SessionDetail | null> {
     const body = await http.get<ApiEnvelope<SessionDetail>>('/v2/sessions/active', config);
@@ -344,14 +286,6 @@ export const sessionsApi = {
     return (unwrapData(body, 'Failed to get session files')?.files ?? []) as SessionFile[];
   },
 
-  /** POST /api/v2/sessions/:id/sync-files — trigger a git file sync. */
-  async syncFiles(id: string, config?: AxiosRequestConfig): Promise<FileSyncResponse> {
-    return http.post<FileSyncResponse>(
-      `/v2/sessions/${encodeURIComponent(id)}/sync-files`,
-      undefined,
-      config
-    );
-  },
 };
 
 export type SessionsApi = typeof sessionsApi;

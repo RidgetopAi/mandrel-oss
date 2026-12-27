@@ -112,7 +112,7 @@ describe('SSE Error Scenarios and Recovery', () => {
 
       // First heartbeat succeeds
       jest.advanceTimersByTime(15000);
-      expect(mockWrite).toHaveBeenCalledWith(': keep-alive\n\n');
+      expect(mockWrite).toHaveBeenCalledWith('event: heartbeat\ndata: {}\n\n');
 
       // Second heartbeat fails
       mockWrite.mockImplementationOnce(() => {

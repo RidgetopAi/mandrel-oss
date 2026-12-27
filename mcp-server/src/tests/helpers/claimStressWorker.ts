@@ -37,7 +37,7 @@ import { randomUUID } from 'node:crypto';
 
 import { db } from '../../config/database.js';
 import { validateToolArguments } from '../../middleware/validation.js';
-import { routeExecutor } from '../../routes/index.js';
+import { routeExecutor } from './routeExecutorServiceCall.js';
 
 /* ── argv (configs-not-hardcoded: every knob is a named flag with a default) ──────────── */
 

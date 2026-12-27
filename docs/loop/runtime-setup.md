@@ -97,15 +97,20 @@ missing from it or a row names a key the loader does not accept
 | `repos.<tag>.main` | `main` | The integration branch worktrees start from and merges land on. |
 | `repos.<tag>.remote` | `origin` | The remote the loop pushes to. |
 | `repos.<tag>.gateTimeoutMinutes` | `30` | Time limit for the gate command, in minutes. Must be positive. |
-| `models.worker` | required | Model id the worker runs as, passed to `claude --model`. |
-| `models.critic` | required | Model id the critic runs as. Must differ from `models.worker` unless `critic.allowSameModel` is `true`. |
+| `models.worker` | required for `claude` | Model id the worker runs as, passed to `claude --model`. Must be left out when `worker.agent` is `amp`: Amp chooses the model by mode, and config load fails if you set one. |
+| `models.critic` | required for `claude` | Model id the critic runs as; left out when `critic.agent` is `amp`. The (agent, model) pair must differ from the worker's unless `critic.allowSameModel` is `true`. |
+| `plan.agent` | `claude` | Agent adapter `plan` runs through. An unknown name fails config load and lists the known adapters. See [Agents](#agents). |
 | `lanes` | `1` | Workers dispatched per tick. A positive integer; each lane is one concurrent `claude` process. |
 | `tickSeconds` | `300` | Seconds between ticks in `run`. A positive integer. |
 | `merge.mode` | `pr` | `pr` or `direct`; see [Choosing the merger mode](#choosing-the-merger-mode). |
+| `merge.push` | `true` | `direct` mode only: `false` merges into the local `main` and never fetches or pushes. A repo with no remote behaves the same way. |
+| `worker.enabled` | `true` | `false` switches the worker off: the tick never claims or builds `ready` punches, while the critic and merger run as usual. For [bringing your own builder](user-guide.md#bring-your-own-builder). `doctor` then reports `worker: off (critic + merge only)`. |
+| `worker.agent` | `claude` | Agent adapter the worker runs through; `models.worker` is a model id for that agent. See [Agents](#agents). |
 | `worker.timeoutMinutes` | `45` | Wall-clock limit for one worker attempt, in minutes. On expiry the worker gets SIGTERM, then SIGKILL 5 seconds later. |
 | `worker.maxAttempts` | `2` | Worker attempts before the punch is tagged `loop:exhausted` and left alone. |
 | `worker.permissionMode` | `bypassPermissions` | Passed to `claude --permission-mode`. One of `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, `plan`. The worker runs unattended; read [hardened mode](hardened-mode.md). |
-| `worker.allowRoot` | `false` | Allow running as uid 0. Only for throwaway containers. |
+| `worker.allowRoot` | `false` | Allow running as uid 0. Only for throwaway containers. When true the worker and critic get `IS_SANDBOX=1`, which Claude Code needs to run as root. |
+| `critic.agent` | `claude` | Agent adapter the critic runs through; `models.critic` is a model id for that agent. See [Agents](#agents). |
 | `critic.maxAttempts` | `2` | Critic runs per punch before the loop stops retrying. |
 | `critic.permissionMode` | `bypassPermissions` | Passed to the critic's `claude --permission-mode`; same values as the worker's. The critic must run commands to measure, so a mode that blocks them makes every verdict `COULD-NOT-MEASURE`. |
 | `critic.allowSameModel` | `false` | Permit the worker and the critic to be the same model. |
@@ -118,11 +123,12 @@ missing from it or a row names a key the loader does not accept
 | --- | --- |
 | `MANDREL_TOKEN` (or the name in `mandrel.tokenEnv`) | Talking to Mandrel. Hosted: a token from Settings → API tokens. Self-hosted: the server's `MCP_AUTH_TOKEN`. |
 | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | The worker and the critic, unless you signed in with Claude Code. |
+| `AMP_API_KEY` | Any role whose agent is `amp`; see [Using Amp](#using-amp). |
 | `GH_TOKEN` | `pr` mode: `gh pr create` and `gh pr view`. A prior `gh auth login` also works. |
 
 Other environment variables the loop reads: `MANDREL_LOOP_CLAUDE_BIN` replaces the `claude` program
-(used for sandbox wrappers, see hardened mode) and `MANDREL_LOOP_GH_BIN` replaces `gh`. Child
-processes (worker, critic, gate) get only `PATH`, `HOME`, `LANG` and the worker credentials.
+(used for sandbox wrappers, see hardened mode) and `MANDREL_LOOP_AMP_BIN` replaces `amp` and `MANDREL_LOOP_GH_BIN` replaces `gh`. Child
+processes (worker, critic, gate) get only `PATH`, `HOME`, `LANG`, the worker credentials and `AMP_API_KEY`.
 
 ## Choosing the board
 
@@ -168,6 +174,8 @@ check is named, and its line ends with `fix: ...`:
 | `repo-path` | `repos.<tag>.path` exists. | Clone the repository there or correct the path. |
 | `repo-git` | The path is a git repository. | `git clone` into it. |
 | `git-ls-remote` | `git ls-remote` works against `repos.<tag>.remote`. | Check the remote name, network, and push credentials (`gh auth setup-git`, an SSH key). |
+| `agent-binary` | The binary of each role's agent (`plan.agent`, `worker.agent`, `critic.agent`) is on `PATH` (or exists, when the override is a path). Doctor also prints each role's agent. | Install the agent's CLI, point its binary override (`MANDREL_LOOP_CLAUDE_BIN` for `claude`, `MANDREL_LOOP_AMP_BIN` for `amp`) at it, or choose another adapter. |
+| `agent-env` | Each environment variable a role's agent needs is set (`AMP_API_KEY` for `amp`; presence only, the value is never printed). | Export the variable, or choose another adapter. |
 | `git-identity` | `user.name` and `user.email` are set. | `git config --global user.name "<value>"` and the same for `user.email`. |
 | `task-claims` | The Mandrel server has task claims enabled (the loop claims every task it works). | Set the claims variable to `true` in the Mandrel server's environment (`.env` for the compose install) and restart it. |
 
@@ -222,3 +230,60 @@ Punches in flight survive a restart: a lapsed claim returns to `ready` with the 
 `loop: released a stale claim` on the next tick.
 
 Next: [using the loop](user-guide.md).
+
+
+## Agents
+
+The worker, the critic and `plan` each run one headless agent, chosen by `worker.agent`,
+`critic.agent` and `plan.agent`. All three default to `claude`, which is the default;
+`amp` is the second adapter (see [Using Amp](#using-amp)). Leave them unset and the loop runs exactly the `claude -p` command lines it always has. A name that
+no adapter registers fails config load, and the error lists the known adapters.
+
+**Critic differs.** The critic must not be the worker. The loop compares the pair (agent, model),
+not the model string alone: the same agent with the same model is refused (unless
+`critic.allowSameModel`), the same agent with different models passes, and two different agents
+always pass, even when their model strings are equal. On one agent, two aliases that the adapter can
+resolve to the same model count as the same model (for `claude`, `opus`, `sonnet`, `haiku` and
+`example` resolve to their current model ids).
+
+### Adding an adapter
+
+1. Add `loop/src/agents/<name>.ts` exporting an `AgentAdapter` (see `agents/types.ts`):
+   - `name`: the string config uses;
+   - `binFor(env)`: the binary to start, including any override env var (doctor checks it is on `PATH`);
+   - `buildCommand({ role, brief, model, permissionMode, env })`: returns `{ bin, args, input }`
+     for a headless run; `input` is fed on stdin, and the caller sets the working directory and the
+     allow-listed child environment;
+   - `parseResult(stdout)`: returns `{ text, costUsd }`, with `costUsd` null when the agent does not
+     report a cost, and the whole stdout as `text` when it is not the agent's structured result;
+   - optionally `resolveModel(alias)`: the canonical model id, so critic-differs can see through aliases.
+2. Register it in `loop/src/agents/index.ts` (`registerAgent`).
+3. Add a test under `loop/test/` that runs the adapter's command and parses its output.
+
+## Using Amp
+
+The `amp` adapter runs [Amp](https://ampcode.com) headlessly as the worker, the critic or `plan`:
+`amp -x --stream-json`, the brief on stdin, in the punch's worktree.
+
+1. **Install** the CLI: `npm install -g @ampcode/cli` (`@sourcegraph/amp` is an alias for the same package).
+   `MANDREL_LOOP_AMP_BIN` points the loop at another binary.
+2. **Set `AMP_API_KEY`** to your own Amp token (`sgamp_...`). Runs are billed to your Amp account. The loop passes
+   it to the agent's child process and never prints it; `doctor` checks only that it is set.
+3. **Name the agent and leave the model out.** Amp chooses the model by mode and documents no CLI flag to pick one
+   under `-x`, so setting `models.worker` (or `models.critic`) for an amp role fails config load.
+4. **Recommended pairing: `worker` = `amp`, `critic` = `claude`:**
+
+```json
+{
+  "worker": { "agent": "amp" },
+  "models": { "critic": "opus" }
+}
+```
+
+The critic differs from the worker because the agents differ. Using amp for both roles is refused unless
+`critic.allowSameModel` is `true`.
+
+How a run is judged: the loop reads the last `result` line of the stream, never the exit code alone. An
+`is_error: true` result, or a subtype other than `success` (`error_during_execution`, `error_max_turns`), fails the
+run and names the subtype; a stream with no result line fails with `amp produced no result`. Amp reports no cost, so
+the cost line shows `unreported`. `doctor` flags a missing `amp` binary and a missing `AMP_API_KEY`.

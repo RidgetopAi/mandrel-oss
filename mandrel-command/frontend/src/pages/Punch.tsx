@@ -20,13 +20,11 @@ import { useMediaQuery } from '../components/shell/hooks';
 import { PunchBoard } from './punch/PunchBoard';
 import { PunchForm } from './punch/PunchForm';
 import { PunchDetail } from './punch/PunchDetail';
-import { useTaskList, useTask, useResolveTaskSearch } from './punch/hooks';
-import { columnFor } from './punch/stage';
-import { DESKTOP_MEDIA_QUERY, PUNCH_CONFIG, PUNCH_COPY } from './punch/config';
+import { useTask, useResolveTaskSearch, usePunchBoardTotal } from './punch/hooks';
+import { DESKTOP_MEDIA_QUERY, PUNCH_CONFIG, PUNCH_COPY, ATTENTION_CONFIG } from './punch/config';
 import { Toolbar } from './tasks/Toolbar';
 import { IdJumpResult } from './tasks/IdJumpResult';
 import { isServerResolvableId } from './tasks/idSearch';
-import { matchesSearch } from './tasks/search';
 import styles from './punch/Punch.module.css';
 
 /**
@@ -57,8 +55,10 @@ const Punch: React.FC = () => {
     [project.projects],
   );
 
-  const list = useTaskList(projectId, project.scope, { enabled: project.ready });
-  const rows = React.useMemo(() => list.data ?? [], [list.data]);
+  // The header total + the board-level gate read the columns' REAL totals (two small count
+  // reads) — this page never reads the whole project.
+  const board = usePunchBoardTotal(projectId, project.scope, project.ready);
+  const totalOnBoard = board.total;
 
   // Search PARITY with the Tasks board: the Punch board is the ONLY
   // page that renders attachment evidence, so a punch past the 60-card column cap was
@@ -72,30 +72,16 @@ const Punch: React.FC = () => {
   //     `/tasks/<id>` (`idResolver.ts urlForRecord`'s `isPunchSql` bit), so this board and
   //     every other surface (`/r/` links, tool responses) always agree.
   const [search, setSearch] = React.useState('');
+  const [attentionOnly, setAttentionOnly] = React.useState(false);
   const idSearchActive = isServerResolvableId(search);
   const idResolve = useResolveTaskSearch(search);
-  const filteredRows = React.useMemo(
-    () => rows.filter((t) => matchesSearch(t, search)),
-    [rows, search],
-  );
-
-  // What is actually ON the board — a cancelled task is in the list but has no column.
-  // `totalOnBoard` is the whole-project count (unaffected by the search box, like the
-  // Tasks page's headline stats); `visibleOnBoard` is what the board is ACTUALLY showing
-  // right now. The header reads only `visibleOnBoard` while a search is active, and both
-  // numbers together ("N of M") once it is — never a bare total that outgrows the board.
-  const totalOnBoard = React.useMemo(() => rows.filter((t) => columnFor(t) !== null).length, [rows]);
-  const visibleOnBoard = React.useMemo(
-    () => filteredRows.filter((t) => columnFor(t) !== null).length,
-    [filteredRows],
-  );
+  // Cards the board renders after the search + attention filters, reported by the board.
+  const [visibleOnBoard, setVisibleOnBoard] = React.useState(0);
   const searching = search.trim().length > 0;
 
   const selectedId = routeId ?? null;
   const detail = useTask(selectedId);
-  // Falls back to the UNFILTERED rows (a superset of filteredRows) — the selected detail
-  // must never blink away because it happens not to match the search box.
-  const detailTask = detail.data ?? rows.find((t) => t.id === selectedId);
+  const detailTask = detail.data;
   useRecordProjectSync(project, detailTask?.project_id, selectedId);
 
   // The just-filed card: highlighted for a moment, with an inline notice (this app's
@@ -197,6 +183,15 @@ const Punch: React.FC = () => {
 
       <div className={styles.toolbar}>
         <Button
+          variant={attentionOnly ? 'primary' : 'subtle'}
+          size="sm"
+          aria-pressed={attentionOnly}
+          data-testid="attention-filter"
+          onClick={() => setAttentionOnly((v) => !v)}
+        >
+          {ATTENTION_CONFIG.filterLabel}
+        </Button>
+        <Button
           className={styles.fileBtn}
           variant="primary"
           onClick={() => navigate(`/punch/new${location.search}`)}
@@ -222,6 +217,7 @@ const Punch: React.FC = () => {
         scope={project.scope}
         enabled={project.ready}
         search={search}
+        attentionOnly={attentionOnly}
         selectedId={selectedId}
         highlightedId={highlightedId}
         projectNames={projectNames}
@@ -229,9 +225,10 @@ const Punch: React.FC = () => {
         onSelect={select}
         onIncomplete={onIncomplete}
         totalOnBoard={totalOnBoard}
-        totalOnBoardLoading={list.isLoading}
-        totalOnBoardError={list.isError}
-        totalOnBoardErrorObj={list.error}
+        totalOnBoardLoading={board.isLoading}
+        totalOnBoardError={board.isError}
+        totalOnBoardErrorObj={board.error}
+        onVisibleCount={setVisibleOnBoard}
       />
 
       <Drawer

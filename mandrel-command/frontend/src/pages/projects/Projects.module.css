@@ -132,19 +132,33 @@
   border-radius: var(--r);
   background: var(--s1);
   padding: var(--sp-4);
-  cursor: pointer;
   position: relative;
   overflow: hidden;
   transition: border-color 0.12s, background 0.12s, transform 0.12s;
+}
+.cardOpen {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.cardOpen:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 4px;
+}
+.idRow {
+  margin-top: var(--sp-3);
 }
 .card:hover {
   border-color: var(--line-2);
   background: var(--s2);
   transform: translateY(-1px);
-}
-.card:focus-visible {
-  outline: 2px solid var(--teal);
-  outline-offset: 2px;
 }
 .cardPrimary {
   border-color: var(--teal-dim);

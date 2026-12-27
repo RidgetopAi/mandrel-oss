@@ -25,7 +25,7 @@
  * `RouteContext` in the first place.
  */
 import { normalizeActor } from '../config/actorRegistry.js';
-import type { RouteContext } from '../routes/index.js';
+import type { RouteContext } from '../types/routeContext.js';
 
 export interface CallerEcho {
   actor: string | null;

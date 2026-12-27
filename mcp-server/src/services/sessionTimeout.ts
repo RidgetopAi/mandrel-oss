@@ -23,11 +23,11 @@
  * functions as INTERVALs — never hardcoded in SQL.
  */
 
-import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { unrefTimer } from '../utils/unrefTimer.js';
 import {
   SESSION_CONFIG,
+  isActorFamilyMode,
   idleTimeoutInterval,
   idleDormantInterval,
   hardCapInterval,
@@ -35,6 +35,8 @@ import {
 } from '../config/sessionConfig.js';
 import { ActiveSessionStore } from './session/state/ActiveSessionStore.js';
 import { SessionLifecycleService } from './session/domain/lifecycle/SessionLifecycleService.js';
+import { sweepConnectedIdle } from './session/connectionPresence.js';
+import { SessionSweepRepo } from './session/infra/db/SessionSweepRepo.js';
 
 /**
  * The one failure mode that poisons the sweep INDEFINITELY rather than transiently: a
@@ -109,6 +111,8 @@ export class SessionTimeoutService {
   // Phase 3 actor-mode sweep handles (dormanter + closer run on their own cadences).
   private static dormanterIntervalId: NodeJS.Timeout | null = null;
   private static closerIntervalId: NodeJS.Timeout | null = null;
+  // connected-only idle end — runs in EVERY resolverMode.
+  private static connectedIdleIntervalId: NodeJS.Timeout | null = null;
   // Legacy sweep cadence from SESSION_CONFIG (configs-not-hardcoded); default 5 min.
   private static readonly CHECK_INTERVAL_MS = SESSION_CONFIG.reaperSweepIntervalSec * 1000;
   private static isRunning = false;
@@ -125,7 +129,7 @@ export class SessionTimeoutService {
     }
 
     // ── ACTOR MODE: idle == dormant. Two sweeps replace the single idle reaper. ──────────
-    if (SESSION_CONFIG.resolverMode === 'actor') {
+    if (isActorFamilyMode(SESSION_CONFIG.resolverMode)) {
       logger.info('🕐 Starting session lifecycle sweeps (actor mode: dormanter + closer)...');
       logger.info(
         `   Dormanter: every ${SESSION_CONFIG.dormanterSweepIntervalSec}s — active/interrupted ` +
@@ -150,6 +154,7 @@ export class SessionTimeoutService {
         this.runCloser().catch(error => logger.error('❌ Periodic closer sweep failed', error as Error));
       }, SESSION_CONFIG.closerSweepIntervalSec * 1000));
 
+      this.startConnectedIdleSweep();
       this.isRunning = true;
       logger.info('✅ Session lifecycle sweeps started (actor mode)');
       return;
@@ -172,8 +177,22 @@ export class SessionTimeoutService {
       });
     }, this.CHECK_INTERVAL_MS));
 
+    this.startConnectedIdleSweep();
     this.isRunning = true;
     logger.info('✅ Session timeout service started');
+  }
+
+  /**
+   * Connected-only idle end: presence-only sessions (creation_reason='connect',
+   * no content write) idle past connectedIdleEndSec are ended so idle connections do not pile
+   * up. Independent of resolverMode; unref'd like the other sweeps.
+   */
+  private static startConnectedIdleSweep(): void {
+    if (!SESSION_CONFIG.connectPresenceEnabled) return;
+    void sweepConnectedIdle();
+    this.connectedIdleIntervalId = unrefTimer(setInterval(() => {
+      void sweepConnectedIdle();
+    }, SESSION_CONFIG.connectedIdleSweepIntervalSec * 1000));
   }
 
   /**
@@ -185,12 +204,13 @@ export class SessionTimeoutService {
       return;
     }
 
-    for (const handle of [this.intervalId, this.dormanterIntervalId, this.closerIntervalId]) {
+    for (const handle of [this.intervalId, this.dormanterIntervalId, this.closerIntervalId, this.connectedIdleIntervalId]) {
       if (handle) clearInterval(handle);
     }
     this.intervalId = null;
     this.dormanterIntervalId = null;
     this.closerIntervalId = null;
+    this.connectedIdleIntervalId = null;
 
     this.isRunning = false;
     logger.info('🛑 Session timeout service stopped');
@@ -205,13 +225,10 @@ export class SessionTimeoutService {
    * the same actor reactivates it. Returns the count demoted.
    */
   static async runDormanter(): Promise<number> {
-    if (SESSION_CONFIG.resolverMode !== 'actor') return 0; // gate: inert unless actor mode
+    if (!isActorFamilyMode(SESSION_CONFIG.resolverMode)) return 0; // gate: inert unless actor mode
     try {
-      const result = await db.query(
-        `SELECT * FROM dormant_idle_sessions($1::INTERVAL)`,
-        [idleDormantInterval()]
-      );
-      const dormantedCount = result.rows.length;
+      const rows = await SessionSweepRepo.markIdleSessionsDormant(idleDormantInterval());
+      const dormantedCount = rows.length;
       if (dormantedCount > 0) {
         logger.info(
           `💤 Dormanter: marked ${dormantedCount} idle session(s) dormant ` +
@@ -234,14 +251,11 @@ export class SessionTimeoutService {
    * (inert in legacy/shadow). Returns the count finalized.
    */
   static async runCloser(): Promise<number> {
-    if (SESSION_CONFIG.resolverMode !== 'actor') return 0; // gate: inert unless actor mode
+    if (!isActorFamilyMode(SESSION_CONFIG.resolverMode)) return 0; // gate: inert unless actor mode
     try {
-      const result = await db.query(
-        `SELECT session_id, reason FROM find_sessions_to_close($1::INTERVAL, $2::INTERVAL)`,
-        [hardCapInterval(), absoluteCapInterval()]
-      );
+      const rows = await SessionSweepRepo.findSessionsToClose(hardCapInterval(), absoluteCapInterval());
       let closed = 0;
-      for (const row of result.rows) {
+      for (const row of rows) {
         try {
           await SessionLifecycleService.endSession(row.session_id); // FULL finalize (app path)
           closed++;
@@ -255,8 +269,8 @@ export class SessionTimeoutService {
           );
         }
       }
-      if (result.rows.length > 0) {
-        logger.info(`🏁 Closer: finalized ${closed}/${result.rows.length} capped session(s).`);
+      if (rows.length > 0) {
+        logger.info(`🏁 Closer: finalized ${closed}/${rows.length} capped session(s).`);
       }
       return closed;
     } catch (error) {
@@ -275,21 +289,18 @@ export class SessionTimeoutService {
 
       // Call database function to timeout sessions (sweeps active AND interrupted
       // past the configured window). Window comes from SESSION_CONFIG, not hardcoded.
-      const result = await db.query(
-        `SELECT * FROM timeout_inactive_sessions($1::INTERVAL)`,
-        [idleTimeoutInterval()]
-      );
+      const rows = await SessionSweepRepo.timeoutInactiveSessions(idleTimeoutInterval());
 
-      const timedOutCount = result.rows.length;
+      const timedOutCount = rows.length;
       const duration = Date.now() - startTime;
 
       if (timedOutCount > 0) {
         // SR-1: EVICT the in-RAM entries for every reaped session so a now-dead id
         // is never routed/returned again (the stale-but-ended fix).
-        const reapedIds = result.rows.map((r: any) => r.session_id);
+        const reapedIds = rows.map((r: any) => r.session_id);
         const evicted = ActiveSessionStore.evictBySessionIds(reapedIds);
         logger.info(`⏱️  Timed out ${timedOutCount} idle session(s); evicted ${evicted} RAM entr(ies) (${duration}ms)`);
-        result.rows.forEach((row: any) => {
+        rows.forEach((row: any) => {
           logger.info(`   - ${row.session_id.substring(0, 8)}...`);
         });
       } else {
@@ -391,38 +402,16 @@ export class SessionTimeoutService {
    */
   static async manualCheck(): Promise<number> {
     logger.info('🔍 Running manual timeout check...');
-    const result = await db.query(
-      `SELECT * FROM timeout_inactive_sessions($1::INTERVAL)`,
-      [idleTimeoutInterval()]
-    );
+    const rows = await SessionSweepRepo.timeoutInactiveSessions(idleTimeoutInterval());
 
-    const timedOutCount = result.rows.length;
+    const timedOutCount = rows.length;
     if (timedOutCount > 0) {
-      const reapedIds = result.rows.map((r: any) => r.session_id);
+      const reapedIds = rows.map((r: any) => r.session_id);
       ActiveSessionStore.evictBySessionIds(reapedIds);
     }
     logger.info(`   Timed out ${timedOutCount} session(s)`);
 
     return timedOutCount;
-  }
-
-  /**
-   * Find sessions that would be timed out (read-only query for monitoring)
-   */
-  static async findTimedOutSessions(): Promise<Array<{
-    session_id: string;
-    project_id: string | null;
-    agent_type: string;
-    started_at: Date;
-    last_activity_at: Date;
-    inactive_duration: string;
-  }>> {
-    const result = await db.query(
-      `SELECT * FROM find_timed_out_sessions($1::INTERVAL)`,
-      [idleTimeoutInterval()]
-    );
-
-    return result.rows;
   }
 }
 

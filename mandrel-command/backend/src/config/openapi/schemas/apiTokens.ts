@@ -5,7 +5,7 @@
 export const apiTokenSchemas = {
   ApiToken: {
     type: 'object',
-    required: ['id', 'name', 'prefix', 'createdAt', 'lastUsedAt', 'expiresAt'],
+    required: ['id', 'name', 'prefix', 'createdAt', 'lastUsedAt', 'expiresAt', 'role'],
     properties: {
       id: { type: 'string', format: 'uuid' },
       name: { type: 'string' },
@@ -13,6 +13,7 @@ export const apiTokenSchemas = {
       createdAt: { type: 'string', format: 'date-time' },
       lastUsedAt: { type: 'string', format: 'date-time', nullable: true },
       expiresAt: { type: 'string', format: 'date-time', nullable: true },
+      role: { type: 'string', enum: ['full', 'worker', 'critic', 'read'], description: 'Role scope enforced on punch build/verdict writes; read may call read operations only and every write is refused' },
     },
   },
 };

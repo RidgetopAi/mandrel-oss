@@ -11,13 +11,16 @@
  *   2. RANGE — the Analytics time window selector (7d / 30d / 90d / All) that scopes the
  *      time-based panels (lead-time / throughput / completed-by-actor). `all` = no window
  *      (the pre-range behaviour). Kept byte-identical to the frontend `RANGE_OPTIONS`
- *      (`pages/tasks/config.ts`) so the client and server can never diverge on what a range
- *      value means.
+ *      (`pages/tasks/config.ts`); both derive from `@mandrel/contracts` so the client and
+ *      server can never diverge on what a range value means.
  *
  * All values are env-overridable so behaviour is tunable per environment without a code
  * change. The parse* helpers are the single, defensive read-boundary: a malformed param is
  * DROPPED to a safe default (never a 500, never an accidental "return everything").
  */
+
+import { TASK_RANGE_DAYS as CONTRACT_TASK_RANGE_DAYS } from '@mandrel/contracts';
+import type { TaskRangeValue } from '@mandrel/contracts';
 
 function intFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]; // env-read: via-callers
@@ -46,17 +49,14 @@ export const TASK_LIST_CONFIG = {
 
 /**
  * The Analytics range selector — value → window length in DAYS (`null` = unbounded "All").
- * Byte-identical to the frontend `RANGE_OPTIONS.days`. `null` means "no `completed_at`
- * window" (today's lead-time behaviour before ranges existed).
+ * Declared once in `@mandrel/contracts` (the frontend `RANGE_OPTIONS.days` reads the same
+ * table). Widened to a string-keyed record so `parseRangeDays` can look up a raw query
+ * value. `null` means "no `completed_at` window" (today's lead-time behaviour before
+ * ranges existed).
  */
-export const TASK_RANGE_DAYS: Readonly<Record<string, number | null>> = {
-  '7d': 7,
-  '30d': 30,
-  '90d': 90,
-  all: null,
-} as const;
+export const TASK_RANGE_DAYS: Readonly<Record<string, number | null>> = CONTRACT_TASK_RANGE_DAYS;
 
-export type TaskRangeValue = keyof typeof TASK_RANGE_DAYS;
+export type { TaskRangeValue };
 
 /**
  * Default range when the caller sends no (or an invalid) `range`. `all` preserves the

@@ -49,11 +49,16 @@ export type ResolveSessionResult =
  */
 export interface ResolveSessionPorts {
   /** True iff the session row exists AND is still OPEN (ended_at NULL, status active|interrupted). */
-  existsActive(sessionId: string): Promise<boolean>;
+  existsActive(sessionId: string, boundProjectId?: string | null): Promise<boolean>;
   /** The actor's current DB pin (or null). Openness is re-validated here, not by the repo. */
   getPin(actor: string): Promise<{ sessionId: string } | null>;
   /** The actor's newest open session; `sameUtcDayOnly` restricts to today (UTC) for automation. */
-  newestOpenForActor(actor: string, sameUtcDayOnly: boolean): Promise<string | null>;
+  newestOpenForActor(actor: string, sameUtcDayOnly: boolean, boundProjectId?: string | null): Promise<string | null>;
+  /**
+   * Connection mode: the newest open session owned by BOTH `actor` AND
+   * `connectionId` (sessions.connection_id). Only consulted when a connection key is passed.
+   */
+  newestOpenForActorConnection?(actor: string, connectionId: string, boundProjectId?: string | null): Promise<string | null>;
   /** Classify the actor → human|agent|automation (decides the same-UTC-day rule). */
   classify(actor: string): 'human' | 'agent' | 'automation';
 }
@@ -61,12 +66,15 @@ export interface ResolveSessionPorts {
 /** Real ports: SessionRepo + SessionPinRepo + the actorRegistry classifier. */
 export function defaultResolveSessionPorts(): ResolveSessionPorts {
   return {
-    existsActive: (sessionId) => SessionRepo.existsActive(sessionId),
+    existsActive: (sessionId, boundProjectId) => SessionRepo.existsActive(sessionId, boundProjectId),
     getPin: async (actor) => {
       const pin = await SessionPinRepo.getPin(actor);
       return pin ? { sessionId: pin.sessionId } : null;
     },
-    newestOpenForActor: (actor, sameUtcDayOnly) => SessionRepo.newestOpenForActor(actor, sameUtcDayOnly),
+    newestOpenForActor: (actor, sameUtcDayOnly, boundProjectId) =>
+      SessionRepo.newestOpenForActor(actor, sameUtcDayOnly, boundProjectId),
+    newestOpenForActorConnection: (actor, connectionId, boundProjectId) =>
+      SessionRepo.newestOpenForActorConnection(actor, connectionId, boundProjectId),
     classify: (actor) => classifyActor(actor),
   };
 }
@@ -78,13 +86,24 @@ export function defaultResolveSessionPorts(): ResolveSessionPorts {
  * @param actor            the raw principal string (normalized internally). May be blank/absent.
  * @param explicitSessionId a caller-named target session id (context_store's sessionId arg, etc.).
  * @param ports            injectable DB/registry access (default: defaultResolveSessionPorts()).
+ * @param connectionKey    mode 'connection' only (see sessionConnectionKey.ts): key the lookup by
+ *                         (actor, connection) — the pin is skipped and only that pair's session
+ *                         resolves. Absent → actor keying, exactly as before.
+ * @param boundProjectId the project a BOUND connection (X-Mandrel-Project) is
+ *                         bound to. When set, EVERY step (explicit, pin, newest-open, connection)
+ *                         only resolves an open session whose project_id is this project — a
+ *                         bound client never attaches to a session in another project; nothing
+ *                         resolving falls to lazy-create (a new session in the bound project).
+ *                         Absent (unbound) → no project filter, exactly as before.
  */
 export async function resolveSession(
   actor: string | null | undefined,
   explicitSessionId: string | null | undefined,
-  ports: ResolveSessionPorts = defaultResolveSessionPorts()
+  ports: ResolveSessionPorts = defaultResolveSessionPorts(),
+  connectionKey?: string,
+  boundProjectId?: string | null
 ): Promise<ResolveSessionResult> {
-  const result = await resolveSessionInner(actor, explicitSessionId, ports);
+  const result = await resolveSessionInner(actor, explicitSessionId, ports, connectionKey, boundProjectId);
   // Observability (Phase 5, F3 / §5): record which precedence path was picked. This is only
   // ever reached when the resolver is CONSULTED (resolverMode shadow or actor — legacy never
   // calls resolveSession), so it is a pure diagnostic signal with no behavior change and no
@@ -101,13 +120,15 @@ export async function resolveSession(
 async function resolveSessionInner(
   actor: string | null | undefined,
   explicitSessionId: string | null | undefined,
-  ports: ResolveSessionPorts
+  ports: ResolveSessionPorts,
+  connectionKey?: string,
+  boundProjectId?: string | null
 ): Promise<ResolveSessionResult> {
   // (a) EXPLICIT session id — user intent, any actor. Verified open (a stale/closed id falls
   //     through to the actor-scoped steps rather than resolving to a dead session).
   const explicit = explicitSessionId?.trim();
   if (explicit) {
-    if (await ports.existsActive(explicit)) {
+    if (await ports.existsActive(explicit, boundProjectId)) {
       return { source: 'explicit', sessionId: explicit };
     }
   }
@@ -120,17 +141,32 @@ async function resolveSessionInner(
     return { source: 'lazy-create', sessionId: null };
   }
 
+  // CONNECTION-KEYED (mode 'connection' + a connection id): the session is the one this exact
+  // (actor, connection) pair owns. No pin (a pin is actor-wide and would cross connections), no
+  // actor-wide newest-open (that is precisely how c2 picked up c1's session).
+  if (connectionKey) {
+    if (!ports.newestOpenForActorConnection) {
+      throw new Error('resolveSession: connection-keyed resolution requires ports.newestOpenForActorConnection');
+    }
+    const own = await ports.newestOpenForActorConnection(normalizedActor, connectionKey, boundProjectId);
+    return own
+      ? { source: 'newest-open', sessionId: own }
+      : { source: 'lazy-create', sessionId: null };
+  }
+
   // (b) The actor's PIN — if set and STILL OPEN. A stale pin (session since closed/deleted)
   //     is ignored and we fall through; nothing is resurrected.
   const pin = await ports.getPin(normalizedActor);
-  if (pin && (await ports.existsActive(pin.sessionId))) {
+  if (pin && (await ports.existsActive(pin.sessionId, boundProjectId))) {
     return { source: 'pin', sessionId: pin.sessionId };
   }
 
   // (c) The actor's NEWEST OPEN session. Automation actors: same UTC day only (deterministic
   //     daily rollover). Human/agent actors: any open session (no day restriction).
   const sameUtcDayOnly = ports.classify(normalizedActor) === 'automation';
-  const newest = await ports.newestOpenForActor(normalizedActor, sameUtcDayOnly);
+  const newest = await (boundProjectId
+    ? ports.newestOpenForActor(normalizedActor, sameUtcDayOnly, boundProjectId)
+    : ports.newestOpenForActor(normalizedActor, sameUtcDayOnly));
   if (newest) {
     return { source: 'newest-open', sessionId: newest };
   }

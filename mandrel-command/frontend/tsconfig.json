@@ -10,7 +10,7 @@
   // files had no type coverage from any surface.
   //
   // MEASURED, not assumed: appending `export const l4FeProbe: number = "nope";`
-  // to src/config/tagLimits.drift.test.ts left `tsc --noEmit` at rc=0.
+  // to a src/**/*.test.ts file left `tsc --noEmit` at rc=0.
   //
   // This is the same hole, and the same fix, that earlier task closed for
   // mcp-server and an earlier task closed for mandrel-command/backend. The
@@ -51,14 +51,12 @@
     "jsx": "react-jsx",
     "baseUrl": "src",
     "paths": {
-      "@shared/*": ["../shared/*"],
       "@/*": ["*"]
     }
   },
 
   "include": [
-    "src",
-    "../shared"
+    "src"
   ],
 
   // THE RULES ARE NOT LOOSENED, AND THE DEBT IS NAMED.
@@ -93,7 +91,6 @@
   "exclude": [
     "src/api/domains/projects.delete.test.ts",                // [mock-type]
     "src/api/instanceofErrorBan.guard.test.ts",               // [no-types]
-    "src/api/mandrelApiClient.auth.test.ts",                  // [mock-type]
     "src/api/resolveClient.test.ts",                          // [jest-ns]
     "src/components/common/HighlightRegion.test.tsx",         // [jest-ns]
     "src/components/ui/ui.forms.test.tsx",                    // [dom-arg]

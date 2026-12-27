@@ -68,8 +68,10 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { validateToolArguments } from '../middleware/validation.js';
 import { buildInputSchema } from '../config/toolDefinitions.js';
 import { buildGatewayBranchSchema } from '../config/gatewaySurface.js';
@@ -525,6 +527,24 @@ describe('implementation_status is READABLE: filter + breakdown + real paginatio
     const full = await search({ projectId: mixedProjectId, limit: 100 });
     expect(full.text).toMatch(/Found \d+ technical decisions?:/);
     expect(full.text).not.toContain('Showing 1-');
+  });
+
+  test('C5b: on the gateway surface the partial-window hint names the gateway form, not the flat op id', async () => {
+    const saved = process.env.MANDREL_TOOL_SURFACE;
+    process.env.MANDREL_TOOL_SURFACE = 'gateway';
+    try {
+      const { text } = await search({
+        projectId: bulkProjectId,
+        implementationStatus: IMPLEMENTATION_STATUS_DEFAULT,
+        limit: 10,
+      });
+      expect(text).toContain('more match');
+      expect(text).toContain("decision({action:'search'");
+      expect(text).not.toContain('decision_search');
+    } finally {
+      if (saved === undefined) delete process.env.MANDREL_TOOL_SURFACE;
+      else process.env.MANDREL_TOOL_SURFACE = saved;
+    }
   });
 
   test('C6: sortDirection actually flips the order, and defaults to newest (unchanged)', async () => {

@@ -1,4 +1,12 @@
+// The ONE worker-cap reader shared by all three runner configs.
+const { resolveMaxWorkers } = require('../shared/testMaxWorkers.cjs');
+
+const maxWorkers = resolveMaxWorkers();
+
 module.exports = {
+  // MANDREL_TEST_MAX_WORKERS: unset -> undefined -> jest default; invalid -> throws at config load.
+  // (Key omitted entirely when unset: jest rejects `maxWorkers: undefined` as a validation error.)
+  ...(maxWorkers === undefined ? {} : { maxWorkers }),
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/src'],
@@ -37,5 +45,8 @@ module.exports = {
   coverageReporters: ['text', 'lcov', 'html'],
   // NOTE: no coverageThreshold yet — current coverage is well below 80%.
   // Reinstate a realistic threshold once the suite is built out (task B2).
+  // Once per run: refuse a database an earlier run has used when MANDREL_TEST_REQUIRE_FRESH_DB=1
+  // (the shared guard mandrel-command/shared/testDbFreshGuard.cjs; a no-op otherwise).
+  globalSetup: '<rootDir>/jest.globalSetup.js',
   setupFilesAfterEnv: ['<rootDir>/test-setup.ts'],
 };

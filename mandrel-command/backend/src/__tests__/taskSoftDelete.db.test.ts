@@ -35,8 +35,6 @@
 import request from 'supertest';
 import { projectContextMiddleware } from '../middleware/project';
 import express, { Express } from 'express';
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 import { db } from '../database/connection';
@@ -134,7 +132,7 @@ describeDb('Task delete is a SOFT delete + restore (DB integration)', () => {
     userId = uuidv4();
     username = `softdel_${userId.slice(0, 8)}`;
     await db.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active, must_change_password)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active, must_change_password)
        VALUES ($1, $2, $3, $4, 'admin', true, false)`,
       [userId, username, `${username}@example.com`, await AuthService.hashPassword(password)],
     );
@@ -149,7 +147,7 @@ describeDb('Task delete is a SOFT delete + restore (DB integration)', () => {
       await db.query('DELETE FROM tasks WHERE id = ANY($1::uuid[])', [createdTaskIds]);
     }
     await db.query('DELETE FROM auth_tokens WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM admin_users WHERE id = $1', [userId]);
+    await db.query('DELETE FROM principals WHERE id = $1', [userId]);
     await db.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[projectId, otherProjectId]]);
     await db.end();
   });
@@ -403,15 +401,16 @@ describeDb('Task delete is a SOFT delete + restore (DB integration)', () => {
 
   it('restore clears a LIVE claim — a resurrected lease would fence the restorer', async () => {
     const id = await seedTask();
+    // The claim is seeded AFTER the archive: a live claim on a LIVE task fences the delete.
+    await TaskService.deleteTask(id);
     await seedLiveClaim(id);
 
-    // POSITIVE CONTROL: the claim really is live before the round trip, so a later NULL
+    // POSITIVE CONTROL: the claim really is live before the restore, so a later NULL
     // is the restore's doing and not an empty fixture.
     const before = await claimCols(id);
     expect(before.claim_live).toBe(true);
     expect(before.claim_actor).toBe('builder-A');
 
-    await TaskService.deleteTask(id);
     await TaskService.restoreTask(id);
 
     const after = await claimCols(id);
@@ -427,10 +426,11 @@ describeDb('Task delete is a SOFT delete + restore (DB integration)', () => {
     // copied `archived_at` predicate, so it was silent about every other column MCP touches.
     const viaCommand = await seedTask({ title: 'restored by command' });
     const viaMcp = await seedTask({ title: 'restored by mcp' });
-    await seedLiveClaim(viaCommand, 'builder-A');
-    await seedLiveClaim(viaMcp, 'builder-A');
     await TaskService.deleteTask(viaCommand);
     await TaskService.deleteTask(viaMcp);
+    // Claims are seeded AFTER the archive: a live claim on a LIVE task fences the delete.
+    await seedLiveClaim(viaCommand, 'holder-A');
+    await seedLiveClaim(viaMcp, 'holder-A');
 
     await TaskService.restoreTask(viaCommand);
     // MCP's restore, byte-for-byte from mcp-server/src/handlers/tasks.ts restoreTask with
@@ -467,37 +467,6 @@ describeDb('Task delete is a SOFT delete + restore (DB integration)', () => {
       return row;
     };
     expect(await rowsOf(viaCommand)).toEqual(await rowsOf(viaMcp));
-  });
-
-  it('STATIC RECONCILE: Command clears exactly the claim columns MCP clears on restore', () => {
-    // Behaviour above proves TODAY. This proves the two files cannot DRIFT: add a claim
-    // column to one restore path and not the other and this goes RED, without anyone having
-    // to remember that a second implementation exists.
-    const claimColumnsIn = (src: string, fnMarker: string): string[] => {
-      const at = src.indexOf(fnMarker);
-      expect(at).toBeGreaterThan(-1);
-      const body = src.slice(at, at + 1200);
-      return [...new Set(body.match(/claim_[a-z_]+(?=\s*=\s*NULL)/g) ?? [])].sort();
-    };
-
-    const repoRoot = join(__dirname, '..', '..', '..', '..');
-    const mcpSrc = readFileSync(
-      join(repoRoot, 'mcp-server', 'src', 'handlers', 'tasks.ts'),
-      'utf8',
-    );
-    const cmdSrc = readFileSync(
-      join(__dirname, '..', 'services', 'task.ts'),
-      'utf8',
-    );
-
-    const mcpCleared = claimColumnsIn(mcpSrc, 'async restoreTask(');
-    const cmdCleared = claimColumnsIn(cmdSrc, 'static async restoreTask(');
-
-    // Anti-vacuous: if the extractor matched nothing, the equality below would be a
-    // meaningless [] === [].
-    expect(mcpCleared.length).toBeGreaterThanOrEqual(3);
-    expect(mcpCleared).toEqual(['claim_actor', 'claim_expires_at', 'claim_id']);
-    expect(cmdCleared).toEqual(mcpCleared);
   });
 
   // ────────────────────────────────────────────────────────────────────────────

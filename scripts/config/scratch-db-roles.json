@@ -1,0 +1,16 @@
+{
+  "_doc": "an earlier Task. Every suite that needs a database OTHER than the run DB (it derives one from DATABASE_NAME, calls scripts/provision-test-db.sh for its own, or runs pg_terminate_backend) is a declared SCRATCH ROLE here. A punch lane / walk (runtime picker, laneDbScratchRoles — keep the two lists equal) provisions one fresh lane-prefixed DB per role and names it in <envKeyPrefix><ROLE upper-cased>; the role's suite uses it as given when set, and its own provisioning path when unset. files[0] is the suite, which must read that key; any further files are fixtures that act on the same DB. Enforced by mcp-server/src/tests/scratchDbRoles.contract.test.ts.",
+  "envKeyPrefix": "DATABASE_NAME_SCRATCH_",
+  "roles": {
+    "dbev": ["mandrel-command/backend/src/__tests__/dbEventsReconnect.db.test.ts"],
+    "pb": ["mcp-server/src/tests/poolSurvivesDatastoreBounce.contract.test.ts", "mcp-server/src/tests/fixtures/poolBounceChild.ts"],
+    "fresh": ["scripts/test/test-db-fresh.test.sh"]
+  },
+  "_workerRolesDoc": "Per-test-worker databases, W1..W4. Each is read only by the shared resolver files[0] (mandrel-command/shared/testWorkerDb.cjs): it needs the literal env read and the .env.example line, not a token-holder suite. Enforced by the same contract test.",
+  "workerRoles": {
+    "w1": ["mandrel-command/shared/testWorkerDb.cjs"],
+    "w2": ["mandrel-command/shared/testWorkerDb.cjs"],
+    "w3": ["mandrel-command/shared/testWorkerDb.cjs"],
+    "w4": ["mandrel-command/shared/testWorkerDb.cjs"]
+  }
+}

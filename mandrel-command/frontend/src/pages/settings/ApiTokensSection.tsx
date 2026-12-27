@@ -25,15 +25,16 @@ import {
   Field,
   Input,
   Modal,
+  Select,
   Text,
   type Column,
 } from '../../components/ui';
 import { apiErrorMessage } from '../../api/request';
 import { useAuthContext } from '../../contexts/AuthContext';
-import type { ApiToken } from '../../api/domains/apiTokens';
+import type { ApiToken, ApiTokenRole } from '../../api/domains/apiTokens';
 import { formatDateTime, formatRelative } from '../../utils/datetime';
 import { Group, Row } from './parts';
-import { API_TOKENS_ADMIN_ONLY } from './config';
+import { API_TOKENS_ADMIN_ONLY, API_TOKEN_DEFAULT_ROLE, API_TOKEN_ROLE_LABELS, API_TOKEN_ROLE_OPTIONS } from './config';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from './hooks';
 import { LockIcon } from './icons';
 import styles from './Settings.module.css';
@@ -182,6 +183,7 @@ const AdminApiTokens: React.FC = () => {
   const list = useApiTokens();
   const create = useCreateApiToken();
   const [name, setName] = React.useState('');
+  const [role, setRole] = React.useState<ApiTokenRole>(API_TOKEN_DEFAULT_ROLE);
   const [shown, setShown] = React.useState<{ token: string; name: string } | null>(null);
   const [createError, setCreateError] = React.useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = React.useState<ApiToken | null>(null);
@@ -192,9 +194,10 @@ const AdminApiTokens: React.FC = () => {
     if (!trimmed) return;
     setCreateError(null);
     try {
-      const created = await create.mutateAsync(trimmed);
+      const created = await create.mutateAsync({ name: trimmed, role });
       setShown({ token: created.plaintext, name: created.token.name });
       setName('');
+      setRole(API_TOKEN_DEFAULT_ROLE);
     } catch (err) {
       setCreateError(apiErrorMessage(err, 'Could not create the token.'));
     } finally {
@@ -206,6 +209,15 @@ const AdminApiTokens: React.FC = () => {
   const columns: Column<ApiToken>[] = [
     { key: 'name', header: 'Name', render: (t) => t.name },
     { key: 'prefix', header: 'Token', render: (t) => <Code>{t.prefix}…</Code> },
+    {
+      key: 'role',
+      header: 'Role',
+      render: (t) => (
+        <Badge variant={t.role === 'full' ? 'blue' : 'amber'} aria-label={`Role: ${t.role}`}>
+          {API_TOKEN_ROLE_LABELS[t.role] ?? t.role}
+        </Badge>
+      ),
+    },
     {
       key: 'createdAt',
       header: 'Created',
@@ -244,6 +256,12 @@ const AdminApiTokens: React.FC = () => {
               aria-label="Token name"
               maxLength={100}
               className={styles.controlInput}
+            />
+            <Select
+              options={[...API_TOKEN_ROLE_OPTIONS]}
+              value={role}
+              onChange={(v) => setRole(v as ApiTokenRole)}
+              aria-label="Token role"
             />
             <Button type="submit" loading={create.isPending} disabled={!name.trim()}>
               Create token

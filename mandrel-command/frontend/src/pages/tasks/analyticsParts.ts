@@ -5,9 +5,9 @@
  * loaded task rows / stats into the fixed-order categorical series each panel plots.
  *
  * DATA HONESTY: these only ever count REAL rows. "Open by priority" +
- * "Oldest open" are derived from the same loaded task set the board uses (bounded by
- * TASKS_CONFIG.listLimit — the backend now honours that limit) — never fabricated, never
- * padded. The time-based series (per-day throughput, completed-by-actor) have NO derivation
+ * "Oldest open" are derived from the same open rows the Analytics view reads server-side
+ * (one card-view read per open status, `useOpenTaskRows`; the panel reports `showing X of Y
+ * open` when a read is partial) — never fabricated, never padded. The time-based series (per-day throughput, completed-by-actor) have NO derivation
  * here on purpose: they need window-accurate, completion-dated aggregation the loaded rows
  * can't provide, so their panels read dedicated server endpoints instead (see hooks.ts).
  */

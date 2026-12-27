@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { TASKS_ASSIGNED_TO, TAG_LENGTH, TAG_COUNT } from '../config/fieldLimits';
+import { CONTEXT_TYPES, TASK_STAGES, TASK_TYPES } from '@mandrel/contracts';
 
 // ================================
 // CORE VALIDATION UTILITIES
@@ -33,9 +34,8 @@ const url = z.union([
 ]).optional()
   .transform(val => val === null ? undefined : val);
 
-// DERIVED, never typed. Both numbers come from the mcp-server
-// TRANSIENT_LIMITS registry via config/fieldLimits.ts; __tests__/tagLimitsDrift.test.ts
-// pins them to that file. The count cap was a hand-typed `10` against an upstream 20.
+// DERIVED, never typed. Both numbers come from `TAG_LIMITS` in @mandrel/contracts, shared
+// with the MCP server, via config/fieldLimits.ts.
 const tags = z.array(z.string().min(1).max(TAG_LENGTH.max))
   .max(TAG_COUNT.max, `Maximum ${TAG_COUNT.max} tags allowed`)
   .optional();
@@ -61,16 +61,14 @@ export const UpdateProjectSchema = z.object({
   metadata: z.record(z.string(), z.any()).optional(),
 });
 
-export type CreateProjectData = z.infer<typeof CreateProjectSchema>;
-export type UpdateProjectData = z.infer<typeof UpdateProjectSchema>;
 
 // ================================
 // TASK VALIDATION SCHEMAS
 // ================================
 
-export const TaskTypeSchema = z.enum([
-  'general', 'feature', 'bug', 'refactor', 'test', 'docs', 'devops'
-]);
+// Declared once in @mandrel/contracts and shared with the MCP server's task tools; the DB
+// CHECK constraint tasks_type_check is the only other copy.
+export const TaskTypeSchema = z.enum(TASK_TYPES);
 
 export const TaskPrioritySchema = z.enum(['low', 'medium', 'high', 'urgent']);
 
@@ -78,13 +76,9 @@ export const TaskStatusSchema = z.enum([
   'todo', 'in_progress', 'completed', 'blocked', 'cancelled'
 ]);
 
-// THE PUNCH LIST LANE (migration 101). Mirrors mcp-server's
-// TASK_STAGES (mcp-server/src/config/taskStageConfig.ts) — the two must agree, since a
-// value legal at the mcp-server layer that this schema rejects would make a Command
-// create/update fail before the delegated tool call even happens.
-export const TaskStageSchema = z.enum([
-  'draft', 'ready', 'claimed', 'verifying', 'evidence', 'merged', 'deployed',
-]);
+// THE PUNCH LIST LANE (migration 101). Derived from the stage list in
+// @mandrel/contracts, shared with the MCP server, so the two cannot disagree.
+export const TaskStageSchema = z.enum(TASK_STAGES);
 
 export const TaskPunchSchema = z.object({
   doneWhen: z.string().min(1).max(2000).nullable().optional(),
@@ -99,7 +93,7 @@ export const CreateTaskSchema = z.object({
   priority: TaskPrioritySchema,
   // Cap DERIVED from the column, never a literal — see config/fieldLimits.ts.
   assigned_to: optionalString(TASKS_ASSIGNED_TO.max),
-  project_id: z.string().uuid('Invalid project ID'),
+  project_id: z.guid('Invalid project ID'),
   tags: tags,
   stage: TaskStageSchema.optional(),
   punch: TaskPunchSchema,
@@ -119,29 +113,22 @@ export const UpdateTaskSchema = z.object({
 });
 
 export const TaskBulkMoveSchema = z.object({
-  ids: z.array(z.string().uuid('Invalid task ID format')).min(1, 'At least one task ID is required'),
-  project_id: z.string().uuid('Invalid project ID'),
+  ids: z.array(z.guid('Invalid task ID format')).min(1, 'At least one task ID is required'),
+  project_id: z.guid('Invalid project ID'),
 });
 
-export type CreateTaskData = z.infer<typeof CreateTaskSchema>;
-export type UpdateTaskData = z.infer<typeof UpdateTaskSchema>;
 
 // ================================
 // CONTEXT VALIDATION SCHEMAS
 // ================================
 
-// Mandrel's CANONICAL context types — the same set `context_store` accepts
-// (mcp-server/src/config/contextTypes.ts CONTEXT_TYPES) and the DB CHECK constraint
-// contexts_context_type_check stores. Those are the other two copies; all three must agree.
-// History: a stale enum ('research'/'issue'/'note'/'test') once rejected real types here,
-// and this list then drifted again — it lacked `lessons` (a real type since migration 032)
-// until `note` was added (migration 100). This one schema gates both
-// ContextSearchQuerySchema and CreateContextSchema. `note` is the generic capture type;
-// `fact` is deliberately NOT a type (no alias — a silent mislabel corrupts durable memory).
-export const ContextTypeSchema = z.enum([
-  'code', 'decision', 'error', 'discussion', 'planning',
-  'completion', 'milestone', 'reflections', 'handoff', 'lessons', 'note',
-]);
+// Mandrel's CANONICAL context types, declared once in @mandrel/contracts
+// (packages/contracts/src/contextTypes.ts) and shared with the MCP server's `context_store`.
+// The DB CHECK constraint contexts_context_type_check is the only other copy.
+// This one schema gates both ContextSearchQuerySchema and CreateContextSchema.
+// `note` is the generic capture type; `fact` is deliberately NOT a type (no alias — a
+// silent mislabel corrupts durable memory).
+export const ContextTypeSchema = z.enum(CONTEXT_TYPES);
 
 export const CreateContextSchema = z.object({
   content: requiredString('Content', 10, 10000),
@@ -150,22 +137,21 @@ export const CreateContextSchema = z.object({
   metadata: z.record(z.string(), z.any()).optional(),
 });
 
-export type CreateContextData = z.infer<typeof CreateContextSchema>;
 
 export const UpdateContextSchema = z.object({
   content: requiredString('Content', 10, 10000).optional(),
   tags: tags,
   metadata: z.record(z.string(), z.any()).optional(),
   relevance_score: z.number().min(0).max(10).optional(),
-  project_id: z.string().uuid('Invalid project ID').optional(),
+  project_id: z.guid('Invalid project ID').optional(),
 });
 
 export type UpdateContextData = z.infer<typeof UpdateContextSchema>;
 
 export const ContextSearchQuerySchema = z.object({
   query: optionalString(2000),
-  project_id: z.string().uuid().optional(),
-  session_id: z.string().uuid().optional(),
+  project_id: z.guid().optional(),
+  session_id: z.guid().optional(),
   type: ContextTypeSchema.optional(),
   tags: optionalString(500),
   min_similarity: z
@@ -181,6 +167,10 @@ export const ContextSearchQuerySchema = z.object({
     .optional(),
   sort_by: z.enum(['created_at', 'relevance', 'updated_at']).optional(),
   sort_order: z.enum(['asc', 'desc']).optional(),
+  /** Exact match on metadata.source (e.g. a report's producer). */
+  source: optionalString(64),
+  /** `true` lists only rows with no metadata.readAt. */
+  unread: z.enum(['true', 'false']).optional(),
   /**
    * ARCHIVE SCOPE. `only` is the Archived view, `include` is the
    * both-worlds escape hatch. This schema is STRICT, so any other value — including a
@@ -195,53 +185,19 @@ export const ContextSearchQuerySchema = z.object({
 });
 
 export const ContextBulkDeleteSchema = z.object({
-  ids: z.array(z.string().uuid('Invalid context ID format')).min(1, 'At least one context ID is required'),
+  ids: z.array(z.guid('Invalid context ID format')).min(1, 'At least one context ID is required'),
 });
 
 export const ContextBulkUpdateSchema = z.object({
-  ids: z.array(z.string().uuid('Invalid context ID format')).min(1, 'At least one context ID is required'),
+  ids: z.array(z.guid('Invalid context ID format')).min(1, 'At least one context ID is required'),
   updates: z.object({
-    project_id: z.string().uuid('Invalid project ID').optional(),
+    project_id: z.guid('Invalid project ID').optional(),
     tags: tags,
     relevance_score: z.number().min(0).max(10).optional(),
   }).refine(data => Object.keys(data).length > 0, {
     message: 'At least one field must be provided in updates',
   }),
 });
-
-// ================================
-// SESSION VALIDATION SCHEMAS
-// ================================
-
-export const UpdateSessionSchema = z.object({
-  title: optionalString(255),
-  description: optionalString(5000),
-  session_goal: optionalString(5000),
-  tags: z.array(z.string()).optional(),
-  ai_model: optionalString(100),
-  project_id: z.string().uuid().optional(),
-});
-
-export type UpdateSessionData = z.infer<typeof UpdateSessionSchema>;
-
-// ================================
-// DECISION VALIDATION SCHEMAS
-// ================================
-
-export const DecisionStatusSchema = z.enum([
-  'proposed', 'accepted', 'rejected', 'superseded'
-]);
-
-export const CreateDecisionSchema = z.object({
-  title: requiredString('Decision title', 5, 200),
-  context: requiredString('Context', 10, 2000),
-  decision: requiredString('Decision', 10, 2000),
-  consequences: optionalString(2000),
-  status: DecisionStatusSchema.default('proposed'),
-  tags: tags,
-});
-
-export type CreateDecisionData = z.infer<typeof CreateDecisionSchema>;
 
 // ================================
 // NAMING VALIDATION SCHEMAS
@@ -255,10 +211,9 @@ export const RegisterNamingSchema = z.object({
   name: requiredString('Name', 2, 100),
   type: NamingTypeSchema,
   description: optionalString(500),
-  project_id: z.string().uuid('Invalid project ID').optional(),
+  project_id: z.guid('Invalid project ID').optional(),
 });
 
-export type RegisterNamingData = z.infer<typeof RegisterNamingSchema>;
 
 // ================================
 // VALIDATION ERROR FORMATTING
@@ -295,12 +250,6 @@ export const SchemaRegistry = {
   // Contexts
   CreateContext: CreateContextSchema,
   UpdateContext: UpdateContextSchema,
-
-  // Sessions
-  UpdateSession: UpdateSessionSchema,
-
-  // Decisions
-  CreateDecision: CreateDecisionSchema,
 
   // Naming
   RegisterNaming: RegisterNamingSchema,

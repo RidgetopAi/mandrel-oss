@@ -28,8 +28,15 @@
  * configs-not-hardcoded: this file carries no tunables (no env, no magic numbers except
  * the shared TASK_BULK_MAX_IDS import, itself config-sourced). It is a static mapping.
  */
-
 import { TASK_BULK_MAX_IDS } from './taskConfig.js';
+import { OP_EFFECTS, type OpEffect } from '@mandrel/contracts';
+import { withCheckedParams } from './opParamsCheck.js';
+import { ATTACHMENT_OPS, type OpRegistrySpec } from './attachmentOps.js';
+import { CONTEXT_BULK_OPS } from './contextBulkOps.js';
+import { SESSION_GIT_PUSH_OPS } from './sessionGitPushOps.js';
+import { SIDE_DOOR_OPS } from './sideDoorOps.js';
+
+export type { OpEffect };
 import { CONTEXT_TYPES_LIST, GENERIC_CONTEXT_TYPE } from './contextTypes.js';
 // The advertised lens-axis vocabulary is DERIVED from the enforced one, never re-typed:
 // this description tells a user which values will thread, and a stale copy of it sends
@@ -41,12 +48,8 @@ import { decisionQuestionDescription, taskCreateDescription } from './deployment
 // tool's description and forgotten in another's. Before this, the implementation-status list
 // was hand-typed in decision_record's and decision_update's humanDescriptions independently.
 import {
-  IMPLEMENTATION_STATUSES,
-  IMPLEMENTATION_STATUS_DEFAULT,
-  OUTCOME_STATUSES,
-  ANSWER_STATUSES,
-  ANSWER_STATUS_DEFAULT,
-  vocabList,
+  DECISION_STATUSES, IMPLEMENTATION_STATUSES, IMPLEMENTATION_STATUS_DEFAULT, OUTCOME_STATUSES,
+  ANSWER_STATUSES, ANSWER_STATUS_DEFAULT, vocabList,
 } from './decisionVocab.js';
 // Same DERIVED-PROSE move for smart_search's advertised source list: `component` was a dead
 // source (no embedding column, 14 rows fleet-wide, scored by code complexity) that stayed
@@ -56,10 +59,7 @@ import { smartSearchSourcesJson, smartSearchSourcesPlus } from './searchMergeCon
 // the advertised resume-pointer guarantee is DERIVED from the rule the write
 // path applies, so the tool contract cannot drift from the behaviour (see the `type` and
 // `tags` descriptions on context_store).
-import {
-  RESUME_POINTER_CONTEXT_TYPE,
-  RESUME_POINTER_TAG,
-} from './handoffResumePointerConfig.js';
+import { RESUME_POINTER_CONTEXT_TYPE, RESUME_POINTER_TAG } from './handoffResumePointerConfig.js';
 // P5.4: the advertised mode vocabulary and the metadata path the fields land at are
 // DERIVED from the config the write path reads, for the same reason as above — a tool
 // description that names a storage path or a vocabulary by hand is a second copy that
@@ -67,18 +67,9 @@ import {
 // the un-narrowable session counts state their population in the contract
 // with the SAME phrase the guard checks for — one string, not a description and a regex.
 import { ARCHIVE_UNNARROWABLE_CONTRACT_PHRASE } from './archiveDisclosureConfig.js';
-import {
-  CARRIED_FIELDS_METADATA_KEY,
-  CARRIED_FIELDS_MODE_KEY,
-  CARRIED_FIELDS_SPINE_KEY,
-  HANDOFF_MODE_VOCABULARY_DEFAULT,
-} from './handoffCarriedFieldsConfig.js';
+import { CARRIED_FIELDS_METADATA_KEY, CARRIED_FIELDS_MODE_KEY, CARRIED_FIELDS_SPINE_KEY, HANDOFF_MODE_VOCABULARY_DEFAULT } from './handoffCarriedFieldsConfig.js';
 
-/**
- * Display categories (single source of the category vocabulary + display order).
- * Moved here from toolDefinitions.ts so the registry owns opId→category and
- * toolDefinitions re-exports these for its existing consumers (navigation.ts etc.).
- */
+/** Display categories: the single source of the category vocabulary and display order. */
 /**
  * an earlier task — appended to the three session ops whose per-session counts narrow by
  * `archived_at IS NULL` with NO flag, on purpose (see ARCHIVE_UNNARROWABLE_OPS for the
@@ -119,13 +110,16 @@ export type OpKind = 'gateway' | 'flat';
  * op must appear in to exist at all, so classifying HERE makes the population a property of
  * the surface rather than of a second list someone must remember to update.
  *
- * TOTALITY IS COMPILER-ENFORCED: `effect` is REQUIRED on OpRegistryEntry, so an op added
- * without one does not compile (TS2741). There is no "unrecognised → allowed" branch to
- * fall through, which is the allow-list disease a past incident describes. The literal
- * classification of every op is ALSO pinned, value-by-value, in
- * src/tests/opEffectClassification.contract.test.ts — a test that READS this field could not
- * detect a change to it (a past incident #7), so the test states the values independently and a
- * reclassification becomes a deliberate two-file diff.
+ * TOTALITY IS COMPILER-ENFORCED: the effect of every op is declared ONCE, in
+ * `OP_EFFECTS` (packages/contracts/src/opEffects.ts), and an entry here is a spec whose
+ * `opId` must be a key of that table (`OpId`), so an op added without a classification
+ * does not type-check, and no entry can write its own effect. `OP_REGISTRY` maps each spec
+ * to `{ ...spec, effect: OP_EFFECTS[spec.opId] }`, so `effect` stays REQUIRED on
+ * OpRegistryEntry. There is no "unrecognised → allowed" branch to fall through, which is the
+ * allow-list disease. The literal classification of every op is ALSO
+ * pinned, value-by-value, in src/tests/opEffectClassification.contract.test.ts — a test that
+ * READS the table could not detect a change to it, so the test states the
+ * values independently and a reclassification becomes a deliberate two-file diff.
  *
  * ─────────────────────────────────────────────────────────────────────────────────────────
  * HOW A VALUE IS DERIVED — by TRACING THE HANDLER, never from the op's name
@@ -183,10 +177,8 @@ export type OpKind = 'gateway' | 'flat';
  *   'scope-switch'  persists the caller's INTERACTIVE PROJECT SLOT itself — the rung-3
  *                   state every other unidentified caller then inherits. G1's population.
  *                   Exactly one op today (`project_switch`, the only caller of
- *                   projectHandler.setCurrentProject with manualOverride).
+ *                   projectHandler.switchProject).
  */
-export type OpEffect = 'read' | 'write' | 'scope-switch';
-
 export interface OpRegistryEntry {
   /** Canonical op id == today's flat tool name (the key every layer keys on). */
   opId: string;
@@ -269,11 +261,10 @@ export interface OpRegistryEntry {
  * contract (Mandrel still stores no artifact bytes). Each is a deliberate, reviewed surface
  * change, so the byte-identical golden fixture was regenerated with it (SPEC §10).
  */
-export const OP_REGISTRY: readonly OpRegistryEntry[] = [
+const OP_REGISTRY_SPECS: readonly OpRegistrySpec[] = [
   // ── System Health ────────────────────────────────────────────────────────────
   {
     opId: 'mandrel_ping',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'ping',
     category: 'System Health',
     description: 'Test connectivity to Mandrel server',
@@ -286,7 +277,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'mandrel_status',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'status',
     category: 'System Health',
     description: 'Get Mandrel server status and health information',
@@ -296,7 +286,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Navigation ───────────────────────────────────────────────────────────────
   {
     opId: 'mandrel_help',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'catalog',
     category: 'Navigation',
     description: 'Display categorized list of all Mandrel tools',
@@ -304,7 +293,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'mandrel_explain',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'explain',
     category: 'Navigation',
     description: 'Get detailed help for a specific Mandrel tool',
@@ -314,7 +302,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'mandrel_examples',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'examples',
     category: 'Navigation',
     description: 'Get usage examples and patterns for a specific Mandrel tool',
@@ -329,7 +316,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     // GENERATED from this registry + config/captureVocab.ts, never hand-written — see
     // handlers/navigation.ts:getCaptureContract.
     opId: 'mandrel_contract',
-    effect: 'read',
     kind: 'gateway', gateway: 'discover', action: 'contract',
     category: 'Navigation',
     description:
@@ -340,7 +326,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Session Management ───────────────────────────────────────────────────────
   {
     opId: 'session_start',
-    effect: 'write',
     kind: 'gateway', gateway: 'session', action: 'start',
     category: 'Session Management',
     description: 'Start a NEW work session for this connection. Finalizes the connection\'s current active session first (full productivity/analytics flush), then opens a fresh one. Optional title, goal, and project are stamped onto the session (the goal populates the Session View "Session Goal" field). Enforces one active session per connection.',
@@ -352,7 +337,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'session_end',
-    effect: 'write',
     kind: 'gateway', gateway: 'session', action: 'end',
     category: 'Session Management',
     description: 'End (finalize) this connection\'s current active session — runs the full close path (file sync, productivity, token/activity flush, analytics). Safe no-op if no session is active. The next content-producing action auto-starts a fresh session.',
@@ -362,17 +346,36 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'session_status',
     // reportsCount: contextCount/taskCount/decisionCount on the identity record
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'session', action: 'status',
     category: 'Session Management',
     description: 'Show this connection\'s current active session (read-only): id, title, goal, project, counts, and duration. Returns a clean "no active session" state if none exists yet.' + UNNARROWABLE_COUNTS_NOTE,
     humanDescriptions: {},
   },
   {
+    opId: 'session_heartbeat',
+    kind: 'gateway', gateway: 'session', action: 'heartbeat',
+    category: 'Session Management',
+    description: 'Prove this session is alive (owner heartbeat). Stamps last_heartbeat_at on the caller\'s OPEN session and nothing else: it is NOT content activity, never starts a session and never reopens an ended one. Optional expectNextWithinSec (positive integer seconds, capped by MANDREL_SESSION_EXPECT_NEXT_MAX_SEC) declares when the next beat is due: a scheduled actor then reads Dormant between runs and LOST only after that + a grace; the latest beat value wins and a beat without it clears it. Errors with a named code: no_open_session | session_ended | session_not_found | expect_next_out_of_range. Send periodically (the Command UI shows Live / Quiet / LOST from it).',
+    humanDescriptions: {},
+  },
+  {
+    opId: 'session_activity',
+    kind: 'gateway', gateway: 'session', action: 'activity',
+    category: 'Session Management',
+    description: 'Write a handoff/event onto the caller\'s OPEN session (the loop uses it to leave assigned/received/built/walk_*/merge_* events on an agent\'s session). Stores one row in the session activity timeline (kind, detail, optional taskId, onBehalfOf, and a declared toSessionId link to another session in the SAME project). Counts as session activity (unlike the heartbeat), never starts a session and never reopens an ended one. Errors with a named code, nothing written: no_open_session | session_ended | session_not_found | unknown_kind | detail_too_long | to_session_not_found | to_session_other_project | task_not_found | task_ambiguous.',
+    humanDescriptions: {
+      kind: 'Event kind (closed enum): assigned | received | built | walk_start | walk_pass | walk_fail | walk_unmeasured | rootcheck | merge_start | merge_skip | merge_gate_red | merged | note',
+      detail: 'What happened, at most 500 characters',
+      toSessionId: 'Optional. Full UUID or 8+-hex short id of ANOTHER session in the same project this event is linked to (e.g. who assigned it)',
+      taskId: 'Optional. Task id (full UUID or 8+-hex short id) the event concerns',
+      onBehalfOf: 'Optional. The actor the write is recorded for (renders as "recorded by <caller> for X")',
+    },
+  },
+  ...SESSION_GIT_PUSH_OPS,
+  {
     opId: 'session_list',
     // reportsCount: same identity record, per row
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'session', action: 'list',
     category: 'Session Management',
     description: 'List sessions for correlation (read-only): full session id, resolved actor, project, state, creation reason, timestamps, and context/task counts. Project-scoped by default (this connection\'s current project); filter by actor or open-only. Newest activity first. Use this to enumerate sessions and VERIFY which one produced a record — every context row reports its sessionId.' + UNNARROWABLE_COUNTS_NOTE,
@@ -389,7 +392,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'session_get',
     // reportsCount: same identity record as session_status
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'session', action: 'get',
     category: 'Session Management',
     description: 'Get ONE session\'s full identity (read-only): full session id, resolved actor, project, state, creation reason (explicit | automatic-write), created/last-activity timestamps, and context/task/decision counts. Accepts a full UUID or an 8+-hex short id. A field that was never recorded is reported as NOT RECORDED with the reason — never a blank. An unknown id returns an explicit not-found, never an empty record.' + UNNARROWABLE_COUNTS_NOTE,
@@ -399,7 +401,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'session_pin',
-    effect: 'write',
     kind: 'gateway', gateway: 'session', action: 'pin',
     // The one nested-action op: gateway actions pin_set/pin_get/pin_clear all resolve to
     // this flat op with the flat `action` param set accordingly (rebuild plan §1.1).
@@ -415,7 +416,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Context Management ───────────────────────────────────────────────────────
   {
     opId: 'context_store',
-    effect: 'write',
     kind: 'gateway', gateway: 'context', action: 'store',
     category: 'Context Management',
     description: 'Store development context with automatic embedding generation for semantic search',
@@ -458,7 +458,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'context_search',
     // reportsCount: `total` — a COUNT over `contexts` on the search filter
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'context', action: 'search',
     category: 'Context Management',
     description: 'Search stored contexts using semantic similarity and filters, or fetch a specific context by ID. Provide at least one of: id, query, or a non-empty tags array (a tags-only call filters by tags).',
@@ -486,7 +485,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'context_get_recent',
     // reportsCount: `total` — the size of the returned window over `contexts`
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'context', action: 'recent',
     category: 'Context Management',
     description: 'Get recent contexts in chronological order (newest first)',
@@ -499,7 +497,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'context_update',
-    effect: 'write',
     kind: 'gateway', gateway: 'context', action: 'update',
     category: 'Context Management',
     description: 'Edit a stored context (content, tags/re-thread, metadata, relevanceScore). Provide at least one field. metadata is MERGED over the existing object (set a key to null to delete it) — it is NOT replaced wholesale. Accepts a full UUID or short id; project-scoped.',
@@ -516,7 +513,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'context_stats',
     // reportsCount: total/by-type/recent/embedded counts over `contexts`
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'context', action: 'stats',
     category: 'Context Management',
     description: 'Get context statistics for a project. Archived (soft-deleted) contexts are EXCLUDED from every count by default, so these numbers reconcile with context_search.',
@@ -527,7 +523,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'context_artifact',
-    effect: 'read',
     kind: 'gateway', gateway: 'context', action: 'artifact',
     category: 'Context Management',
     description:
@@ -543,7 +538,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'context_delete',
-    effect: 'write',
     kind: 'gateway', gateway: 'context', action: 'delete',
     category: 'Context Management',
     description: 'Soft-delete (archive) a context — hides it from default search/recent but does NOT permanently delete it (reversible via context_restore). Accepts a full UUID or short id; project-scoped.',
@@ -554,7 +548,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'context_restore',
-    effect: 'write',
     kind: 'gateway', gateway: 'context', action: 'restore',
     category: 'Context Management',
     description: 'Restore (un-archive) a previously soft-deleted context so it appears in default search/recent again. Accepts a full UUID or short id; project-scoped.',
@@ -563,6 +556,7 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
       projectId: 'Project ID or name to scope the lookup (defaults to current project)',
     },
   },
+  ...CONTEXT_BULK_OPS,
 
   // ── Project Management (note: project_insights is registered later, at its
   //    historical position after get_recommendations, but categorized here) ──────
@@ -570,7 +564,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'project_list',
     // reportsCount: contextCount per project when includeStats is set
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'list',
     category: 'Project Management',
     description: 'List all available projects with statistics',
@@ -583,7 +576,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'project_create',
-    effect: 'write',
     kind: 'gateway', gateway: 'project', action: 'create',
     category: 'Project Management',
     description: 'Create a new project',
@@ -598,7 +590,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'project_update',
-    effect: 'write',
     kind: 'gateway', gateway: 'project', action: 'update',
     category: 'Project Management',
     description: 'Update an existing project (name, description, status, and/or metadata) identified by id or name',
@@ -614,7 +605,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'project_delete',
-    effect: 'write',
     kind: 'gateway', gateway: 'project', action: 'delete',
     category: 'Project Management',
     description: 'Delete a project (by id or name). DESTRUCTIVE: cascade-deletes all owned contexts, decisions, tasks, and sessions. Refuses non-empty projects unless confirm:true.',
@@ -625,7 +615,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'project_switch',
-    effect: 'scope-switch',
     kind: 'gateway', gateway: 'project', action: 'switch',
     category: 'Project Management',
     description: 'Switch to a different project (sets it as current active project)',
@@ -635,7 +624,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'project_current',
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'current',
     category: 'Project Management',
     description: 'Get the currently active project information',
@@ -645,7 +633,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'project_info',
     // reportsCount: contextCount — contexts joined per project
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'info',
     category: 'Project Management',
     description: 'Get detailed information about a specific project',
@@ -659,7 +646,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     // TRACED read: gatherBriefingData() runs SELECTs only (contexts/tasks/
     // technical_decisions/links); trustForRecords reads links + outcome tables. No
     // INSERT/UPDATE/DELETE on any path this op produces.
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'briefing',
     category: 'Project Management',
     description:
@@ -683,7 +669,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     // misfiled permanently. Implementation: services/reproject.ts (the edge policy) +
     // config/reprojectConfig.ts (which denormalized project_id columns follow a move).
     opId: 'project_move_record',
-    effect: 'write',
     kind: 'gateway', gateway: 'project', action: 'move',
     category: 'Project Management',
     description:
@@ -702,7 +687,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Technical Decisions ──────────────────────────────────────────────────────
   {
     opId: 'decision_record',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'record',
     category: 'Technical Decisions',
     description: 'Record a technical decision with full context and alternatives. Captures the learning loop: set success_criteria up front, then evaluate later via decision_update. Set answerStatus:"open" (with question + options) to file it in the DECISION INBOX instead of a fait accompli — see decision_answer/decision_discuss.',
@@ -731,14 +715,13 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'decision_search',
     // reportsCount: `total` — countDecisions() over `technical_decisions`
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'decision', action: 'search',
     category: 'Technical Decisions',
     description: 'Search technical decisions with various filters. answerStatus:"open" is the DECISION INBOX read — every decision waiting on a human.',
     humanDescriptions: {
       query: 'Free-text search query (optional; omit for pure filter-based search). There is NO key:value query syntax: "id:<uuid>", "type:<t>", "tags:<t>" and the other filter names are rejected as errors — use the matching parameter, or pass a BARE id token to look one up.',
       decisionType: 'Filter by decision type (architecture, library, framework, pattern, api_design, database, deployment, security, performance, ui_ux, testing, tooling, process, naming_convention, code_style)',
-      status: 'Filter by LIFECYCLE status (active, deprecated, superseded, under_review). NOTE: this is NOT the outcome — use outcomeStatus to filter how a decision turned out.',
+      status: `Filter by LIFECYCLE status (${vocabList(DECISION_STATUSES)}). NOTE: this is NOT the outcome — use outcomeStatus to filter how a decision turned out.`,
       outcomeStatus: `Filter by OUTCOME (how it turned out) — one of EXACTLY: ${vocabList(OUTCOME_STATUSES)}. This is the learning-loop result column (separate from status); use it to read back e.g. all the decisions that FAILED.`,
       implementationStatus: `Filter by BUILD lifecycle — one of EXACTLY: ${vocabList(IMPLEMENTATION_STATUSES)}. A THIRD column, separate from BOTH status (lifecycle) and outcomeStatus (result): it answers "was the thing we decided actually DONE?". This is how you list the HALF-EXECUTED decisions — implementationStatus:'${IMPLEMENTATION_STATUS_DEFAULT}' with status:'active' and sortDirection:'oldest' is the staleness list.`,
       answerStatus: `THE DECISION INBOX filter — one of EXACTLY: ${vocabList(ANSWER_STATUSES)}. A FOURTH column, separate from status/outcomeStatus/implementationStatus above: "has a human actually chosen an option yet?" answerStatus:'open' is the inbox — every decision carrying a question + options and waiting on decision_answer/decision_discuss.`,
@@ -754,7 +737,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_get',
-    effect: 'read',
     kind: 'gateway', gateway: 'decision', action: 'get',
     category: 'Technical Decisions',
     description: 'Fetch a SINGLE technical decision by id with FULL detail — every field, including the learning-loop outcome (outcome_status, outcome notes, lessons learned). The precise by-id read for the learning loop; bypasses search. Accepts a full UUID or 8+-hex short id (copy the 🆔 ID from decision_search/decision_record).',
@@ -765,13 +747,12 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_update',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'update',
     category: 'Technical Decisions',
     description: 'Update a decision after the fact — close the learning loop: set outcome_status + lessons_learned once you know how it turned out. Also edits status, implementation_status, supersession, and now title/description/tags/metadata. metadata is MERGED (set a key to null to delete it), not replaced.',
     humanDescriptions: {
       decisionId: 'REQUIRED. UUID or 8+-hex short id of the decision to update',
-      status: 'Optional. One of: active, deprecated, superseded, under_review',
+      status: `Optional. One of: ${vocabList(DECISION_STATUSES)}`,
       outcomeStatus: `Optional. How the decision turned out — one of EXACTLY: ${vocabList(OUTCOME_STATUSES)}`,
       outcomeNotes: 'Optional. Free-text notes on the outcome',
       lessonsLearned: 'Optional. What was learned — the payoff of the learning loop',
@@ -793,7 +774,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_answer',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'answer',
     category: 'Technical Decisions',
     description: 'THE DECISION INBOX: answer an open/discussing decision by picking one of its options. Sets chosen/answered_at/answered_by, flips answer_status to "decided", and folds every NON-chosen option into alternatives_considered (so the learning loop keeps working). Refused — row unchanged — if the decision is already decided, or `option` is not one of its own option keys.',
@@ -806,7 +786,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_discuss',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'discuss',
     category: 'Technical Decisions',
     description: 'THE DECISION INBOX escape hatch: kick an open decision back for more context instead of answering it. Sets answer_status="discussing" and APPENDS `note` to the decision\'s running note log. Refused — row unchanged — once the decision is already decided.',
@@ -820,7 +799,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'decision_stats',
     // reportsCount: nine aggregates over `technical_decisions`, incl. outcome_success_rate
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'decision', action: 'stats',
     category: 'Technical Decisions',
     description: 'Get technical decision statistics and analysis. Archived (soft-deleted) decisions are EXCLUDED from every breakdown by default, so these counts reconcile with decision_search.',
@@ -831,7 +809,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_delete',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'delete',
     category: 'Technical Decisions',
     description: 'Soft-delete (archive) a technical decision — hides it from default decision_search but does NOT permanently delete it (reversible via decision_restore). Accepts a full UUID or short id; project-scoped.',
@@ -842,7 +819,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'decision_restore',
-    effect: 'write',
     kind: 'gateway', gateway: 'decision', action: 'restore',
     category: 'Technical Decisions',
     description: 'Restore (un-archive) a previously soft-deleted decision so it appears in default decision_search again. Accepts a full UUID or short id; project-scoped.',
@@ -855,7 +831,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Task Management ──────────────────────────────────────────────────────────
   {
     opId: 'task_create',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'create',
     category: 'Task Management',
     description: taskCreateDescription(),
@@ -883,7 +858,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'task_list',
     // reportsCount: `total` — the grand match COUNT over `tasks`
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'task', action: 'list',
     category: 'Task Management',
     description: 'List tasks with optional filtering. `dueBefore` + `sort:"dueAt"` answer "what is due in the next N days" directly — the structured deadline is readable here, and on every returned task, without the "Waiting on a human" section\'s blocked_on precondition.',
@@ -908,7 +882,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_update',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'update',
     category: 'Task Management',
     description: 'Update a task — change any of status, priority, type, progress, assignee, title, description, tags, or metadata, or APPEND a status note with `notes` (provide at least one). `notes` is the right way to record where a task now stands: it appends and cannot destroy anything. `description` REPLACES the task spec — the replaced text is preserved at metadata.descriptionHistory, but if you only mean to annotate, use `notes`. Status accepts: todo, in_progress, blocked, completed, cancelled. metadata is MERGED (set a key to null to delete it), not replaced. CLAIM-FENCED: while a task has a LIVE claim, EVERY update requires the matching claimId (or the audited force:true); a supplied claimId is validated on every update and an invalid one is a typed rejection (claim-mismatch / claim-expired / claim-lost) with nothing changed.',
@@ -937,7 +910,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_details',
-    effect: 'read',
     kind: 'gateway', gateway: 'task', action: 'details',
     category: 'Task Management',
     description: 'Get detailed information for a specific task',
@@ -948,7 +920,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_bulk_update',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'bulk_update',
     category: 'Task Management',
     description: 'Update multiple tasks atomically with the same changes. Rows under a LIVE claim are SKIPPED and reported in failed/errors — bulk carries no claim token; use task_update with the claimId (or an audited force:true) for a claimed row.',
@@ -969,7 +940,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'task_progress_summary',
     // reportsCount: per-group + overall counts over `tasks`
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'task', action: 'progress',
     category: 'Task Management',
     description: 'Get task progress summary with grouping and completion percentages',
@@ -981,7 +951,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_delete',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'delete',
     category: 'Task Management',
     description: 'Soft-delete (archive) a task — hides it from default task_list but does NOT permanently delete it (reversible via task_restore). Distinct from the cancelled status. Accepts a full UUID or short id; project-scoped.',
@@ -992,7 +961,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_restore',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'restore',
     category: 'Task Management',
     description: 'Restore (un-archive) a previously soft-deleted task so it appears in default task_list again. Accepts a full UUID or short id; project-scoped.',
@@ -1003,7 +971,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'cancel_task',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'cancel',
     category: 'Task Management',
     description: 'Cancel a task — set its status to `cancelled` (a first-class lifecycle state that stays listed). Convenience for task_update(status="cancelled"). Distinct from task_delete, which archives/hides a task. Accepts a full UUID or short id; project-scoped; idempotent.',
@@ -1015,6 +982,7 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     },
   },
 
+  ...ATTACHMENT_OPS,
   // ── ATOMIC TASK CLAIM ────────────────────
   // The claim lifecycle, DELIBERATELY separate from ordinary editing: `task_update` must
   // never auto-acquire ownership (that is what made it an unconditional last-writer-wins
@@ -1022,7 +990,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // historical intra-category ordering of every pre-existing tool is preserved.
   {
     opId: 'task_claim',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'claim',
     category: 'Task Management',
     description: 'ATOMICALLY claim a task for exclusive work — a compare-and-swap acquire with a lease, so N workers racing the same task produce exactly ONE winner and N-1 typed conflicts (never two silent owners). Returns a server-minted claimId: the fencing token you must present on EVERY task_update while the claim is live (all fields, not just status/assignee), on renew, and on release. Refuses with a typed reason (held / wrong-status / archived / version-stale / not-found) instead of overwriting.',
@@ -1038,7 +1005,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_renew',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'renew',
     category: 'Task Management',
     description: 'Extend the lease on a task claim you hold (heartbeat for long-running work). Requires the matching claimId AND a still-live lease; returns a typed `claim-lost` if the claim expired, was released, or was taken over — which is how a mid-flight worker learns it no longer owns the task.',
@@ -1051,7 +1017,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'task_release',
-    effect: 'write',
     kind: 'gateway', gateway: 'task', action: 'release',
     category: 'Task Management',
     description: 'Release a task claim you hold so the next worker can take it (do this when you stop work without completing). Clears the claim; returns a typed `claim-lost` if the claim is no longer yours. Completing a task with its claimId clears the claim automatically — this is for the give-it-back case.',
@@ -1065,7 +1030,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Smart Search & AI (flat tools) ───────────────────────────────────────────
   {
     opId: 'smart_search',
-    effect: 'read',
     kind: 'flat', gateway: 'smart_search', action: null,
     category: 'Smart Search & AI',
     description: 'Intelligent search across all project data sources',
@@ -1079,7 +1043,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'get_recommendations',
-    effect: 'read',
     kind: 'flat', gateway: 'get_recommendations', action: null,
     category: 'Smart Search & AI',
     description: 'Get AI-powered recommendations for development',
@@ -1096,7 +1059,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'project_insights',
     // reportsCount: context/decision/task breakdowns + teamEfficiency completionRate
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'insights',
     category: 'Project Management',
     description: 'Get comprehensive project health and insights. Archived (soft-deleted) records are EXCLUDED from the context/decision/task breakdowns by default, so those totals reconcile with context_search / decision_search / task_list.',
@@ -1109,7 +1071,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     opId: 'project_tags',
     // reportsCount: returns per-tag record counts and a matched total.
     reportsCount: true,
-    effect: 'read',
     kind: 'gateway', gateway: 'project', action: 'tags',
     category: 'Project Management',
     description:
@@ -1126,7 +1087,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   // ── Linking & Graph ──────────────────────────────────────────────────────────
   {
     opId: 'link',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'link',
     category: 'Linking & Graph',
     description: 'Create a typed edge between two records (context/decision/task) — for edges that can\'t be inferred at write-time, and to REPAIR the graph. Edges carry STRUCTURE (tags carry labels). Edge type ∈ the v1 domain (decided_by, caused, built_by, supersedes, learned_from, proposed_by, informs, produced_outcome, related_to). Ids accept a full UUID or 8+-hex short id. Idempotent.',
@@ -1142,7 +1102,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'unlink',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'unlink',
     category: 'Linking & Graph',
     description: 'Remove a typed edge between two records (curate/repair). Idempotent — removing a non-existent edge is reported, not an error. Ids accept a full UUID or 8+-hex short id.',
@@ -1155,7 +1114,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'get_links',
-    effect: 'read',
     kind: 'gateway', gateway: 'graph', action: 'links',
     category: 'Linking & Graph',
     description: 'Read a record\'s typed edges in BOTH directions, each carrying the connected record\'s id/type/title — the traversal primitive for trust + recall_thread. Zero raw SQL for the consumer. Accepts a full UUID or 8+-hex short id.',
@@ -1168,7 +1126,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'recall_thread',
-    effect: 'read',
     kind: 'flat', gateway: 'recall_thread', action: null,
     category: 'Linking & Graph',
     description:
@@ -1211,19 +1168,19 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'branch_open',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'branch_open',
     category: 'Linking & Graph',
     description:
-      'Stand on a BRANCH (positional membership — the git model). `id` is the branch SPINE: any real record — context, decision, or task (full UUID or 8+-hex short id; resolved project-scoped across all three tables, never first-match). While the branch is open, a write (context_store, decision_record, task_create) stamps a DECLARED `informs` edge (provenance auto:positional) to the spine — standing there IS membership; no TTL, no similarity gate. ONE exception, decided by the record and not by you: a context of type `handoff` is always a TRUNK record and never a branch member, whatever branch is open. Re-opening onto a different spine MOVES the position (the interrupt/switch semantic) and reports what it replaced. task_claim and a task_update to in_progress open the branch on that task automatically (work-start is the byproduct signal).',
+      'Stand on a BRANCH (positional membership — the git model). Give `id`, `name`, or both. `name` is the branch\'s unique-per-project handle (lowercase `<prefix>-<topic>`, 2-4 hyphen-separated words; the prefix is a product prefix from a fixed list OR the current project\'s own name, e.g. `ridgy-auth` inside project ridgy; a refusal lists both): `name` alone opens the branch holding that name OR alias (unknown name → no write, an offer to create — UNLESS `purpose` is given: then a branch-charter CONTEXT (type planning, tag branch-charter, content `Branch charter: <name>` + the purpose) is written top-level, named and opened, no task created; `purpose` with an `id` or an already-held name writes nothing and returns an offer); `id`+`name` NAMES an unnamed spine, or RENAMES a named one (the old name stays as an alias and still opens it); a name already held by another branch writes nothing, moves nothing and returns `nameTaken` with an offer to open that branch. `id` is the branch SPINE: any real record — context, decision, or task (full UUID or 8+-hex short id; resolved project-scoped across all three tables, never first-match). While the branch is open, a write (context_store, decision_record, task_create) stamps a DECLARED `informs` edge (provenance auto:positional) to the spine — standing there IS membership; no TTL, no similarity gate. ONE exception, decided by the record and not by you: a context of type `handoff` is always a TRUNK record and never a branch member, whatever branch is open. Re-opening onto a different spine MOVES the position (the interrupt/switch semantic) and reports what it replaced. task_claim and a task_update to in_progress open the branch on that task automatically (work-start is the byproduct signal).',
     humanDescriptions: {
-      id: 'The spine record to stand on — a context, decision, or task (full UUID or 8+-hex short id)',
+      id: 'The spine record to stand on — a context, decision, or task (full UUID or 8+-hex short id). Optional when `name` is given',
+      name: 'The branch name (lowercase <product>-<topic>, e.g. mandrel-branch-naming). Alone: open the branch with this name or alias. With `id`: name or rename that spine',
+      purpose: 'Start a NEW branch: with an unknown `name` (and no `id`), writes a branch-charter CONTEXT (type planning, tag branch-charter) holding this purpose, names it, and opens it — no task is created. With an `id` or an already-held name nothing is written and an offer is returned',
       projectId: 'Project ID or name to scope short-id resolution (defaults to current project)',
     },
   },
   {
     opId: 'branch_current',
-    effect: 'read',
     kind: 'gateway', gateway: 'graph', action: 'branch_current',
     category: 'Linking & Graph',
     description:
@@ -1234,7 +1191,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'branch_close',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'branch_close',
     category: 'Linking & Graph',
     description:
@@ -1245,7 +1201,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'branch_history',
-    effect: 'read',
     kind: 'gateway', gateway: 'graph', action: 'branch_history',
     category: 'Linking & Graph',
     description:
@@ -1262,7 +1217,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     // services/callerIdentityGuard.ts. Because it DECLARES a scoped `projectId` param it
     // lands in the bucket an unidentified caller can satisfy per-call; omit that param and
     // it becomes an op no unidentified caller could ever legally call.
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'branch_assign',
     category: 'Linking & Graph',
     description:
@@ -1276,7 +1230,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'branch_unassign',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'branch_unassign',
     category: 'Linking & Graph',
     description:
@@ -1287,9 +1240,9 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
       projectId: 'Project ID or name to scope short-id resolution and the membership write (defaults to current project)',
     },
   },
+  ...SIDE_DOOR_OPS,
   {
     opId: 'thread_set',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'thread_set',
     category: 'Linking & Graph',
     description:
@@ -1303,7 +1256,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'thread_current',
-    effect: 'read',
     kind: 'gateway', gateway: 'graph', action: 'thread_current',
     category: 'Linking & Graph',
     description:
@@ -1312,7 +1264,6 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
   },
   {
     opId: 'thread_clear',
-    effect: 'write',
     kind: 'gateway', gateway: 'graph', action: 'thread_clear',
     category: 'Linking & Graph',
     description:
@@ -1320,6 +1271,11 @@ export const OP_REGISTRY: readonly OpRegistryEntry[] = [
     humanDescriptions: {},
   },
 ];
+
+/** The registry: every spec, its effect read from OP_EFFECTS, its params checked against OP_PARAMS. */
+export const OP_REGISTRY: readonly OpRegistryEntry[] = OP_REGISTRY_SPECS.map(
+  (spec): OpRegistryEntry => ({ ...withCheckedParams(spec), effect: OP_EFFECTS[spec.opId] }),
+);
 
 /** Fast opId → entry lookup (derived; do not hand-maintain). */
 export const OP_BY_ID: ReadonlyMap<string, OpRegistryEntry> = new Map(

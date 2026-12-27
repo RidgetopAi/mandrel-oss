@@ -65,6 +65,8 @@ export function indicatorState(input: {
   apiUnreachable: boolean;
   isConnected: boolean;
   isSupported: boolean;
+  /** Observable-state evidence appended to the tooltip. */
+  evidence?: string;
 }): IndicatorState {
   if (input.apiUnreachable) {
     return {
@@ -82,21 +84,22 @@ export function indicatorState(input: {
       degraded: true,
     };
   }
+  const withEvidence = (t: string) => (input.evidence ? `${t} — ${input.evidence}` : t);
   if (!input.isConnected) {
     return {
       tone: styles.dotWarn,
       // NOT "Offline": reads are working, only the live stream dropped. Saying
       // "Offline" here is the same over-wide claim as saying "Live" during an outage.
       label: 'Not live',
-      title: 'Realtime updates disconnected — this page has stopped updating itself',
+      title: withEvidence('Realtime updates disconnected — this page has stopped updating itself'),
       degraded: true,
     };
   }
-  return { tone: styles.dotOk, label: 'Live', title: 'Realtime: Live', degraded: false };
+  return { tone: styles.dotOk, label: 'Live', title: withEvidence('Realtime: Live'), degraded: false };
 }
 
 export const SseIndicator: React.FC = () => {
-  const { isConnected, isSupported } = useSseContext();
+  const { isConnected, isSupported, evidence } = useSseContext();
   const queryClient = useQueryClient();
   const [apiUnreachable, setApiUnreachable] = React.useState(false);
 
@@ -111,6 +114,7 @@ export const SseIndicator: React.FC = () => {
     apiUnreachable,
     isConnected,
     isSupported,
+    evidence,
   });
 
   return (

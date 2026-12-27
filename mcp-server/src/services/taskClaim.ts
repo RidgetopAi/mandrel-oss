@@ -52,7 +52,22 @@ import { randomUUID } from 'node:crypto';
 
 import { db } from '../config/database.js';
 import { TASK_CLAIM_CONFIG } from '../config/claimConfig.js';
+import { PUNCH_RULES_CONFIG, PUNCH_METADATA_KEY } from '../config/taskStageConfig.js';
 import { logger } from '../utils/logger.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
+import { ClaimWroteNothing, runClaimUnit, type ClaimUnitCall } from './taskClaimUow.js';
+export { claimCallOf } from './taskClaimUow.js';
+import { TaskClaimFencedError } from './taskClaimErrors.js';
+export { TaskClaimFencedError };
+import {
+  claimTask,
+  insertClaimEvent,
+  listClaimEvents,
+  probeTask,
+  pruneClaimEvents,
+  releaseClaim,
+  renewClaim,
+} from '../repos/taskClaimRepo.js';
 
 /* ═══════════════════════════════════════════════════════════════════════════════════════
  * Vocabulary + types
@@ -189,227 +204,21 @@ export type FenceRejectionReason = Extract<
 >;
 
 /**
- * Thrown when an ordinary write (task_update / task_delete / task_bulk_update) is refused by
- * the claim fence (SPEC §6.5, widened by an earlier task). Carries the typed reason + the
- * holder so the route can render an ACTIONABLE error that points the caller at `claim`.
+ * WHO MAY FORCE PAST THE CLAIM FENCE. `force:true` is the audited human escape
+ * hatch, but under `enforce` it must not let a non-holder agent write to a claimed punch.
  *
- * The four reasons, and what each tells the caller to DO:
- *   held           — a live claim exists and you presented NO token. Claim it, or force.
- *   claim-mismatch — a live claim exists and your token is NOT it. Someone else owns the task
- *                    right now; wait for the lease, or force.
- *   claim-expired  — your token is still on the row but its lease ran out. Nobody took over;
- *                    re-claim (allowedStatuses: ['todo','in_progress']) to continue.
- *   claim-lost     — no live claim matches your token and the row does not carry it (released,
- *                    superseded, or never real). Re-claim before writing.
+ *   • rules not `enforce`, or `enforceForceFullTokenOnly` false → force is honoured as before.
+ *   • `enforce` → force is honoured ONLY for a FULL, non-scoped caller (`tokenRole` undefined:
+ *     full API token, OAuth login, static bearer, in-process). A role-scoped worker/critic
+ *     token's force is IGNORED: the fence applies, and a non-holder write is refused with the
+ *     fence's named code (TaskClaimFencedError → TASK_CLAIM_* via refusalCodes).
+ *
+ * Every force site (task_update, task_bulk_update, task_delete via archiveTask) must pass its `force` through here.
  */
-export class TaskClaimFencedError extends Error {
-  constructor(
-    public readonly taskId: string,
-    public readonly reason: FenceRejectionReason,
-    public readonly holder: string | null,
-    public readonly expiresAt: Date | null,
-    public readonly presentedClaimId?: string,
-  ) {
-    super(TaskClaimFencedError.messageFor(taskId, reason, holder, expiresAt));
-    this.name = 'TaskClaimFencedError';
-  }
-
-  private static messageFor(
-    taskId: string,
-    reason: FenceRejectionReason,
-    holder: string | null,
-    expiresAt: Date | null,
-  ): string {
-    const until = expiresAt ? ` until ${expiresAt.toISOString()}` : '';
-    switch (reason) {
-      case 'claim-mismatch':
-        return (
-          `Claim mismatch on task ${taskId}: a LIVE claim held by '${holder ?? 'unknown'}'${until} ` +
-          `exists and the claimId you presented is not it. Nothing was changed. Wait for the ` +
-          `lease, have the holder release it, or override deliberately with force:true (audited).`
-        );
-      case 'claim-expired':
-        return (
-          `Claim expired on task ${taskId}: the claimId you presented is still on the row but its ` +
-          `lease has run out, so it is no longer ownership. Nothing was changed. Re-claim the task ` +
-          `(task claim, allowedStatuses widened to its current status) to continue.`
-        );
-      case 'claim-lost':
-        return (
-          `Claim lost on task ${taskId}: the claimId you presented does not match any claim on this ` +
-          `task (it was released, superseded, or never issued for it). Nothing was changed. ` +
-          `Re-claim before writing.`
-        );
-      case 'held':
-      default:
-        return (
-          `Task ${taskId} is claimed by '${holder ?? 'unknown'}'${until}. While a claim is LIVE, ` +
-          `EVERY task_update write is fenced — acquire the claim first, or pass the claimId you hold.`
-        );
-    }
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════════════════
- * SQL
- * ═══════════════════════════════════════════════════════════════════════════════════════ */
-
-/**
- * THE CLAIM STATEMENT (SPEC §6.3) — ONE statement, never SELECT-then-UPDATE.
- *
- * Params:
- *   $1 taskId · $2 projectId · $3 freshClaimId (ALWAYS a server-minted uuid) · $4 actor ·
- *   $5 leaseSeconds · $6 allowedStatuses (text[]) · $7 presentedClaimId (re-entry, nullable) ·
- *   $8 expectedVersion (nullable) · $9 reentryStatuses (text[])
- *
- * THE TOKEN IS SERVER-MINTED, AND SQL — NOT THE CALLER — DECIDES THAT (SPEC §6.2).
- * $3 is a fresh uuid on EVERY call; $7 (whatever the caller presented) appears ONLY inside
- * predicates, never as a value that can be written. The `CASE` keeps the existing token if
- * and only if the presented one MATCHES a LIVE claim on this row — i.e. re-entry by the real
- * holder. Everything else (no token, a forged token, a token against an unclaimed or expired
- * row) writes $3. A caller therefore cannot PIN the row's lock key to a value it chose:
- * gating on the PRESENCE of a token instead of its MATCH is exactly the D2 decorative-lock
- * failure in a new costume (two workers deriving the same constant would both "hold" it).
- *
- * SAME RULE FOR THE STATUS GUARD. The D1 guard ($6) is mandatory; the re-entry widening ($9)
- * is a SECOND disjunct that carries the full `claim_id = $7 AND claim_expires_at > now()`
- * match with it — so `reentryStatuses` is unreachable by a caller that does not already hold
- * the live claim, which is precisely what claimConfig.reentryStatuses claims. It still cannot
- * reach a terminal status: completed/cancelled are in neither list.
- *
- * NOTE ON `claim_expires_at <= now()` (the spec's prose writes `<`): "expired" here and
- * "live" (`> now()`) in the fence predicates are exact complements, so the instant a lease
- * lands exactly on now() belongs to exactly one of them. With `<` that instant would be
- * NEITHER claimable nor writable — a one-microsecond hole. Same semantics, no gap.
- */
-const CLAIM_SQL = `
-UPDATE tasks
-   SET claim_id = CASE
-                    WHEN claim_id = $7::uuid AND claim_expires_at > now() THEN claim_id
-                    ELSE $3::uuid
-                  END,
-       claim_actor = $4,
-       claim_expires_at = now() + ($5::int || ' seconds')::interval,
-       status = 'in_progress',
-       assigned_to = $4,
-       started_at = COALESCE(started_at, now())
- WHERE id = $1::uuid
-   AND project_id = $2::uuid
-   AND archived_at IS NULL
-   AND (
-         status = ANY($6::text[])
-         OR (claim_id = $7::uuid AND claim_expires_at > now() AND status = ANY($9::text[]))
-       )
-   AND (
-         claim_id IS NULL
-         OR claim_expires_at <= now()
-         OR (claim_id = $7::uuid AND claim_expires_at > now())
-       )
-   AND ($8::int IS NULL OR version = $8::int)
-RETURNING id::text AS id, version, claim_id::text AS claim_id, claim_actor,
-          claim_expires_at, status
-`;
-
-/** Extend a LIVE claim you hold. Requires the matching token AND an un-expired lease. */
-const RENEW_SQL = `
-UPDATE tasks
-   SET claim_expires_at = now() + ($4::int || ' seconds')::interval
- WHERE id = $1::uuid
-   AND project_id = $2::uuid
-   AND archived_at IS NULL
-   AND claim_id = $3::uuid
-   AND claim_expires_at > now()
-RETURNING id::text AS id, version, claim_id::text AS claim_id, claim_actor,
-          claim_expires_at, status
-`;
-
-/**
- * Release a claim you hold. Deliberately does NOT require the lease to still be live: if the
- * token still matches, nobody else has taken over, so letting the (possibly late) holder clean
- * up is strictly better than leaving a dead claim on the row. If someone DID take over, the
- * token no longer matches and this is a typed claim-lost.
- *
- * STATUS IS DELIBERATELY LEFT ALONE (it stays `in_progress`, since claiming set it there).
- * Release gives back OWNERSHIP, it does not roll back the work's lifecycle state — guessing
- * a status to revert to would silently rewrite history the holder may have advanced. The
- * consequence the next worker sees: a released task is `in_progress`, so a default claim
- * (`allowedStatuses: ['todo']`) returns `wrong-status` — reclaim it with
- * `allowedStatuses: ['todo','in_progress']`, or set the status back explicitly before
- * releasing. This is stated in the task_release examples (handlers/navigation.ts).
- */
-const RELEASE_SQL = `
-UPDATE tasks
-   SET claim_id = NULL, claim_actor = NULL, claim_expires_at = NULL
- WHERE id = $1::uuid
-   AND project_id = $2::uuid
-   AND claim_id = $3::uuid
-RETURNING id::text AS id, version, claim_actor, status
-`;
-
-const PROBE_SQL = `
-SELECT id::text AS id, project_id::text AS project_id, status, version, assigned_to,
-       claim_id::text AS claim_id, claim_actor, claim_expires_at, archived_at,
-       (claim_id IS NOT NULL AND claim_expires_at > now()) AS claim_live
-  FROM tasks
- WHERE id = $1::uuid
-`;
-
-const EVENT_INSERT_SQL = `
-INSERT INTO task_claim_events
-  (task_id, project_id, event_type, outcome, actor, claim_id, previous_claim_id,
-   old_version, new_version, reason, lease_seconds, expires_at, metadata)
-VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid, $7::uuid, $8, $9, $10, $11, $12, $13::jsonb)
-RETURNING id::text AS id
-`;
-
-/* ═══════════════════════════════════════════════════════════════════════════════════════
- * Claim-fence predicate (SPEC §6.5, widened by an earlier task) — shared by task_update /
- * bulk / archive
- * ═══════════════════════════════════════════════════════════════════════════════════════ */
-
-/**
- * Build the WHERE fragment that fences an ordinary task write.
- *
- * POPULATION: this fences EVERY mutating write, not a curated field list.
- * The first build fenced only `status`/`assignedTo` ("ownership fields") and that shape was
- * the hole: a caller carrying a FORGED claimId that touched only `progress`/`metadata` was
- * accepted and persisted during someone else's live claim, and an invalid token on an
- * unclaimed task was silently ignored. A field list is a population the next field addition
- * silently escapes (CLASSES.md C3); the whole statement is the choke point, so the whole
- * statement is fenced. There is deliberately NO `touchesOwnership()` predicate anymore.
- *
- *   • token presented → `claim_id = $n AND claim_expires_at > now()`. The token is an
- *     OWNERSHIP ASSERTION and is validated on every write regardless of fields: you must
- *     hold the LIVE claim it names. A stale token is how a mid-flight worker DISCOVERS it
- *     lost (SPEC §6.6 — we cannot interrupt it, only refuse its late writes).
- *   • no token        → `(claim_id IS NULL OR claim_expires_at <= now())`. A live claim
- *     blocks the write; a dead one does not (an expired lease is not ownership).
- *
- * BEARER POLICY — DECIDED, do not relitigate (an earlier task pin; an earlier change accepted residual):
- * the claim token is a BEARER SECRET. A VALID token presented by a DIFFERENT resolved actor
- * IS authorized — the actor string is attribution, never the lock key (D2: binding exclusion
- * to a free-form varchar with no registry is a decorative lock; two workers sharing a name
- * would both "hold" it). Token secrecy is enforced where it belongs: no read surface
- * publishes it (mapTask, case 4b).
- *
- * The fence is a PREDICATE ON THE SAME SINGLE UPDATE (conditional mutation, never
- * check-then-update): zero rows updated ⇒ zero mutation, and the typed classification
- * happens on a follow-up read (fenceRejection). Returns an empty clause when fencing does
- * not apply, so the caller's SQL is byte-identical to today's whenever the feature is off —
- * the Lesson-025 "legacy == today" invariant.
- */
-export function claimFenceClause(
-  opts: { claimId?: string; force?: boolean },
-  nextParamIndex: number,
-): { clause: string; params: any[] } {
-  if (!TASK_CLAIM_CONFIG.enabled || opts.force) return { clause: '', params: [] };
-  if (opts.claimId) {
-    return {
-      clause: ` AND claim_id = $${nextParamIndex}::uuid AND claim_expires_at > now()`,
-      params: [opts.claimId],
-    };
-  }
-  return { clause: ' AND (claim_id IS NULL OR claim_expires_at <= now())', params: [] };
+export function effectiveForce(force: boolean | undefined, tokenRole: string | undefined): boolean {
+  if (!force) return false;
+  if (PUNCH_RULES_CONFIG.mode !== 'enforce' || !TASK_CLAIM_CONFIG.enforceForceFullTokenOnly) return true;
+  return tokenRole === undefined;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════════════
@@ -422,8 +231,8 @@ class TaskClaimServiceImpl {
   /* ── helpers ──────────────────────────────────────────────────────────────────────── */
 
   /** Read the row's claim/status state for a typed conflict answer. */
-  async probe(taskId: string, executor: Pool | PoolClient = this.pool): Promise<TaskProbe> {
-    const r = await executor.query(PROBE_SQL, [taskId]);
+  async probe(taskId: string, executor: Queryable = this.pool): Promise<TaskProbe> {
+    const r = await probeTask(executor, taskId);
     if (r.rows.length === 0) return { found: false };
     const row = r.rows[0];
     return {
@@ -447,7 +256,7 @@ class TaskClaimServiceImpl {
    * rolls back, SPEC §6.4); every other caller wraps it in `recordEventBestEffort`.
    */
   async recordEvent(
-    executor: Pool | PoolClient,
+    executor: Queryable,
     e: {
       taskId: string;
       projectId?: string | null;
@@ -464,7 +273,7 @@ class TaskClaimServiceImpl {
       metadata?: Record<string, any>;
     },
   ): Promise<string> {
-    const r = await executor.query(EVENT_INSERT_SQL, [
+    const r = await insertClaimEvent(executor, [
       e.taskId,
       e.projectId ?? null,
       e.eventType,
@@ -612,6 +421,8 @@ class TaskClaimServiceImpl {
     expectedVersion?: number;
     leaseSeconds?: number;
     claimId?: string;
+    /** The call, when the route has one: names who did it on the op_events row. */
+    unit?: ClaimUnitCall;
   }): Promise<ClaimResult> {
     const { taskId, projectId, actor } = args;
     if (!TASK_CLAIM_CONFIG.enabled) return this.disabled(taskId);
@@ -642,59 +453,57 @@ class TaskClaimServiceImpl {
     // token is a forgeable lock.
     const freshToken = randomUUID();
 
-    const client = await this.pool.connect();
-    try {
-      // Isolation PINNED (SPEC §6.3 condition 2): under REPEATABLE READ the loser of a race
-      // gets a serialization ERROR instead of a clean rowCount 0.
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-
+    // ONE unit of work at READ COMMITTED (SPEC §6.3 condition 2 — see taskClaimUow.ts). A claim that
+    // matched no row throws ClaimWroteNothing inside the unit: it rolls back, and no op_events row exists.
+    const won = await runClaimUnit<ClaimGranted>('task_claim', this.pool, args.unit, async (q) => {
       // Read the pre-image for the audit's old_version / previous_claim_id. This is a
       // DIAGNOSTIC read only — it is NOT part of the decision (the decision is the single
       // guarded UPDATE below), so it cannot reintroduce a check-then-act race.
-      const before = await this.probe(taskId, client);
+      const before = await this.probe(taskId, q);
 
-      const res = await client.query(CLAIM_SQL, [
+      const res = await claimTask(q, {
         taskId,
         projectId,
-        freshToken,
+        freshClaimId: freshToken,
         actor,
-        lease.lease,
+        leaseSeconds: lease.lease,
         allowedStatuses,
-        args.claimId ?? null,
-        args.expectedVersion ?? null,
+        presentedClaimId: args.claimId ?? null,
+        expectedVersion: args.expectedVersion ?? null,
         reentryStatuses,
-      ]);
+      });
+      if (res.rowCount !== 1) throw new ClaimWroteNothing();
 
-      if (res.rowCount === 1) {
-        const row = res.rows[0];
-        // RE-ENTRY IS WHAT THE DATABASE DECIDED, not what the caller asserted: the row kept the
-        // presented token, so the CASE matched a LIVE claim held by this caller. Deriving it
-        // from the pre-image + the mere PRESENCE of args.claimId would report a fresh
-        // acquisition-with-a-token as a re-entry.
-        const reentered = Boolean(args.claimId && row.claim_id === args.claimId);
-        // WINNER EVENT — INSIDE the transaction, NOT swallowed. If this throws, the catch
-        // below rolls the claim back: an unauditable claim is not a claim (SPEC §6.4).
-        await this.recordEvent(client, {
-          taskId,
-          projectId,
-          eventType: reentered ? TASK_CLAIM_EVENT.reentered : TASK_CLAIM_EVENT.won,
-          outcome: 'won',
-          actor,
-          claimId: row.claim_id,
-          previousClaimId: before.claimId ?? null,
-          oldVersion: before.version ?? null,
-          newVersion: row.version,
-          leaseSeconds: lease.lease,
-          expiresAt: row.claim_expires_at,
-          metadata: {
-            allowedStatuses,
-            reentryStatuses,
-            previousStatus: before.status ?? null,
-            expectedVersion: args.expectedVersion ?? null,
-          },
-        });
-        await client.query('COMMIT');
-        return {
+      const row = res.rows[0];
+      // RE-ENTRY IS WHAT THE DATABASE DECIDED, not what the caller asserted: the row kept the
+      // presented token, so the CASE matched a LIVE claim held by this caller. Deriving it
+      // from the pre-image + the mere PRESENCE of args.claimId would report a fresh
+      // acquisition-with-a-token as a re-entry.
+      const reentered = Boolean(args.claimId && row.claim_id === args.claimId);
+      const eventType = reentered ? TASK_CLAIM_EVENT.reentered : TASK_CLAIM_EVENT.won;
+      // WINNER EVENT — INSIDE the transaction, NOT swallowed. If this throws, the unit rolls
+      // the claim back: an unauditable claim is not a claim (SPEC §6.4).
+      await this.recordEvent(q, {
+        taskId,
+        projectId,
+        eventType,
+        outcome: 'won',
+        actor,
+        claimId: row.claim_id,
+        previousClaimId: before.claimId ?? null,
+        oldVersion: before.version ?? null,
+        newVersion: row.version,
+        leaseSeconds: lease.lease,
+        expiresAt: row.claim_expires_at,
+        metadata: {
+          allowedStatuses,
+          reentryStatuses,
+          previousStatus: before.status ?? null,
+          expectedVersion: args.expectedVersion ?? null,
+        },
+      });
+      return {
+        result: {
           claimed: true,
           taskId: row.id,
           claimId: row.claim_id,
@@ -704,61 +513,66 @@ class TaskClaimServiceImpl {
           expiresAt: new Date(row.claim_expires_at).toISOString(),
           leaseSeconds: lease.lease,
           reentered,
-        };
-      }
+        },
+        // Ids and short labels only — never the claim token.
+        event: { targetType: 'task', targetId: row.id, projectId, data: { outcome: 'won', claim_event_type: eventType } },
+      };
+    });
+    if (won.done) return won.value;
 
-      // Loser: nothing was written, so end the transaction before the diagnostic probe.
-      await client.query('ROLLBACK');
-      const after = await this.probe(taskId, client);
-      // The statuses this caller was ACTUALLY allowed to claim from — the re-entry widening
-      // only applied if it really held the live claim, so the refusal message must not promise
-      // a widening the predicate never granted it.
-      const effectiveAllowed =
-        args.claimId && after.claimLive && after.claimId === args.claimId
-          ? Array.from(new Set([...allowedStatuses, ...reentryStatuses]))
-          : allowedStatuses;
-      const refusal = this.classifyClaimConflict(taskId, projectId, after, effectiveAllowed, args.claimId, args.expectedVersion);
-      // Loser events are best-effort observability (SPEC §6.4).
-      await this.recordEventBestEffort(client, {
-        taskId,
-        projectId,
-        eventType: TASK_CLAIM_EVENT.rejected,
-        outcome: 'rejected',
-        actor,
-        claimId: args.claimId ?? null,
-        previousClaimId: after.claimId ?? null,
-        oldVersion: after.version ?? null,
-        newVersion: after.version ?? null,
-        reason: refusal.reason,
-        leaseSeconds: lease.lease,
-        expiresAt: after.claimExpiresAt ?? null,
-        metadata: { allowedStatuses: effectiveAllowed, expectedVersion: args.expectedVersion ?? null },
-      });
-      return refusal;
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        /* the transaction is already gone — nothing to undo */
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+    // Loser: the unit rolled back and wrote nothing; the diagnostic probe runs on the pool.
+    const after = await this.probe(taskId);
+    // The statuses this caller was ACTUALLY allowed to claim from — the re-entry widening
+    // only applied if it really held the live claim, so the refusal message must not promise
+    // a widening the predicate never granted it.
+    const effectiveAllowed =
+      args.claimId && after.claimLive && after.claimId === args.claimId
+        ? Array.from(new Set([...allowedStatuses, ...reentryStatuses]))
+        : allowedStatuses;
+    const refusal = this.classifyClaimConflict(taskId, projectId, after, effectiveAllowed, args.claimId, args.expectedVersion);
+    // Loser events are best-effort observability (SPEC §6.4).
+    await this.recordEventBestEffort(this.pool, {
+      taskId,
+      projectId,
+      eventType: TASK_CLAIM_EVENT.rejected,
+      outcome: 'rejected',
+      actor,
+      claimId: args.claimId ?? null,
+      previousClaimId: after.claimId ?? null,
+      oldVersion: after.version ?? null,
+      newVersion: after.version ?? null,
+      reason: refusal.reason,
+      leaseSeconds: lease.lease,
+      expiresAt: after.claimExpiresAt ?? null,
+      metadata: { allowedStatuses: effectiveAllowed, expectedVersion: args.expectedVersion ?? null },
+    });
+    return refusal;
   }
 
   /* ── renew ────────────────────────────────────────────────────────────────────────── */
 
   /** Extend the lease on a claim you hold. Typed `claim-lost` when the token no longer matches. */
-  async renew(args: { taskId: string; projectId: string; claimId: string; leaseSeconds?: number }): Promise<ClaimResult> {
+  async renew(args: {
+    taskId: string;
+    projectId: string;
+    claimId: string;
+    leaseSeconds?: number;
+    unit?: ClaimUnitCall;
+  }): Promise<ClaimResult> {
     const { taskId, projectId, claimId } = args;
     if (!TASK_CLAIM_CONFIG.enabled) return this.disabled(taskId);
 
     const lease = this.resolveLease(args.leaseSeconds);
     if (!lease.ok) return this.refuse(taskId, 'lease-out-of-bounds', lease.message);
 
-    const res = await this.pool.query(RENEW_SQL, [taskId, projectId, claimId, lease.lease]);
-    if (res.rowCount === 1) {
+    // A lease extension is bookkeeping ('meaningful-change'): the unit returns no event, so a renew — matched
+    // or refused — appends no op_events row and takes no commit-order lock.
+    const renewed = await runClaimUnit('task_renew', this.pool, args.unit, async (q) => ({
+      result: await renewClaim(q, { taskId, projectId, claimId, leaseSeconds: lease.lease }),
+      event: null,
+    }));
+    const res = renewed.done ? renewed.value : undefined;
+    if (res && res.rowCount === 1) {
       const row = res.rows[0];
       await this.recordEventBestEffort(this.pool, {
         taskId,
@@ -805,13 +619,38 @@ class TaskClaimServiceImpl {
   /* ── release ──────────────────────────────────────────────────────────────────────── */
 
   /** Give the claim back. Typed `claim-lost` when the token no longer matches. */
-  async release(args: { taskId: string; projectId: string; claimId: string }): Promise<ReleaseResult> {
+  async release(args: {
+    taskId: string;
+    projectId: string;
+    claimId: string;
+    unit?: ClaimUnitCall;
+  }): Promise<ReleaseResult> {
     const { taskId, projectId, claimId } = args;
     if (!TASK_CLAIM_CONFIG.enabled) return this.disabled(taskId);
 
-    const res = await this.pool.query(RELEASE_SQL, [taskId, projectId, claimId]);
-    if (res.rowCount === 1) {
-      const row = res.rows[0];
+    // A release that matched no row throws ClaimWroteNothing inside the unit: it rolls back, no op_events row.
+    const released = await runClaimUnit('task_release', this.pool, args.unit, async (q) => {
+      const r = await releaseClaim(q, {
+        taskId,
+        projectId,
+        claimId,
+        resetFromStage: TASK_CLAIM_CONFIG.releaseResetFromStage,
+        resetToStage: TASK_CLAIM_CONFIG.releaseResetToStage,
+        punchMetadataKey: PUNCH_METADATA_KEY,
+      });
+      if (r.rowCount !== 1) throw new ClaimWroteNothing();
+      return {
+        result: r.rows[0],
+        event: {
+          targetType: 'task',
+          targetId: r.rows[0].id,
+          projectId,
+          data: { outcome: 'ok', claim_event_type: TASK_CLAIM_EVENT.released },
+        },
+      };
+    });
+    if (released.done) {
+      const row = released.value;
       await this.recordEventBestEffort(this.pool, {
         taskId,
         projectId,
@@ -821,7 +660,7 @@ class TaskClaimServiceImpl {
         claimId,
         previousClaimId: claimId,
         newVersion: row.version,
-        metadata: { statusAtRelease: row.status },
+        metadata: { statusAtRelease: row.status, stageAfterRelease: row.stage ?? null },
       });
       return { released: true, taskId: row.id, claimId, version: row.version };
     }
@@ -994,16 +833,7 @@ class TaskClaimServiceImpl {
    * its own, so redact by default.
    */
   async listEvents(taskId: string, limit = 50): Promise<any[]> {
-    const r = await this.pool.query(
-      `SELECT id::text AS id, task_id::text AS task_id, event_type, outcome, actor,
-              claim_id::text AS claim_id, previous_claim_id::text AS previous_claim_id,
-              old_version, new_version, reason, lease_seconds, expires_at, metadata, occurred_at
-         FROM task_claim_events
-        WHERE task_id = $1::uuid
-        ORDER BY occurred_at DESC, id DESC
-        LIMIT $2`,
-      [taskId, limit],
-    );
+    const r = await listClaimEvents(this.pool, taskId, limit);
     return r.rows;
   }
 
@@ -1015,10 +845,7 @@ class TaskClaimServiceImpl {
    * it is a mechanism, not a stub.
    */
   async pruneEvents(days: number = TASK_CLAIM_CONFIG.eventRetentionDays): Promise<number> {
-    const r = await this.pool.query(
-      `DELETE FROM task_claim_events WHERE occurred_at < now() - ($1::int || ' days')::interval`,
-      [days],
-    );
+    const r = await pruneClaimEvents(this.pool, days);
     return r.rowCount ?? 0;
   }
 }

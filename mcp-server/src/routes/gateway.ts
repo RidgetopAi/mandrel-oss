@@ -18,6 +18,7 @@
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import { formatMcpError } from '../utils/mcpFormatter.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { ToolValidationError } from '../config/validationErrorConfig.js';
 import { OP_BY_ID } from '../config/opRegistry.js';
 import {
   isGatewayName,
@@ -26,7 +27,7 @@ import {
   FOLDED_OP_IDS,
 } from '../config/gatewayResolver.js';
 import { getFlatToolsPolicy } from '../config/toolSurfaceConfig.js';
-import { routeExecutor, type RouteContext } from './index.js';
+import { execute, type ExecuteContext } from './execute.js';
 import { dispatchDiscover } from '../handlers/discover.js';
 
 const FOLDED_OP_ID_SET: ReadonlySet<string> = new Set(FOLDED_OP_IDS);
@@ -43,7 +44,7 @@ export function isGatewayTool(name: string): boolean {
 export async function dispatchGateway(
   gateway: string,
   args: any,
-  ctx?: RouteContext,
+  ctx: ExecuteContext,
 ): Promise<McpResponse> {
   // discover's meta-actions get bespoke handling (schemas/catalog/examples + ping/status).
   if (gateway === 'discover') {
@@ -72,14 +73,20 @@ export async function dispatchGateway(
   try {
     validated = validateToolArguments(opId, branchArgs);
   } catch (err) {
-    return formatMcpError(withDiscoverHint(err as Error, gateway, action), `${gateway}.${action}`);
+    // Keep the NAMED validation code across the hint rewrite: withDiscoverHint
+    // returns a string, which would otherwise erase the error's class and its code.
+    const hinted = withDiscoverHint(err as Error, gateway, action);
+    return formatMcpError(
+      err instanceof ToolValidationError ? new ToolValidationError(hinted) : hinted,
+      `${gateway}.${action}`,
+    );
   }
 
   // The ACTION-gate lives inside routeExecutor and keys on opId — so a gateway context.store
   // creates+attributes a session exactly like flat context_store, a passive gateway call
   // (context.search) creates none, and session.start does NOT pre-spawn (session_start ∉
   // ACTION_TOOLS). We deliberately add NO gate logic here.
-  return routeExecutor(opId, validated, ctx);
+  return execute(opId, validated, ctx);
 }
 
 /**
@@ -113,7 +120,7 @@ function gatewayActionError(gateway: string, action: unknown, kind: 'missing' | 
   const msg =
     `${what} Valid actions: ${valid}. ` +
     `Full contract: discover.explain — discover({action:'explain', tool:'${gateway}'}).`;
-  return formatMcpError(msg, gateway);
+  return formatMcpError(new ToolValidationError(msg), gateway);
 }
 
 /** Append the discover.explain self-heal hint to a validation error if it doesn't already carry one. */

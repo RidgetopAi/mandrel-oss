@@ -24,6 +24,8 @@ describe('contexts toQuery — snake_case wire contract', () => {
     offset: 0,
     sort_by: 'created_at',
     sort_order: 'asc',
+    source: 'digest',
+    unread: true,
   };
 
   it('emits snake_case for sort_by / sort_order / project_id / session_id', () => {
@@ -32,6 +34,13 @@ describe('contexts toQuery — snake_case wire contract', () => {
     expect(q.sort_order).toBe('asc');
     expect(q.project_id).toBe('p-1');
     expect(q.session_id).toBe('s-1');
+  });
+
+  it('emits source and unread=true for the Reports filters; unread false/absent is omitted', () => {
+    const q = toQuery(params);
+    expect(q.source).toBe('digest');
+    expect(q.unread).toBe(true);
+    expect(toQuery({ ...params, unread: false }).unread).toBeUndefined();
   });
 
   it('does NOT emit the old camelCase keys the backend would strip', () => {

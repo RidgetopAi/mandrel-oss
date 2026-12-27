@@ -175,7 +175,7 @@ export function assertUsableEmbedding(embedding: readonly number[] | null | unde
       `cosine similarity against it is undefined — it would be stored as permanently ` +
       `un-retrievable while passing every "already embedded" check. Treating this as an ` +
       `embed FAILURE so the row stays re-embeddable and the degradation is alerted.`,
-    EmbeddingErrorType.MODEL_INFERENCE,
+    EmbeddingErrorType.DEGENERATE_OUTPUT,
     false,
   );
 }

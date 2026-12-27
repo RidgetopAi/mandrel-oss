@@ -6,16 +6,12 @@ import apiTokenRoutes from './apiTokens';
 import contextRoutes from './contexts';
 import projectRoutes from './projects';
 import sessionRoutes from './sessions';
-import sessionCodeRoutes from './sessionCode';
 import taskRoutes from './tasks';
 import decisionRoutes from './decisions';
-import namingRoutes from './naming';
 import dashboardRoutes from './dashboard';
 import daySummaryRoutes from './daySummary';
 import momentumSeriesRoutes from './momentumSeries';
 import monitoringRoutes from './monitoring';
-import validationRoutes from './validation';
-import typeSafetyRoutes from './typeSafety';
 import openApiRoutes from './openapi';
 import embeddingRoutes from './embedding';
 import eventsRoutes from './events';
@@ -25,6 +21,7 @@ import treewalkerRoutes from './treewalker';
 import resolveRoutes from './resolve';
 import sessionRoutesV2 from './sessionsProxy';
 import mcpRoutes from './mcp';
+import uiConfigRoutes from './uiConfig';
 import { taskScopedAttachmentRoutes, attachmentRoutes } from './taskAttachments';
 
 const router = Router();
@@ -39,7 +36,6 @@ router.use('/api-tokens', apiTokenRoutes);
 router.use('/contexts', contextRoutes);
 router.use('/projects', projectRoutes);
 router.use('/sessions', sessionRoutes);
-router.use('/session-code', sessionCodeRoutes);
 // Punch List task attachments (Lane B) MUST be mounted at `/tasks`
 // BEFORE `taskRoutes` below. `router.use(authenticateToken)` inside
 // taskRoutes (routes/tasks.ts) is a blanket middleware, not a route: Express runs it for
@@ -56,17 +52,12 @@ router.use('/session-code', sessionCodeRoutes);
 router.use('/tasks', taskScopedAttachmentRoutes);
 router.use('/tasks', taskRoutes);
 router.use('/decisions', decisionRoutes);
-router.use('/naming', namingRoutes);
 router.use('/dashboard', dashboardRoutes);
 router.use('/day-summary', daySummaryRoutes);
+// Per-deployment runtime UI config (actor link rules).
+router.use('/ui-config', uiConfigRoutes);
 router.use('/momentum-series', momentumSeriesRoutes);
 router.use('/monitoring', monitoringRoutes);
-router.use('/validation', validationRoutes);
-// The `/type-safety/*` demonstration family gates itself: sec an earlier task applies
-// `authenticateToken` to the WHOLE family in one `router.use(...)` inside the module, so
-// none of these routes (esp. `/schema-sync`, which dumps the internal SchemaRegistry) can
-// be reached unauthenticated. See routes/typeSafety.ts.
-router.use('/type-safety', typeSafetyRoutes);
 router.use('/embedding', embeddingRoutes);
 router.use('/', eventsRoutes);
 router.use('/git', gitRoutes);

@@ -22,7 +22,6 @@
     "exactOptionalPropertyTypes": false,
     "baseUrl": "./src",
     "paths": {
-      "@shared/*": ["../shared/*"],
       "@/*": ["./*"]
     }
   },

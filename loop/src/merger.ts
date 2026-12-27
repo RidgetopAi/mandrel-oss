@@ -10,6 +10,8 @@ export interface MergerOptions {
   /** Checkout of the repository the punch's branch lives in. */
   repoDir: string;
   remote: string;
+  /** merge.push: false merges locally and never fetches or pushes, even when a remote exists. */
+  push: boolean;
   mainBranch: string;
   /** The gh binary (a name or path); tests substitute a recording fake. */
   ghBin: string;
@@ -29,6 +31,7 @@ export function mergerOptions(
     mode: C.defaultMode,
     repoDir,
     remote: C.defaultRemote,
+    push: C.defaultPush,
     mainBranch: C.defaultMainBranch,
     ghBin: env[C.ghBinEnv] || C.defaultGhBin,
     gateCommand: C.defaultGateCommand,
@@ -245,11 +248,17 @@ async function mergeDirect(task: Task, branch: string, opts: MergerOptions, upda
   const status = git(opts, 'status', '--porcelain');
   if (status.rc !== 0) return cant(`git status: ${failure(status)}`);
   if (out(status) !== '') return cant('main checkout is not clean');
-  const fetch = git(opts, 'fetch', opts.remote);
-  if (fetch.rc !== 0) return cant(`git fetch: ${failure(fetch)}`);
+  // No remote (or merge.push=false): the local branch is the target, so there is nothing to fetch, compare or push.
+  const pushes = opts.push && git(opts, 'remote').stdout.split('\n').map((l) => l.trim()).includes(opts.remote);
+  if (pushes) {
+    const fetch = git(opts, 'fetch', opts.remote);
+    if (fetch.rc !== 0) return cant(`git fetch: ${failure(fetch)}`);
+  }
   const pre = out(git(opts, 'rev-parse', 'HEAD'));
-  const remote = git(opts, 'rev-parse', `refs/remotes/${opts.remote}/${opts.mainBranch}`);
-  if (remote.rc !== 0 || out(remote) !== pre) return cant(`${opts.mainBranch} is not level with ${opts.remote}`);
+  if (pushes) {
+    const remote = git(opts, 'rev-parse', `refs/remotes/${opts.remote}/${opts.mainBranch}`);
+    if (remote.rc !== 0 || out(remote) !== pre) return cant(`${opts.mainBranch} is not level with ${opts.remote}`);
+  }
 
   const restore = (): void => {
     git(opts, 'reset', '--hard', pre);
@@ -270,10 +279,12 @@ async function mergeDirect(task: Task, branch: string, opts: MergerOptions, upda
   const gateOutput = `${gate.stdout}\n${gate.stderr}`;
   if (gate.rc === C.gateExit.green) {
     const merged = out(git(opts, 'rev-parse', 'HEAD'));
-    const push = git(opts, 'push', opts.remote, `refs/heads/${opts.mainBranch}:refs/heads/${opts.mainBranch}`);
-    if (push.rc !== 0) {
-      restore();
-      return cant(`push: ${failure(push)}`);
+    if (pushes) {
+      const push = git(opts, 'push', opts.remote, `refs/heads/${opts.mainBranch}:refs/heads/${opts.mainBranch}`);
+      if (push.rc !== 0) {
+        restore();
+        return cant(`push: ${failure(push)}`);
+      }
     }
     await update({ stage: C.mergedStage, ...loopPunch({ merge: { sha: merged, rc: gate.rc }, conflict: null }) });
     return { id, action: 'merged', detail: merged };

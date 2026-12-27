@@ -76,7 +76,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
     const task = await TaskService.updateTask('task-uuid-1', updates, 'operator');
 
     expect(spy).toHaveBeenCalledTimes(1);
-    const [tool, args, actor] = spy.mock.calls[0] as [string, any, string];
+    const [tool, args, actor] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(tool).toBe('task_update');
     expect(actor).toBe('operator');
     // PROJECT SCOPE: the write names the ROW's project, never an ambient slot.
@@ -104,7 +104,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
 
     await TaskService.updateTask('task-uuid-1', { priority: 'urgent' });
 
-    const [, args] = spy.mock.calls[0] as [string, any];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(args).toEqual({
       taskId: 'task-uuid-1',
       projectId: 'proj-uuid-1',
@@ -151,7 +151,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
 
     await TaskService.updateTask('task-uuid-1', { type: 'bug' });
 
-    const [tool, args] = spy.mock.calls[0] as [string, any];
+    const [tool, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(tool).toBe('task_update');
     // The VALUE, not merely the key: a forward that sent the stale current value would
     // satisfy a presence check and still lose the caller's edit.
@@ -170,7 +170,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
 
     await TaskService.updateTask('task-uuid-1', { type: ROW.type, status: 'blocked' });
 
-    const [, args] = spy.mock.calls[0] as [string, any];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     // The carve-out existed ONLY to keep an unsupported field from failing a strict call.
     // With the field supported, re-sending the current value is an ordinary no-op write and
     // special-casing it would be a second, divergent rule about what an edit is.
@@ -191,7 +191,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
     expect(spy).not.toHaveBeenCalled();
 
     await TaskService.updateTask('task-uuid-1', { dependencies: [], status: 'blocked' });
-    const [, args] = spy.mock.calls[0] as [string, any];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(args).not.toHaveProperty('dependencies');
   });
 
@@ -236,7 +236,7 @@ describe('TaskService.updateTask delegates to task_update', () => {
       stage: 'ready', punch: { doneWhen: 'x', proofKind: 'browser' },
     });
 
-    const [, args] = spy.mock.calls[0] as [string, any];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(args.stage).toBe('ready');
     expect(args.punch).toEqual({ doneWhen: 'x', proofKind: 'browser' });
   });

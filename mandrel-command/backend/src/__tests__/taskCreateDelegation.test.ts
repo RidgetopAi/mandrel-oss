@@ -57,7 +57,7 @@ describe('TaskService.createTask delegates to the task_create tool', () => {
 
     // Delegated to the ONE write path (the tool), never raw SQL.
     expect(spy).toHaveBeenCalledTimes(1);
-    const [tool, args, actor] = spy.mock.calls[0] as [string, any, string];
+    const [tool, args, actor] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(tool).toBe('task_create');
     expect(actor).toBe('operator');
 
@@ -118,7 +118,7 @@ describe('TaskService.createTask delegates to the task_create tool', () => {
       title: 'Minimal',
     } as CreateTaskRequest);
 
-    const [, args] = spy.mock.calls[0] as [string, any, string];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     // Only projectId + title sent — no type/priority/assignedTo/etc., so the tool's
     // documented defaults are the single source (no drifting copy of them here).
     expect(args).toEqual({ projectId: 'proj-uuid-1', title: 'Minimal' });
@@ -168,7 +168,7 @@ describe('TaskService.createTask delegates to the task_create tool', () => {
       stage: 'ready', punch: { doneWhen: 'when green', proofKind: 'test' },
     } as CreateTaskRequest);
 
-    const [, args] = spy.mock.calls[0] as [string, any, string];
+    const [, args] = spy.mock.calls[0] as unknown as [string, any, string?];
     expect(args.stage).toBe('ready');
     expect(args.punch).toEqual({ doneWhen: 'when green', proofKind: 'test' });
     expect(task.stage).toBe('ready');

@@ -40,6 +40,7 @@ export function mapFixture(now: number): { branches: BranchListResult; trunk: Tr
     open,
     isTopLevel: true,
     sectionCount: 0,
+    pinned: false,
   });
   const branches = [
     branch(MAP_FIXTURE_IDS.punchList, 'Punch List loop', 64, 44, 6, [], false),

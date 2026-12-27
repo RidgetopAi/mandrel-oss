@@ -15,13 +15,10 @@
  *   Fixing those two fixtures did not close the class; the NEXT fixture lands the same way.
  *   The ABSENCE OF THIS FILE was the defect. This is the deletion-shaped half of the fix.
  *
- * THIS FILE IS A DELIBERATE MIRROR of mcp-server/src/tests/helpers/embedGeometry.ts.
+ * THIS FILE MIRRORS mcp-server/src/tests/helpers/embedGeometry.ts.
  *   Same names, same meanings, same "a FUNCTION, not a const" rule — two copies of one idea
- *   should agree on the idea. It mirrors rather than imports for the same reason
- *   src/config/embeddingColumn.ts mirrors the core registry: the core module cannot be
- *   imported across the workspace/tsconfig boundary. It reads its geometry from
- *   src/config/embeddingColumn.ts, which is itself pinned against the core by
- *   embeddingColumn.contract.test.ts.
+ *   should agree on the idea. It reads its geometry from src/config/embeddingColumn.ts,
+ *   which reads the one declaration in @mandrel/contracts (EMBEDDER_GEOMETRY).
  *
  *   NOT mirrored: conceptEmbedding() and the concept-bucket table. Those exist to make
  *   RANKING assertions non-hollow in the mcp-server retrieval suite. No backend fixture

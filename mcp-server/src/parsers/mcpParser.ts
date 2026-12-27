@@ -23,19 +23,19 @@ const McpContentSchema = z.object({
 
 const McpToolResponseSchema = z.object({
   content: z.array(McpContentSchema),
-  additionalFields: z.record(z.any()).optional(),
+  additionalFields: z.record(z.string(), z.any()).optional(),
 });
 
 const McpSuccessResponseSchema = z.object({
   success: z.literal(true),
   data: z.any(),
-  additionalFields: z.record(z.any()).optional(),
+  additionalFields: z.record(z.string(), z.any()).optional(),
 });
 
 const McpErrorResponseSchema = z.object({
   success: z.literal(false),
   error: z.string(),
-  additionalFields: z.record(z.any()).optional(),
+  additionalFields: z.record(z.string(), z.any()).optional(),
 });
 
 const McpResponseSchema = z.union([

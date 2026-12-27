@@ -2,10 +2,6 @@
 /* istanbul ignore file */
 /* tslint:disable */
 /* eslint-disable */
-export { ApiError } from './core/ApiError';
-export { CancelablePromise, CancelError } from './core/CancelablePromise';
-export { OpenAPI } from './core/OpenAPI';
-export type { OpenAPIConfig } from './core/OpenAPI';
 
 export type { ApiErrorResponse } from './models/ApiErrorResponse';
 export type { ApiSuccessResponse } from './models/ApiSuccessResponse';
@@ -23,6 +19,7 @@ export type { CreateTaskRequest } from './models/CreateTaskRequest';
 export type { DecisionEntity } from './models/DecisionEntity';
 export type { DecisionSearchResponse } from './models/DecisionSearchResponse';
 export type { DecisionStats } from './models/DecisionStats';
+export type { DecisionStatus } from './models/DecisionStatus';
 export type { EmbeddingClusterPoint } from './models/EmbeddingClusterPoint';
 export type { EmbeddingClusterResult } from './models/EmbeddingClusterResult';
 export type { EmbeddingDataset } from './models/EmbeddingDataset';
@@ -44,6 +41,7 @@ export type { EmbeddingRelevanceTrendPoint } from './models/EmbeddingRelevanceTr
 export type { EmbeddingSimilarityMatrix } from './models/EmbeddingSimilarityMatrix';
 export type { EmbeddingUsagePatterns } from './models/EmbeddingUsagePatterns';
 export type { ErrorResponse } from './models/ErrorResponse';
+export type { LatestSessionResponse } from './models/LatestSessionResponse';
 export type { LoginRequest } from './models/LoginRequest';
 export type { LoginResponse } from './models/LoginResponse';
 export type { McpToolCall } from './models/McpToolCall';
@@ -56,11 +54,6 @@ export type { MonitoringServicesHealth } from './models/MonitoringServicesHealth
 export type { MonitoringServiceStatus } from './models/MonitoringServiceStatus';
 export type { MonitoringStats } from './models/MonitoringStats';
 export type { MonitoringTrends } from './models/MonitoringTrends';
-export type { NamingAvailabilityResponse } from './models/NamingAvailabilityResponse';
-export type { NamingEntry } from './models/NamingEntry';
-export type { NamingSearchResponse } from './models/NamingSearchResponse';
-export type { NamingStats } from './models/NamingStats';
-export type { NamingSuggestion } from './models/NamingSuggestion';
 export type { PaginatedResponse } from './models/PaginatedResponse';
 export type { PaginationQuery } from './models/PaginationQuery';
 export type { ProfileResponse } from './models/ProfileResponse';
@@ -71,7 +64,6 @@ export type { ProjectListResponse } from './models/ProjectListResponse';
 export type { ProjectSessionsResponse } from './models/ProjectSessionsResponse';
 export type { ProjectStats } from './models/ProjectStats';
 export type { RefreshTokenResponse } from './models/RefreshTokenResponse';
-export type { RegisterNamingRequest } from './models/RegisterNamingRequest';
 export type { RegisterRequest } from './models/RegisterRequest';
 export type { SessionCurrentResponse } from './models/SessionCurrentResponse';
 export type { SessionDetail } from './models/SessionDetail';
@@ -85,23 +77,7 @@ export type { TaskAttachmentTypeRejectedError } from './models/TaskAttachmentTyp
 export type { TaskEntity } from './models/TaskEntity';
 export type { UpdateContext } from './models/UpdateContext';
 export type { UpdateDecisionRequest } from './models/UpdateDecisionRequest';
-export type { UpdateNamingRequest } from './models/UpdateNamingRequest';
 export type { UpdateProject } from './models/UpdateProject';
 export type { UpdateProjectRequest } from './models/UpdateProjectRequest';
-export type { UpdateSession } from './models/UpdateSession';
 export type { UpdateTaskRequest } from './models/UpdateTaskRequest';
 export type { User } from './models/User';
-
-export { ApiTokensService } from './services/ApiTokensService';
-export { AuthenticationService } from './services/AuthenticationService';
-export { ContextsService } from './services/ContextsService';
-export { DashboardService } from './services/DashboardService';
-export { DecisionsService } from './services/DecisionsService';
-export { DocumentationService } from './services/DocumentationService';
-export { EmbeddingsService } from './services/EmbeddingsService';
-export { MonitoringService } from './services/MonitoringService';
-export { NamingService } from './services/NamingService';
-export { ProjectsService } from './services/ProjectsService';
-export { SessionsService } from './services/SessionsService';
-export { TaskAttachmentsService } from './services/TaskAttachmentsService';
-export { TreeWalkerService } from './services/TreeWalkerService';

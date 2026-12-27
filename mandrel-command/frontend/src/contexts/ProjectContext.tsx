@@ -7,7 +7,8 @@ import React, {
   ReactNode,
 } from 'react';
 import type { Project } from '../types/project';
-import { useProjects, useAllSessions } from '../hooks/useProjects';
+import type { Session } from '../types/session';
+import { useProjects, useLatestSession } from '../hooks/useProjects';
 import { useAuthContext } from './AuthContext';
 import { useErrorHandler } from '../hooks/useErrorHandler';
 import { useSettings } from '../hooks/useSettings';
@@ -126,11 +127,13 @@ export const ProjectProvider: React.FC<ProjectProviderProps> = ({ children }) =>
     refetch: refetchProjects,
   } = useProjects({}, { enabled: isAuthenticated && !authLoading });
 
+  // ONE row: the newest session's project (server-side, scoped to the caller's projects).
+  // Used only as the durable-fallback's "last active" rung — never the whole session list.
   const {
-    data: sessionsResponse,
+    data: latestSessionResponse,
     isLoading: sessionsLoading,
     error: sessionsError,
-  } = useAllSessions();
+  } = useLatestSession({ enabled: isAuthenticated && !authLoading });
 
   // The list is ordered most-recently-active first here — the ONE central sort, so every
   // selector reading `allProjects` (the shared ProjectSelect on every page) inherits the
@@ -146,7 +149,19 @@ export const ProjectProvider: React.FC<ProjectProviderProps> = ({ children }) =>
     return sortProjectsByRecentActivity(projects);
   }, [projectsResponse]);
 
-  const allSessions = useMemo(() => sessionsResponse?.data?.sessions || [], [sessionsResponse]);
+  // `selectFallbackProject` ranks a session list; hand it the single newest session so the
+  // pick is made by the SAME rule as before, over one row instead of every row.
+  const allSessions = useMemo<Session[]>(() => {
+    const latest = latestSessionResponse?.session;
+    if (!latest) return [];
+    return [
+      {
+        project_id: latest.project_id,
+        project_name: latest.project_name,
+        started_at: latest.started_at ?? undefined,
+      } as Session,
+    ];
+  }, [latestSessionResponse]);
   const loading = projectsLoading || sessionsLoading;
 
   const errorHandler = useErrorHandler({
@@ -220,7 +235,7 @@ export const ProjectProvider: React.FC<ProjectProviderProps> = ({ children }) =>
       rememberAmbientProject(currentProject.id);
       const payload = JSON.stringify(currentProject);
       localStorage.setItem(STORED_PROJECT_KEY, payload);
-      // Legacy key kept in sync — api/embeddingsClient.ts and older readers still look
+      // Legacy key kept in sync — older readers still look
       // at it, and a half-updated pair is how the two disagree.
       localStorage.setItem(LEGACY_STORED_PROJECT_KEY, payload);
       return;

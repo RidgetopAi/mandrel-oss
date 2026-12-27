@@ -18,8 +18,10 @@
 services:
   mcp-server:
     build:
-      context: ./mcp-server
-      dockerfile: Dockerfile
+      # Build from the REPO ROOT: the image installs from the root package.json +
+      # package-lock.json (npm workspaces) and needs packages/contracts.
+      context: .
+      dockerfile: mcp-server/Dockerfile
       # ONE variable, TWO consumers: the same MANDREL_IMAGE_REVISION
       # becomes the image LABEL below and the process's ENV (mcp-server/Dockerfile
       # ARG->ENV), from which src/version.ts derives the reported `<semver>+<sha12>`.
@@ -33,20 +35,20 @@ services:
 
   mandrel-command-backend:
     build:
-      # Build from the mandrel-command npm-workspace ROOT so the workspace-root
-      # package-lock.json is the single source of truth (no per-member lockfile).
+      # Build from the REPO ROOT (the npm-workspaces root) so the root package-lock.json
+      # is the single source of truth and packages/contracts is in the image.
       # The Dockerfile installs workspace-scoped (npm ci -w) to avoid frontend bloat.
-      context: ./mandrel-command
-      dockerfile: backend/Dockerfile
+      context: .
+      dockerfile: mandrel-command/backend/Dockerfile
       labels:
         org.opencontainers.image.revision: "${MANDREL_IMAGE_REVISION:?MANDREL_IMAGE_REVISION is required at build time — the full git sha of the release ref (the release build sets it)}"
 
   mandrel-command-frontend:
     build:
-      # Build from the mandrel-command npm-workspace ROOT (single-source-of-truth
-      # lockfile). Workspace-scoped install (npm ci -w) keeps backend deps out.
-      context: ./mandrel-command
-      dockerfile: frontend/Dockerfile
+      # Build from the REPO ROOT (single-source-of-truth lockfile + packages/contracts).
+      # Workspace-scoped install (npm ci -w) keeps backend deps out.
+      context: .
+      dockerfile: mandrel-command/frontend/Dockerfile
       # Build-time UI wording (pages/punch/config.ts). Unset = the frontend's default.
       args:
         VITE_PUNCH_RISK_GATE_LABEL: "${MANDREL_PUNCH_RISK_GATE_LABEL:-}"

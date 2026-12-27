@@ -16,9 +16,11 @@ import {
   actorLabel,
   isAttributed,
   type SessionStatus,
+  type LiveState,
   type TimelineKind,
 } from './config';
 import type { SessionListRow } from './hooks';
+import { useActorLinkRules, resolveActorLink, type ActorLinkRule } from '../../config/actorLinks';
 import styles from './Sessions.module.css';
 import '../../styles/recordLink.css';
 
@@ -40,16 +42,44 @@ export function distinctActors(rows: SessionListRow[]): string[] {
  * gets the neutral "unattributed" treatment (muted, still shown — never hides the
  * card).
  */
-export const ActorChip: React.FC<{ actor: string | null | undefined }> = ({ actor }) => {
+export const ActorChip: React.FC<{
+  actor: string | null | undefined;
+  /** The actor as declared by the client (original case); the link is built from this. */
+  declared?: string | null;
+  /** Link rules override (tests). Defaults to the deployment's RUNTIME config; empty = never a link. */
+  linkRules?: readonly ActorLinkRule[];
+  /** Render as small secondary text beneath a title (title-first layout). */
+  secondary?: boolean;
+}> = ({ actor, declared, linkRules: linkRulesProp, secondary }) => {
+  const runtimeRules = useActorLinkRules();
+  const linkRules = linkRulesProp ?? runtimeRules;
   const attributed = isAttributed(actor);
+  const href = attributed ? resolveActorLink(linkRules, declared || actor) : null;
+  const label = actorLabel(actor);
+  const chipClass = cx(styles.actorChip, !attributed && styles.actorChipMuted, secondary && styles.actorChipSecondary);
+  const dot = (
+    <span className={styles.actorDot} style={{ background: `var(${actorDotVar(actor)})` }} aria-hidden="true" />
+  );
+  if (href) {
+    return (
+      <a
+        className={cx(chipClass, styles.actorChipLink)}
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-testid="actor-link"
+        // The card header is a <button>; opening the link must not also toggle the card.
+        onClick={(e) => e.stopPropagation()}
+      >
+        {dot}
+        {label}
+      </a>
+    );
+  }
   return (
-    <span className={cx(styles.actorChip, !attributed && styles.actorChipMuted)}>
-      <span
-        className={styles.actorDot}
-        style={{ background: `var(${actorDotVar(actor)})` }}
-        aria-hidden="true"
-      />
-      {actorLabel(actor)}
+    <span className={chipClass}>
+      {dot}
+      {label}
     </span>
   );
 };
@@ -97,6 +127,7 @@ export function formatTokens(n: number | string | undefined | null): string {
  * existing `from './parts'` import site working unchanged.
  */
 export { formatRelative } from '../../utils/datetime';
+import { formatRelative as formatRelativeLocal } from '../../utils/datetime';
 
 /** Best "last seen" timestamp for a session row. */
 export function lastSeen(row: SessionListRow): string | undefined {
@@ -109,10 +140,36 @@ export function lastSeen(row: SessionListRow): string | undefined {
  */
 export function deriveStatus(row: SessionListRow): SessionStatus {
   if (row.ended_at) return 'ended';
+  // The server's liveness (heartbeat-aware) wins when present. quiet and lost are both
+  // LIVE-section states — a LOST session must never fall under Dormant.
+  if (row.liveness === 'ended') return 'ended';
+  if (row.liveness === 'dormant') return 'dormant';
+  if (row.liveness === 'live' || row.liveness === 'quiet' || row.liveness === 'lost') return 'live';
   const seen = lastSeen(row);
   const t = seen ? Date.parse(seen) : NaN;
   if (Number.isNaN(t)) return 'live';
   return Date.now() - t <= SESSIONS_CONFIG.liveWithinMs ? 'live' : 'dormant';
+}
+
+/** The Live / Quiet / LOST sub-state of a row (defaults to plain `live` without a heartbeat signal). */
+export function deriveLiveState(row: SessionListRow): LiveState {
+  return row.liveness === 'quiet' || row.liveness === 'lost' ? row.liveness : 'live';
+}
+
+/**
+ * A session that exists only because a client CONNECTED: minted by the connect path
+ * (creation_reason='connect') and still carrying no context, task or decision. The card says so
+ * honestly ("connected · no writes yet") instead of implying work.
+ */
+export function isConnectedOnly(row: SessionListRow): boolean {
+  if (row.ended_at || row.creation_reason !== 'connect') return false;
+  return !row.context_count && !row.task_count && !row.decision_count;
+}
+
+/** Compact age ("3m", "2h"); under a minute reads "<1m" instead of formatRelative's "now". */
+export function ageLabel(value: string | null | undefined): string {
+  const rel = formatRelativeLocal(value);
+  return rel === 'now' ? '<1m' : rel;
 }
 
 /**
@@ -161,6 +218,19 @@ export function liveWindowLabel(ms: number = SESSIONS_CONFIG.liveWithinMs): stri
   if (minutes < 60) return `${minutes}m`;
   const hours = minutes / 60;
   return Number.isInteger(hours) ? `${hours}h` : `${hours.toFixed(1)}h`;
+}
+
+/**
+ * The Live section's subtitle: the heartbeat rule, in words. A session is LIVE while its
+ * owner's heartbeat is fresh; LOST once the heartbeat has stopped for `lostAfterMs`; only a
+ * session that has NEVER heartbeated falls back to the recorded-activity window.
+ */
+export function liveRuleHint(): string {
+  return (
+    `owner heartbeat within ${liveWindowLabel(SESSIONS_CONFIG.heartbeatFreshMs)} = live · ` +
+    `silent for ${liveWindowLabel(SESSIONS_CONFIG.lostAfterMs)}+ = LOST · ` +
+    `no heartbeat ever: recorded activity in the last ${liveWindowLabel()}`
+  );
 }
 
 /** A single flattened activity event on the expanded stream timeline. */

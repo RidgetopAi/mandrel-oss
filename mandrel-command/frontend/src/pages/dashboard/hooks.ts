@@ -31,6 +31,7 @@
  * and the difference is the whole point: an omission is what the ambient header silently
  * fills in.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { UsePageProject } from '../../hooks/usePageProject';
@@ -69,7 +70,7 @@ const scoped = (projectId: DashboardScope) => Boolean(projectId);
 /** GET /api/dashboard/stats — the KPI bundle (contexts/tasks/projects counts). */
 export function useDashboardStats(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<DashboardStatsData>({
-    queryKey: ['dashboard', 'stats', projectId ?? null],
+    queryKey: queryKeys.dashboard.stats(projectId ?? null),
     queryFn: () => api.dashboard.stats(scope()),
     enabled: scoped(projectId),
     staleTime: DASHBOARD_CONFIG.staleTimeMs,
@@ -85,7 +86,7 @@ export function useDashboardStats(projectId: DashboardScope, scope: ScopeFn) {
  */
 export function useDecisionCount(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<number>({
-    queryKey: ['dashboard', 'decisionCount', projectId ?? null],
+    queryKey: queryKeys.dashboard.decisionCount(projectId ?? null),
     queryFn: async () => {
       const stats = await api.decisions.stats(projectId, scope());
       return stats.total_decisions ?? 0;
@@ -98,7 +99,7 @@ export function useDecisionCount(projectId: DashboardScope, scope: ScopeFn) {
 /** GET /api/sessions/trends — per-day activity totals for the workspace chart. */
 export function useActivityTrends(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<SessionTrendPoint[]>({
-    queryKey: ['dashboard', 'trends', DASHBOARD_CONFIG.trendDays, projectId ?? null],
+    queryKey: queryKeys.dashboard.trends(DASHBOARD_CONFIG.trendDays, projectId ?? null),
     queryFn: () =>
       api.sessions.trends({ days: DASHBOARD_CONFIG.trendDays, projectId }, scope()),
     enabled: scoped(projectId),
@@ -114,7 +115,7 @@ export function useActivityTrends(projectId: DashboardScope, scope: ScopeFn) {
  */
 export function useSessionsByActor(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<ActorActivity[]>({
-    queryKey: ['dashboard', 'byActor', DASHBOARD_CONFIG.byActorScanLimit, projectId ?? null],
+    queryKey: queryKeys.dashboard.byActor(DASHBOARD_CONFIG.byActorScanLimit, projectId ?? null),
     queryFn: async () => {
       const rows = (await api.sessions.list(
         { limit: DASHBOARD_CONFIG.byActorScanLimit, project_id: projectId },
@@ -135,7 +136,7 @@ export function useSessionsByActor(projectId: DashboardScope, scope: ScopeFn) {
  */
 export function useDashboardThroughput(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<ThroughputPoint[]>({
-    queryKey: ['dashboard', 'throughput', DASHBOARD_CONFIG.throughputRange, projectId ?? null],
+    queryKey: queryKeys.dashboard.throughput(DASHBOARD_CONFIG.throughputRange, projectId ?? null),
     queryFn: () =>
       api.tasks.throughput(
         { range: DASHBOARD_CONFIG.throughputRange, project_id: projectId },
@@ -161,7 +162,7 @@ export function useDashboardThroughput(projectId: DashboardScope, scope: ScopeFn
  */
 export function useRecentProjects(projectId: DashboardScope, scope: ScopeFn) {
   return useQuery<ProjectEntity[]>({
-    queryKey: ['dashboard', 'recentProjects', projectId ?? null],
+    queryKey: queryKeys.dashboard.recentProjects(projectId ?? null),
     queryFn: () => api.projects.list(scope()),
     enabled: scoped(projectId),
     staleTime: DASHBOARD_CONFIG.staleTimeMs,

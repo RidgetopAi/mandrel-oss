@@ -60,7 +60,7 @@ export class RequestLogger {
     operation: () => Promise<T>,
     context: Partial<RequestContext> = {}
   ): Promise<T> {
-    const correlationId = CorrelationIdManager.generate();
+    const correlationId = CorrelationIdManager.get();
     const operationId = `${tool}_${correlationId.substring(0, 8)}`;
     
     const requestContext: RequestContext = {
@@ -266,7 +266,7 @@ export class RequestLogger {
    */
   static createContext(tool: string, args: any, additionalContext: Partial<RequestContext> = {}): RequestContext {
     return {
-      correlationId: CorrelationIdManager.generate(),
+      correlationId: CorrelationIdManager.get(),
       startTime: Date.now(),
       tool,
       args,

@@ -1,8 +1,4 @@
 /**
- * assigneeStamp — THE TRANSITION STAMP for `tasks.assigned_to`
- * (Phase 2 item 1). This file is the CANONICAL declaration; the Command backend carries a
- * byte-identical mirror of the marked region below (see "TWO SURFACES").
- *
  * ── THE DEFECT THIS CLOSES ────────────────────────────────────────────────────────────
  * `assigned_to` was only ever written by `task_claim` (services/taskClaim.ts) and by a
  * caller explicitly typing a name. Most work does not claim — the coordinator or a Builder moves the
@@ -37,20 +33,6 @@
  * the only conditions that matter. The emptiness predicate is therefore Postgres's own
  * `BTRIM(COALESCE(x,'')) = ''`, evaluated against the row at write time.
  *
- * ── TWO SURFACES, ONE IMPLEMENTATION ──────────────────────────────────────────────────
- * A task's status moves via BOTH the MCP `task` tool (this service) and the Command
- * backend's REST controller (`mandrel-command/backend/src/controllers/task.ts`, whose
- * `TaskService.updateTask` is raw SQL, NOT a delegation). Implementing the stamp on one
- * would be the same two-representations-of-one-truth bug this task exists to fix.
- *
- * They cannot share a module: separate services, no shared package, and
- * `mandrel-command/backend/Dockerfile` copies only `backend/` into its runtime image, so
- * `mcp-server/src/**` does not exist at that process's runtime (the same constraint that
- * forced `backend/src/config/actorRegistry.ts` to be a mirror in Phase 1). So the region
- * between the BEGIN/END markers below is MIRRORED verbatim into
- * `mandrel-command/backend/src/config/assigneeStamp.ts` and pinned byte-for-byte by
- * `backend/src/__tests__/assigneeStampDrift.test.ts`, which reads THIS file off disk.
- *
  * ── WHAT EACH SURFACE PASSES AS `actor` ───────────────────────────────────────────────
  * Neither surface invents a derivation for this feature; each passes the actor it ALREADY
  * derived for attribution:
@@ -60,8 +42,6 @@
  *              the module that already exists to keep the two surfaces from diverging on
  *              casing. That is what makes `Operator` and `operator` one actor and not two.
  */
-
-/* ══════ ASSIGNEE STAMP RULE — MIRRORED REGION BEGIN ══════════════════════════════════ */
 
 /** Tunables for the transition stamp (configs-not-hardcoded — no literal inline). */
 export const ASSIGNEE_STAMP_CONFIG = {
@@ -154,5 +134,3 @@ export function assigneeAssignmentSql(
     params,
   };
 }
-
-/* ══════ ASSIGNEE STAMP RULE — MIRRORED REGION END ════════════════════════════════════ */

@@ -8,7 +8,8 @@ import React from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { cx } from '../../components/ui';
 import type { ThreadGraph } from '../../api/domains/treewalker';
-import { STORY_CONFIG, STORY_ROLES, URL_PARAMS, type StoryRoleKey } from './config';
+import { buildNavHref } from '../../utils/navIdLinkify';
+import { STORY_CONFIG, STORY_ROLES, URL_PARAMS, WORKED_HERE_CONFIG, type StoryRoleKey } from './config';
 import { whyTo } from './links';
 import { buildStory, plural, type Beat, type BeatGroup, type StoryRef } from './story';
 import styles from './Story.module.css';
@@ -134,6 +135,37 @@ const RefLine: React.FC<{ item: StoryRef | null; empty: string }> = ({ item, emp
     <div className={styles.sideEmpty}>{empty}</div>
   );
 
+const workedAtFormat = new Intl.DateTimeFormat(WORKED_HERE_CONFIG.locale, WORKED_HERE_CONFIG.dateFormat);
+
+/** "Worked here": records worked on from the branch that are not members, with what changed. */
+const WorkedHere: React.FC<{ records: ThreadGraph['workedHere'] }> = ({ records }) => (
+  <section className={styles.worked} aria-label={WORKED_HERE_CONFIG.heading} data-testid="tw-worked-here">
+    <h4 className={styles.workedHead}>{WORKED_HERE_CONFIG.heading}</h4>
+    <p className={styles.workedNote}>{WORKED_HERE_CONFIG.note}</p>
+    <ul className={styles.workedList} aria-label={WORKED_HERE_CONFIG.listLabel}>
+      {records.map((r) => (
+        <li key={r.id} className={styles.workedRow} data-testid="tw-worked-row">
+          <span className={styles.workedType}>{r.type}</span>
+          <Link className={styles.workedLink} to={buildNavHref(r.id)}>
+            {r.title}
+          </Link>
+          <ul className={styles.workedChanges} aria-label={WORKED_HERE_CONFIG.changesLabel}>
+            {r.changes.map((c, i) => (
+              <li key={`${c.at}-${i}`}>
+                <time className={styles.workedAt} dateTime={c.at}>
+                  {workedAtFormat.format(new Date(c.at))}
+                </time>
+                {c.what || WORKED_HERE_CONFIG.noWhat}
+                {c.actor ? ` · ${c.actor}` : ''}
+              </li>
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
+  </section>
+);
+
 export const StoryView: React.FC<StoryViewProps> = ({ graph, unavailable, isLoading }) => {
   const story = React.useMemo(() => (graph ? buildStory(graph) : null), [graph]);
   const [params] = useSearchParams();
@@ -192,6 +224,7 @@ export const StoryView: React.FC<StoryViewProps> = ({ graph, unavailable, isLoad
             </ol>
           </section>
         ))}
+        {graph && graph.workedHere && graph.workedHere.length > 0 && <WorkedHere records={graph.workedHere} />}
       </div>
       <aside className={styles.side} aria-label="Story sidebar">
         <section className={styles.sideCard}>

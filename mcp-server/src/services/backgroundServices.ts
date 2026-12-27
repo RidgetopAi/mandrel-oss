@@ -4,7 +4,6 @@
  */
 
 import { logger } from '../utils/logger.js';
-import { getQueueManager, shutdownQueue } from './queueManager.js';
 import { startGitTracking, stopGitTracking } from './gitTracker.js';
 
 // Check if background services should be skipped (for testing)
@@ -29,23 +28,13 @@ export class BackgroundServices {
     logger.info('Starting background services...');
 
     try {
-      // Initialize BullMQ queue system (replaces timer-based polling)
-      logger.info('🚀 Starting BullMQ queue system...');
-      try {
-        await getQueueManager();
-        logger.info('✅ Queue system initialized successfully');
-      } catch (error) {
-        logger.warn('⚠️  Failed to initialize queue system', { metadata: { error } });
-        logger.warn('   Background services will be disabled');
-      }
-
       // Initialize real-time git tracking (file watching only)
       logger.info('⚡ Starting real-time git tracking...');
       try {
         await startGitTracking({
           enableFileWatching: true,
-          enablePeriodicPolling: false, // Disabled: polling moved to queue
-          pollingIntervalMs: 30000, // Still used by queue system
+          enablePeriodicPolling: false, // File watching only; no periodic poll
+          pollingIntervalMs: 30000,
           correlationDelayMs: 5000   // 5 seconds delay after detection
         });
         logger.info('✅ Git tracking initialized successfully');
@@ -98,6 +87,23 @@ export class BackgroundServices {
         logger.warn('⚠️  Failed to initialize auth session sweep', { metadata: { error } });
       }
 
+      // Expired dashboard auth_tokens sweep: NOT OAuth-gated (the Command backend
+      // writes auth_tokens on every instance); self-gates on its own enabled setting.
+      try {
+        const { AuthTokenSweeper } = await import('./authTokenSweeper.js');
+        AuthTokenSweeper.start();
+      } catch (error) {
+        logger.warn('⚠️  Failed to initialize auth token sweep', { metadata: { error } });
+      }
+
+      // Stale 'transport' principal_project_state rows (W3.2 punch 15): 
+      try {
+        const { PrincipalStateSweeper } = await import('./principalStateSweeper.js');
+        PrincipalStateSweeper.start();
+      } catch (error) {
+        logger.warn('⚠️  Failed to initialize principal state sweep', { metadata: { error } });
+      }
+
       // Initialize the OAuth DCR client TTL-sweep: a scheduled, single-flight
       // sweep that deletes abandoned (never-consented, never-used) self-registered OAuth clients
       // older than the configured TTL. Self-gates: no-op unless OAuth is enabled AND the sweep is
@@ -141,6 +147,17 @@ export class BackgroundServices {
         logger.warn('   System metrics and health checks will not be collected');
       }
 
+      try {
+        const { startCallSummary } = await import('../identity/callSummary.js');
+        startCallSummary();
+      } catch (error) {
+        logger.warn('⚠️  Failed to initialize the hourly call summary', { metadata: { error } });
+      }
+
+      // W3.2 punch 10: seed the instance default project and copy the actor defaults. Never throws.
+      const { runPrincipalStateBoot } = await import('./principalProjectState.js');
+      await runPrincipalStateBoot();
+
       this.servicesStarted = true;
       logger.info('✅ All background services started');
 
@@ -161,15 +178,6 @@ export class BackgroundServices {
     logger.info('Stopping background services...');
 
     try {
-      // Stop queue system first (it manages background jobs)
-      logger.info('🚀 Stopping queue system...');
-      try {
-        await shutdownQueue();
-        logger.info('✅ Queue system stopped gracefully');
-      } catch (error) {
-        logger.warn('⚠️  Failed to stop queue system', { metadata: { error } });
-      }
-
       // Stop git tracking
       logger.info('⚡ Stopping git tracking...');
       try {
@@ -226,6 +234,20 @@ export class BackgroundServices {
         logger.warn('⚠️  Failed to stop auth session sweep', { metadata: { error } });
       }
 
+      try {
+        const { AuthTokenSweeper } = await import('./authTokenSweeper.js');
+        AuthTokenSweeper.stop();
+      } catch (error) {
+        logger.warn('⚠️  Failed to stop auth token sweep', { metadata: { error } });
+      }
+
+      try {
+        const { PrincipalStateSweeper } = await import('./principalStateSweeper.js');
+        PrincipalStateSweeper.stop();
+      } catch (error) {
+        logger.warn('⚠️  Failed to stop principal state sweep', { metadata: { error } });
+      }
+
       // Stop OAuth DCR TTL-sweep
       logger.info('🧹 Stopping OAuth DCR client TTL-sweep...');
       try {
@@ -244,6 +266,13 @@ export class BackgroundServices {
         logger.info('✅ Background monitoring stopped gracefully');
       } catch (error) {
         logger.warn('⚠️  Failed to stop background monitoring', { metadata: { error } });
+      }
+
+      try {
+        const { stopCallSummary } = await import('../identity/callSummary.js');
+        stopCallSummary();
+      } catch (error) {
+        logger.warn('⚠️  Failed to stop the hourly call summary', { metadata: { error } });
       }
 
       this.servicesStarted = false;

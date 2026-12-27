@@ -10,6 +10,7 @@
  * issues one `decision_search` per status (mirroring the Decisions page's own two-query
  * split for stats vs list) and merges client-side.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import React from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
@@ -60,7 +61,7 @@ export function useDecisionInboxList(params: DecisionInboxListParams): DecisionI
 
   const results = useQueries({
     queries: INBOX_STATUSES.map((answerStatus) => ({
-      queryKey: ['decisionInbox', 'list', projectId, answerStatus],
+      queryKey: queryKeys.decisionInbox.list(projectId, answerStatus),
       queryFn: () =>
         api.decisions.search(
           { answerStatus, limit: DECISION_INBOX_CONFIG.listLimit, offset: 0 },
@@ -99,8 +100,8 @@ export function useAnswerDecision(scope: RequestScope) {
     mutationFn: ({ id, option, note }: { id: string; option: string; note?: string }) =>
       api.decisions.answer(id, option, note, scope()),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['decisionInbox'] });
-      qc.invalidateQueries({ queryKey: ['decisions'] });
+      qc.invalidateQueries({ queryKey: queryKeys.decisionInbox.all });
+      qc.invalidateQueries({ queryKey: queryKeys.decisions.all });
     },
   });
 }
@@ -112,8 +113,8 @@ export function useDiscussDecision(scope: RequestScope) {
     mutationFn: ({ id, note }: { id: string; note?: string }) =>
       api.decisions.discuss(id, note, scope()),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['decisionInbox'] });
-      qc.invalidateQueries({ queryKey: ['decisions'] });
+      qc.invalidateQueries({ queryKey: queryKeys.decisionInbox.all });
+      qc.invalidateQueries({ queryKey: queryKeys.decisions.all });
     },
   });
 }
@@ -127,7 +128,7 @@ export function useDiscussDecision(scope: RequestScope) {
  */
 export function useOpenDecisionCount(enabled = true) {
   return useQuery<number>({
-    queryKey: ['decisionInbox', 'openCount'],
+    queryKey: queryKeys.decisionInbox.openCount(),
     queryFn: async () => {
       const result = await api.decisions.search({ answerStatus: 'open', limit: 1, offset: 0 });
       return result.total ?? 0;

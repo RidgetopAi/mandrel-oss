@@ -200,6 +200,85 @@ describe('processLock singleton hardening (disk-full poison-pill class)', () => 
     expect(processLock.isLocked()).toBe(false);
   });
 
+  it('(h) ENOSPC on the lock write is reported as I/O with code + path, never "already running"', async () => {
+    const processLock = await freshProcessLock();
+    const { describeLockFailure } = await import('@/utils/processLock');
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    });
+    let caught: unknown;
+    try {
+      processLock.acquire();
+    } catch (e) {
+      caught = e;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(caught).toBeDefined();
+    expect((caught as { kind?: string }).kind).toBe('IO');
+    const text = describeLockFailure(caught);
+    expect(text).toContain('ENOSPC');
+    expect(text).toContain(lockFile);
+    expect(text).not.toContain('already running');
+    expect(fs.existsSync(lockFile)).toBe(false);
+    expect(processLock.isLocked()).toBe(false);
+  });
+
+  it('(i) EACCES on the lock write is reported as I/O with code + path, never "already running"', async () => {
+    const processLock = await freshProcessLock();
+    const { describeLockFailure } = await import('@/utils/processLock');
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+    let caught: unknown;
+    try {
+      processLock.acquire();
+    } catch (e) {
+      caught = e;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(caught).toBeDefined();
+    expect((caught as { kind?: string }).kind).toBe('IO');
+    const text = describeLockFailure(caught);
+    expect(text).toContain('EACCES');
+    expect(text).toContain(lockFile);
+    expect(text).not.toContain('already running');
+    expect(fs.existsSync(lockFile)).toBe(false);
+  });
+
+  it('(j) a live holder is reported as HELD with its pid, never as an I/O error', async () => {
+    fs.writeFileSync(lockFile, `${process.pid} 555555`);
+    const processLock = await freshProcessLock();
+    const { describeLockFailure } = await import('@/utils/processLock');
+    processLock._setStartTimeReader((pid) => (pid === process.pid ? '555555' : null));
+    let caught: unknown;
+    try {
+      processLock.acquire();
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeDefined();
+    expect((caught as { kind?: string; pid?: number }).kind).toBe('HELD');
+    expect((caught as { pid?: number }).pid).toBe(process.pid);
+    const text = describeLockFailure(caught);
+    expect(text).toContain('Another AIDIS instance is already running');
+    expect(text).toContain(String(process.pid));
+    expect(text).not.toContain('ENOSPC');
+    expect(text).not.toContain('EACCES');
+  });
+
+  it('(k) any other error reports its own message, never the held text', async () => {
+    await freshProcessLock();
+    const { describeLockFailure } = await import('@/utils/processLock');
+    const text = describeLockFailure(new Error('boom'));
+    expect(text).toContain('boom');
+    expect(text).not.toContain('already running');
+    // A plain Error that merely SAYS "already running" (origin/main's rewrap) is not HELD.
+    expect(describeLockFailure(new Error('Failed to acquire process lock: AIDIS is already running with PID 1')))
+      .not.toContain('Another AIDIS instance is already running');
+  });
+
   it('release() only removes the lock when this instance owns it', async () => {
     // A foreign lock file we never acquired must survive a release() call.
     fs.writeFileSync(lockFile, String(process.pid));

@@ -5,6 +5,7 @@ import { buildHonestyHeader } from '../handlers/context.js';
 import { vetoMessage } from '../services/absentTermVeto.js';
 import { recordUrl, isResolvableRecordType } from '../config/commandUrlConfig.js';
 import { projectHandler } from '../handlers/project.js';
+import { opCall, noCurrentProjectMessage } from '../services/callerOpCall.js';
 import { formatMcpError, rawValue } from '../utils/mcpFormatter.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import type { RouteContext } from './index.js';
@@ -22,11 +23,13 @@ import {
 } from '../config/altitudeConfig.js';
 
 import { projectBody, projectTrust, type SnippetBudget } from '../services/altitudeProjection.js';
-import type {
-  CoverageRatio,
-  CoverageRatios,
-  ProjectCoverage,
-} from '../services/projectCoverageCore.js';
+import type { CoverageRatio, CoverageRatios, ProjectCoverage } from '../services/projectCoverageCore.js';
+
+/** The not-found text for an unresolved project: an unknown id, or no current project at all. */
+const noProjectText = (projectId?: string): string =>
+  projectId
+    ? `Project "${projectId}" not found\n\nUse ${opCall('project_list')} to see available projects`
+    : noCurrentProjectMessage();
 
 /** How each coverage dimension is LABELLED in the human channel. One label per key of
  *  CoverageRatios, so a new dimension is a compile error here rather than a silent omission
@@ -139,17 +142,15 @@ export class SearchRoutes {
   /**
    * Resolve project ID using connection-scoped session state
    */
-  private async resolveProjectId(argsProjectId: string | undefined, context?: RouteContext): Promise<string | null> {
+  private async resolveProjectId(argsProjectId: string | undefined): Promise<string | null> {
     if (argsProjectId) {
-      const project = await projectHandler.getProject(argsProjectId);
+      const project = await projectHandler.resolveProject(argsProjectId);
       if (!project) return null;
       return project.id;
     }
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    return await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    return await projectHandler.getCurrentProjectId();
   }
 
   /**
@@ -199,7 +200,7 @@ export class SearchRoutes {
   /**
    * Handle smart search requests
    */
-  async handleSmartSearch(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleSmartSearch(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
       // FAIL LOUD on a reserved arg-name prefix typed into `query` (an earlier task — the
       // SWEEP half). smart_search delegates the SAME query into contextHandler.searchContext
@@ -236,14 +237,12 @@ export class SearchRoutes {
         };
       }
 
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: args.projectId
-              ? `Project "${args.projectId}" not found\n\nUse project_list to see available projects`
-              : `No current project set\n\nUse project_switch to set an active project`
+            text: noProjectText(args.projectId)
           }]
         };
       }
@@ -450,16 +449,14 @@ export class SearchRoutes {
   /**
    * Handle recommendations requests
    */
-  async handleRecommendations(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleRecommendations(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: args.projectId
-              ? `Project "${args.projectId}" not found\n\nUse project_list to see available projects`
-              : `No current project set\n\nUse project_switch to set an active project`
+            text: noProjectText(args.projectId)
           }]
         };
       }
@@ -527,9 +524,9 @@ export class SearchRoutes {
    * point: this op's whole job is to be trusted as a population, and a population that
    * cannot state its own narrowing is the defect the sibling task documents.
    */
-  async handleTagCensus(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleTagCensus(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return formatMcpError(
           new Error('No project in scope — pass projectId or switch to a project first'),
@@ -593,16 +590,14 @@ export class SearchRoutes {
   /**
    * Handle project insights requests
    */
-  async handleProjectInsights(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleProjectInsights(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       if (!projectId) {
         return {
           content: [{
             type: 'text',
-            text: args.projectId
-              ? `Project "${args.projectId}" not found\n\nUse project_list to see available projects`
-              : `No current project set\n\nUse project_switch to set an active project`
+            text: noProjectText(args.projectId)
           }]
         };
       }

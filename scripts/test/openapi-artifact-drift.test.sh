@@ -130,7 +130,7 @@ _openapi_drift_missing_tool() {
 }
 _openapi_drift_bin_linked() {
   local tool="$1" d
-  for d in "$REPO_DIR/mandrel-command/backend" "$REPO_DIR/mandrel-command"; do
+  for d in "$REPO_DIR/mandrel-command/backend" "$REPO_DIR/mandrel-command" "$REPO_DIR"; do
     [[ -x "$d/node_modules/.bin/$tool" ]] && return 0
   done
   return 1
@@ -145,13 +145,13 @@ _openapi_drift_bin_linked() {
 # invocation.
 if ! MISSING_TOOL="$(_openapi_drift_missing_tool)"; then
   if [[ "$OPENAPI_DRIFT_SELF_PROVISION" != 1 ]]; then
-    die "toolchain package '$MISSING_TOOL' does not resolve from mandrel-command — run the gate's deps stage (the lockfile install in mandrel-command) first; this test never installs into the tree it measures unless OPENAPI_DRIFT_SELF_PROVISION=1"
+    die "toolchain package '$MISSING_TOOL' does not resolve from the workspace — run the gate's deps stage (the root lockfile install) first; this test never installs into the tree it measures unless OPENAPI_DRIFT_SELF_PROVISION=1"
   fi
-  echo "  toolchain package '$MISSING_TOOL' does not resolve from mandrel-command"
+  echo "  toolchain package '$MISSING_TOOL' does not resolve from the workspace"
   bash "$REPO_DIR/scripts/lib/openapi-drift-self-provision.sh" "$REPO_DIR" "$TMP/self_provision_npm_ci.log" \
     || die "self-provisioning failed (see above) — an environmental fact about this box, not a verdict on the commit"
   MISSING_TOOL="$(_openapi_drift_missing_tool)" \
-    || die "toolchain package '$MISSING_TOOL' still does not resolve after self-provisioning — see mandrel-command/package.json"
+    || die "toolchain package '$MISSING_TOOL' still does not resolve after self-provisioning — see package.json"
 fi
 echo "  toolchain resolves: node $(node -v), openapi-typescript-codegen, swagger-jsdoc, ts-node, typescript"
 

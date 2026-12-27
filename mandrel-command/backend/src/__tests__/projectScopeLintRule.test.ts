@@ -409,7 +409,7 @@ describe('KNOWN HOLES — asserted as holes, so closing one updates the claim', 
   it('HOLE: a read through an ALIAS is not detected (one hop or many)', () => {
     // NOT banned on purpose. Banning alias CREATION is a one-line AST selector and the
     // wrong move: there are ~10 legitimate bare `= req.body` / `= req.query` bindings in
-    // src (typeSafety ×2, validation, monitoring, task ×2, context, session, project ×2,
+    // src (validation, monitoring, task ×2, context, session, project ×2,
     // plus the resolver's own two). Ten forced disables on idiomatic code is the guard
     // that gets deleted the first time it is inconvenient.
     //
@@ -516,19 +516,11 @@ describe('escape hatch — disables cannot multiply silently', () => {
       .map((f) => path.relative(SRC_ROOT, f))
       .sort();
 
-    //   controllers/git.ts        payload SUBJECT (the project the stats belong to)
     //   controllers/task.ts       creation TARGET + bulk-move DESTINATION
     //   routes/users.ts           the grant/revoke OBJECT, on requireAdmin routes
     //   __tests__/projectScope*   the guard suite echoing what it just authorized
     //
-    // __tests__/embeddingColumn.contract.test.ts is here for a DIFFERENT rule sharing the
-    // same rule id: the test-file override adds embedder-dimension selectors,
-    // and that file's whole job is to PIN the two dimensions, so the literal is
-    // the assertion. It carries no project-scope disable. This inventory is keyed on the
-    // rule id, not on the reason, so a second guard living under no-restricted-syntax
-    // lands here by construction.
-    //
-    // controllers/context.ts, controllers/session.ts and routes/typeSafety.ts are NOT
+    // controllers/context.ts and controllers/session.ts are NOT
     // here on purpose: their raw reads go through an ALIAS (`const updates = req.body`),
     // which is an ASSERTED HOLE above, so the rule does not fire and no disable is needed.
     // Their explanatory comments remain in place; what was removed is the dead
@@ -538,8 +530,6 @@ describe('escape hatch — disables cannot multiply silently', () => {
     // Every one is authorized BEFORE the read: because the resolver
     // authorizes EVERY candidate and body.project_id/projectId are PROJECT_SCOPE_SOURCES. Growing this list is a review decision.
     expect(marked).toEqual([
-      '__tests__/embeddingColumn.contract.test.ts',
-      'controllers/git.ts',
       'controllers/task.ts',
       'routes/users.ts',
     ]);

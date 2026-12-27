@@ -2,6 +2,7 @@ import { Pool, PoolConfig } from 'pg';
 import { createDatabaseLogger } from '../middleware/databaseLogger';
 import { dbLogger, logger } from '../config/logger';
 import { config } from '../config/environment';
+import { adminPoolSettings } from '../config/dbPool';
 
 // Environment variables are loaded by ../config/environment.ts
 // No need to call dotenv.config() again here
@@ -18,8 +19,9 @@ const dbConfig: PoolConfig = {
   port: config.database.port,
   
   // Connection pool settings
-  max: 10, // Maximum number of connections for admin tool
-  idleTimeoutMillis: 30000,
+  // max / idleTimeoutMillis come from config/dbPool.ts (DATABASE_POOL_MAX,
+  // DATABASE_POOL_IDLE_TIMEOUT_MS; defaults 10 / 30000).
+  ...adminPoolSettings(),
   connectionTimeoutMillis: 2000,
 
   // allowExitOnIdle — same rule as poolManager.ts (see the long note there).

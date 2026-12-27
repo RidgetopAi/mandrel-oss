@@ -74,8 +74,7 @@ class ApiClient {
 
         // Add the AMBIENT X-Project-ID header — but ONLY for a request that did not
         // scope itself. The UUID-validate-or-purge self-heal is centralized in
-        // resolveProjectHeader() so this axios path and the generated-OpenAPI header
-        // resolver (api/client.ts) can never drift. Only a real-UUID id is
+        // resolveProjectHeader() so every ambient caller shares one rule. Only a real-UUID id is
         // attached; a corrupt/synthetic/UNASSIGNED id is never sent AND the stored keys
         // are purged so the dashboard heals without the user clearing site data.
         //

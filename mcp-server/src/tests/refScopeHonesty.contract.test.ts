@@ -91,7 +91,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { THREADING_QUARANTINE_PREFIX, isQuarantinedThreadingTag } from '../utils/threadingTags.js';
 

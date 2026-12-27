@@ -12,34 +12,26 @@
  * one row twice and never see another. Nothing raises an error. Recall is the signature
  * product; a silently dropped row is a recall defect.
  *
- * THE FIX UNDER TEST, applied at five sites: append the PRIMARY KEY after the existing sort
+ * THE FIX UNDER TEST, applied at four sites: append the PRIMARY KEY after the existing sort
  * key. Unique (the composite becomes total), STABLE (a PK does not move when the row is
  * updated, so a page boundary cannot shift under a concurrent write — which is why the
  * tiebreaker is never `updated_at`), and cheap (the PK btree already exists).
  *
- * ★ WHICH PROBES HAVE TEETH — measured under mutation (all five tiebreakers removed, product
+ * ★ WHICH PROBES HAVE TEETH — measured under mutation (all four tiebreakers removed, product
  * restored to its pre-fix text), not assumed. Read this before trusting a green run.
  *   - `two physical orders` is the REPRODUCTION of the ORIGINAL symptom: the SAME logical pair
  *     seeded TWICE in opposite insertion sequence, asserting the same row ranks first both
  *     times. A single-order fixture cannot catch that at all — on a small tied population a
- *     scan returns rows in heap order, so one insertion order passes every time. MEASURED: 6
- *     of the 7 two-order probes go RED under mutation.
- *   - ★ THE SEVENTH DOES NOT, AND THAT IS A PROPERTY OF THE SITE, NOT OF THE FIXTURE.
- *     `GitService.queryCommitsByMetadata` runs `SELECT DISTINCT gc.*`, and the planner answers
- *     it with a HashAggregate (measured: `EXPLAIN` gives Index Scan -> HashAggregate -> Sort).
- *     A hash aggregate's output order is a function of the row HASHES, so insertion order is
- *     not a lever there at all: under mutation that probe returned the same label in both
- *     orders on one run and different labels on the next. It is retained for the symmetry of
- *     the population, but it is NOT what guards that site — `expectPkOrder` is.
+ *     scan returns rows in heap order, so one insertion order passes every time. MEASURED: all
+ *     of the two-order probes go RED under mutation.
  *   - `paging` probes assert BOTH exactly-once AND `expectPkOrder`. The exactly-once half
  *     alone is a REGRESSION FLOOR, not a reproduction — L3 measured the equivalent probes
  *     GREEN with the tiebreakers removed, and so did this file before `expectPkOrder` was
- *     added (5 of 5 GREEN under mutation). With `expectPkOrder` the paging probes go RED on
- *     all five sites, which is the only reason the GitService site is guarded at all.
- *   MEASURED TOTALS: mutant 12/12 RED · unmutated control 12/12 GREEN.
+ *     added (4 of 4 GREEN under mutation). With `expectPkOrder` the paging probes go RED on
+ *     all four sites.
  *
  * ★ BOTH ASSERTIONS IN A TWO-ORDER PROBE ARE LOAD-BEARING. "same winner in both orders" alone
- * can pass under mutation by coincidence of the plan (see GitService above); the second
+ * can pass under mutation by coincidence of the plan; the second
  * assertion — that the winner is the row the DECLARED tiebreaker picks — is what caught the
  * mutants in L3. Do not collapse them.
  *
@@ -48,7 +40,7 @@
  * OUT: `ORDER BY <key> ... LIMIT n` with no paging ("newest wins", "top N"). A partial order
  * there makes the PICK arbitrary among equals — a weaker defect than a corrupted SET.
  * This file does NOT claim to enumerate every ORDER BY in the Command backend. It covers the
- * five sites named in an earlier task, each driven through its SHIPPED service entry point
+ * four sites named in an earlier task, each driven through its SHIPPED service entry point
  * (never a hand-rebuilt query) against a real migrated Postgres.
  *
  * EACH TWO-ORDER PROBE FIRST PROVES THE TIE IS REAL — a tiebreak assertion over a population
@@ -76,7 +68,6 @@ import { describeDb } from './helpers/dbContractGate';
 import { projectsScope } from '../services/projectListScope';
 import { SessionAnalyticsService } from '../services/sessionAnalytics';
 import { SessionDetailService } from '../services/sessionDetail';
-import { GitService } from '../services/git/GitService';
 import { ContextService } from '../services/context';
 import { TaskService } from '../services/task';
 
@@ -182,9 +173,8 @@ function expectExactlyOnce(seen: string[], expected: string[]) {
  * ★ THE PROBE WITH TEETH ON EVERY SITE. Over a population where EVERY row ties on the sort
  * key, the declared total order reduces to the tiebreaker alone — so the paged sequence must
  * come back in exact primary-key order. Measured under mutation: with the tiebreakers removed
- * this fails on all five sites, including the one where the two-physical-orders construction
- * cannot discriminate (see the GitService note in the header). Asserting exactly-once alone
- * does NOT fail there, which is why this assertion exists next to it.
+ * this fails on all four sites. Asserting exactly-once alone does NOT fail there, which is why
+ * this assertion exists next to it.
  */
 function expectPkOrder(seen: string[], expected: string[], direction: 'desc' | 'asc' = 'desc') {
   const wanted = [...expected].sort();
@@ -220,16 +210,6 @@ async function seedTask(projectId: string, id: string): Promise<void> {
   );
 }
 
-async function seedCommit(projectId: string, id: string): Promise<void> {
-  await pool.query(
-    `INSERT INTO git_commits
-       (id, project_id, commit_sha, message, author_name, author_email, author_date,
-        committer_name, committer_email, committer_date)
-     VALUES ($1, $2, $3, 'tied commit', 'A', 'a@example.com', $4, 'A', 'a@example.com', $4)`,
-    [id, projectId, id.replace(/-/g, '').padEnd(40, '0'), TIED_AT],
-  );
-}
-
 describeDb('ordered-and-paged surfaces carry a TOTAL order', () => {
   beforeAll(async () => {
     pool = new Pool({
@@ -244,7 +224,6 @@ describeDb('ordered-and-paged surfaces carry a TOTAL order', () => {
   afterAll(async () => {
     if (!pool) return;
     for (const p of createdProjects) {
-      await pool.query('DELETE FROM git_commits WHERE project_id = $1', [p]);
       await pool.query('DELETE FROM contexts WHERE project_id = $1', [p]);
       await pool.query('DELETE FROM tasks WHERE project_id = $1', [p]);
       await pool.query('DELETE FROM sessions WHERE project_id = $1', [p]);
@@ -321,37 +300,6 @@ describeDb('ordered-and-paged surfaces carry a TOTAL order', () => {
           offset,
         );
         return (rows as Array<{ id: string }>).map((s) => s.id);
-      });
-      expectExactlyOnce(seen, ids);
-      expectPkOrder(seen, ids);
-    });
-  });
-
-  // --- services/git/GitService.ts — queryCommitsByMetadata (ORDER BY gc.author_date DESC) ---
-  describe('GitService.queryCommitsByMetadata', () => {
-    test('two physical orders rank the same commit first', async () => {
-      const r = await twoPhysicalOrders(
-        'queryCommitsByMetadata',
-        seedCommit,
-        async (projectId) =>
-          (await GitService.queryCommitsByMetadata({ project_id: projectId, limit: 10 }))
-            .commits as unknown as Row[],
-        (row) => row.author_date,
-      );
-      expectStable(r, 'HIGH');
-    });
-
-    test('paging a tied population returns every commit exactly once, in primary-key order', async () => {
-      const projectId = await newProject('queryCommitsByMetadata-paging');
-      const ids: string[] = [];
-      for (let i = 0; i < 12; i++) {
-        const id = randomUUID();
-        ids.push(id);
-        await seedCommit(projectId, id);
-      }
-      const seen = await pageAll(12, 3, async (limit, offset) => {
-        const res = await GitService.queryCommitsByMetadata({ project_id: projectId, limit, offset });
-        return (res.commits as Array<{ id: string }>).map((c) => c.id);
       });
       expectExactlyOnce(seen, ids);
       expectPkOrder(seen, ids);

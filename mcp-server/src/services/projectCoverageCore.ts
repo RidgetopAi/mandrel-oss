@@ -51,11 +51,8 @@ import {
   type CurrentState,
   type CurrentStateInputNode,
 } from './currentStateCore.js';
-import {
-  CURRENT_STATE_CONFIG,
-  type CurrentStateConfig,
-  type CurrentStateGateId,
-} from '../config/currentStateConfig.js';
+import { CURRENT_STATE_CONFIG, type CurrentStateConfig, type CurrentStateGateId } from '../config/currentStateConfig.js';
+import { opCallOn } from '../config/opCallForm.js'; import { getToolSurface, type ToolSurface } from '../config/toolSurfaceConfig.js';
 import { THREAD_CONFIG, type ThreadConfig } from '../config/threadConfig.js';
 import { ARTIFACT_REF_CONFIG, type ArtifactRefConfig } from '../config/artifactRefConfig.js';
 import { COVERAGE_CONFIG, type CoverageConfig } from '../config/coverageConfig.js';
@@ -327,6 +324,7 @@ interface RuleInput {
   selfAttributedIds: string[];
   /** Decisions whose status says RETIRED but which nothing supersedes in the graph. */
   undeclaredSupersessionIds: string[];
+  surface?: ToolSurface;
 }
 
 /**
@@ -366,7 +364,7 @@ const COVERAGE_RULES: Record<CoverageFindingCode, (g: RuleInput) => CoverageFind
       r,
       `${r.of - r.covered} of ${r.of} active task(s) carry no link to a plan, decision or ` +
         `outcome (${pct(r.ratio)} grounded, floor ${pct(r.floor)})`,
-      'Link them with `link` (decided_by / proposed_by / informs) so an orienting agent can ' +
+      `Link them with \`${opCallOn(g.surface ?? getToolSurface(), 'link')}\` (decided_by / proposed_by / informs) so an orienting agent can ` +
         'see WHY the work is open.'
     );
   },
@@ -438,7 +436,7 @@ const COVERAGE_RULES: Record<CoverageFindingCode, (g: RuleInput) => CoverageFind
       `${r.of - r.covered} of ${r.of} historical record(s) do not clear the trust floor — ` +
         `they are still cited by the graph but nothing downstream has proven them ` +
         `(${pct(r.ratio)} proven, floor ${pct(r.floor)})`,
-      'Close the loop on the work that used them (decision_update outcomeStatus / a linked ' +
+      `Close the loop on the work that used them (${opCallOn(g.surface ?? getToolSurface(), 'decision_update')} outcomeStatus / a linked ` +
         'outcome record) — that is what promotes a record out of unproven.'
     );
   },
@@ -575,7 +573,8 @@ export function projectProjectCoverage(
   cfg: CoverageConfig = COVERAGE_CONFIG,
   csCfg: CurrentStateConfig = CURRENT_STATE_CONFIG,
   threadCfg: ThreadConfig = THREAD_CONFIG,
-  artifactCfg: ArtifactRefConfig = ARTIFACT_REF_CONFIG
+  artifactCfg: ArtifactRefConfig = ARTIFACT_REF_CONFIG,
+  surface: ToolSurface = getToolSurface()
 ): ProjectCoverage {
   if (scopeCounts.recordsInProject < nodes.length) {
     throw new Error(
@@ -586,7 +585,7 @@ export function projectProjectCoverage(
   }
 
   // ── PART B DOES THE CURRENT STATE. This module asks once and never re-derives it. ──
-  const currentState = projectCurrentState(nodes, projectId, csCfg, threadCfg, artifactCfg);
+  const currentState = projectCurrentState(nodes, projectId, csCfg, threadCfg, artifactCfg, [], surface);
 
   const byId = new Map<string, CoverageInputNode>(nodes.map((n) => [n.id, n]));
   const grounding = buildGroundingAdjacency(edges, cfg);
@@ -694,6 +693,7 @@ export function projectProjectCoverage(
     state: currentState,
     selfAttributedIds,
     undeclaredSupersessionIds,
+    surface,
   });
 
   // ── FAIL-CLOSED ACCOUNTING: a finding must never out-claim its population ──

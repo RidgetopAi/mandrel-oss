@@ -50,23 +50,35 @@
 import { describe, test, expect } from 'vitest';
 import { z } from 'zod';
 import { validationSchemas, validateToolArguments } from '../middleware/validation.js';
+import { defOf, kindOf } from '../utils/zodIntrospect.js';
 
 /* ───────────────────────── walk every numeric leaf in the declared surface ───────────────────────── */
 
 /** Co-located opt-out marker; see the header. */
 const NO_COERCE_MARKER = '@no-coerce:';
 
+// zod 4 kinds (`def.type`) that wrap a value schema without changing its value type.
+// 'pipe' covers transform / preprocess (zod 3's ZodEffects); .refine() is a check, not a wrapper.
 const WRAPPERS = new Set([
-  'ZodOptional',
-  'ZodNullable',
-  'ZodDefault',
-  'ZodEffects',
-  'ZodBranded',
-  'ZodCatch',
-  'ZodReadonly',
-  'ZodPromise',
-  'ZodLazy',
+  'optional',
+  'nullable',
+  'default',
+  'prefault',
+  'nonoptional',
+  'catch',
+  'readonly',
+  'promise',
+  'lazy',
+  'pipe',
 ]);
+
+/** The inner schema a wrapper delegates its value type to. */
+function innerOf(s: any): any {
+  const def = defOf(s);
+  if (def?.type === 'pipe') return kindOf(def.in) === 'transform' ? def.out : def.in;
+  if (def?.type === 'lazy') return def.getter?.();
+  return def?.innerType;
+}
 
 interface Leaf {
   /** `tool.a.b` — the path a human needs to find the declaration. */
@@ -83,29 +95,28 @@ function descriptionsOf(s: any): string[] {
   const out: string[] = [];
   let cur = s;
   for (let i = 0; i < 30 && cur; i++) {
-    if (typeof cur?._def?.description === 'string') out.push(cur._def.description);
-    const t = cur?._def?.typeName;
+    if (typeof cur?.description === 'string') out.push(cur.description);
+    const t = kindOf(cur);
     if (!t || !WRAPPERS.has(t)) break;
-    cur = t === 'ZodEffects' ? cur._def.schema : (cur._def.innerType ?? cur._def.getter?.());
+    cur = innerOf(cur);
   }
   return out;
 }
 
 function strip(s: any): any {
   for (let i = 0; i < 30; i++) {
-    const t = s?._def?.typeName;
+    const t = kindOf(s);
     if (!t || !WRAPPERS.has(t)) break;
-    const next =
-      t === 'ZodEffects' ? s._def.schema : t === 'ZodLazy' ? s._def.getter?.() : s._def.innerType;
+    const next = innerOf(s);
     if (!next) break;
     s = next;
   }
   return s;
 }
 
-/** Does this ZodNumber carry an `.int()` check? */
+/** Does this number schema carry an `.int()` check? (zod 4: the `safeint` format.) */
 function hasIntCheck(num: any): boolean {
-  return (num?._def?.checks ?? []).some((c: any) => c.kind === 'int');
+  return num?.format === 'safeint' || num?.isInt === true;
 }
 
 /**
@@ -131,10 +142,10 @@ function collect(
       .find((d) => d.includes(NO_COERCE_MARKER)) ?? null;
 
   const base = strip(node);
-  const t = base?._def?.typeName;
+  const t = kindOf(base);
 
   switch (t) {
-    case 'ZodNumber':
+    case 'number':
       out.push({
         path,
         declared: target,
@@ -145,7 +156,7 @@ function collect(
       });
       return;
 
-    case 'ZodObject': {
+    case 'object': {
       const shape = typeof base.shape === 'function' ? base.shape() : base.shape;
       for (const [k, v] of Object.entries<any>(shape ?? {})) {
         collect(v, `${path}.${k}`, out, seen);
@@ -153,33 +164,33 @@ function collect(
       return;
     }
 
-    case 'ZodUnion':
-    case 'ZodDiscriminatedUnion': {
-      const options: any[] = base._def.options
-        ? Array.from(base._def.options.values ? base._def.options.values() : base._def.options)
+    case 'union': {
+      // zod 4 has no separate discriminated-union kind: it is a 'union' with a discriminator.
+      const options: any[] = defOf(base).options
+        ? Array.from(defOf(base).options.values ? defOf(base).options.values() : defOf(base).options)
         : [];
       // The whole union stays the parse target — a caller's value meets the union, not the arm.
       options.forEach((opt, i) => collect(opt, `${path}|arm${i}`, out, seen, target));
       return;
     }
 
-    case 'ZodArray':
-      collect(base._def.type, `${path}[]`, out, seen);
+    case 'array':
+      collect(defOf(base).element, `${path}[]`, out, seen);
       return;
-    case 'ZodSet':
-      collect(base._def.valueType, `${path}{}`, out, seen);
+    case 'set':
+      collect(defOf(base).valueType, `${path}{}`, out, seen);
       return;
-    case 'ZodRecord':
-      collect(base._def.valueType, `${path}[*]`, out, seen);
+    case 'record':
+      collect(defOf(base).valueType, `${path}[*]`, out, seen);
       return;
-    case 'ZodTuple':
-      (base._def.items ?? []).forEach((it: any, i: number) =>
+    case 'tuple':
+      (defOf(base).items ?? []).forEach((it: any, i: number) =>
         collect(it, `${path}[${i}]`, out, seen),
       );
       return;
-    case 'ZodIntersection':
-      collect(base._def.left, `${path}&L`, out, seen, target);
-      collect(base._def.right, `${path}&R`, out, seen, target);
+    case 'intersection':
+      collect(defOf(base).left, `${path}&L`, out, seen, target);
+      collect(defOf(base).right, `${path}&R`, out, seen, target);
       return;
     default:
       return;

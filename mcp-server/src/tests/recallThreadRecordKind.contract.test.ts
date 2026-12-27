@@ -26,6 +26,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { THREAD_CONFIG, THREAD_SUPERSEDED_SECTION_TITLE } from '../config/threadConfig.js';
 import { trustForRecord } from '../services/trust.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-kind-conn-${STAMP}`;
@@ -37,7 +38,7 @@ const ids: Record<string, string> = {};
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function mkContext(key: string, content: string, type: string, metadata?: unknown) {
@@ -55,7 +56,7 @@ describe('recall_thread record kind / superseded history / trust legend', () => 
     projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'kind contract') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
     taskId = (await viaTool('task_create', { title: `kind-anchor-${STAMP}`, type: 'feature' })).structuredContent.task.id;
     await mkContext('fail', `critic verdict FAIL ${STAMP}`, 'discussion', { kind: 'walkthrough-verdict', verdict: 'FAIL' });
     await mkContext('merge', `merged ${STAMP}`, 'completion', { kind: 'punch-merge' });

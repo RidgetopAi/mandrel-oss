@@ -47,6 +47,7 @@ import {
 import { renderBriefing, briefingConfig, type BriefingData } from '../services/projectBriefing.js';
 import { censusFor } from './helpers/briefingCensus.js';
 import { resolvedHead } from './helpers/handoffHeadFixture.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
@@ -82,7 +83,7 @@ async function viaTool(
   actor: string = ACTOR
 ): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn, actor });
+  return routeExecutor(toolName, validated, principalCtx(conn, actor));
 }
 const responseText = (resp: any): string => resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 
@@ -95,12 +96,12 @@ async function freshCase(label: string): Promise<{ projectId: string; conn: stri
   ).rows[0].id;
   projectIds.push(projectId);
   const conn = `p3-conn-${label}-${STAMP}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn, ACTOR));
   return { projectId, conn };
 }
 async function joinConn(projectId: string, label: string): Promise<string> {
   const conn = `p3-conn-${label}-${STAMP}-${Math.random().toString(36).slice(2, 8)}`;
-  await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+  await routeExecutor('project_switch', { project: projectId }, principalCtx(conn, ACTOR));
   return conn;
 }
 
@@ -408,11 +409,17 @@ describe('T4 — A→B→C leaves three move rows, and the first branch is still
     const one = await unpositionedContext(projectId, 't4-a1', 'moved by alice');
     const two = await unpositionedContext(projectId, 't4-a2', 'moved by nobody');
 
+    await viaTool('project_switch', { project: projectId }, conn, 'alice');
+    await routeExecutor(
+      'project_switch',
+      validateToolArguments('project_switch', { project: projectId }),
+      principalCtx(conn)
+    );
     await viaTool('branch_assign', { id: one.id, spine }, conn, 'alice');
     await routeExecutor(
       'branch_assign',
       validateToolArguments('branch_assign', { id: two.id, spine }),
-      { connectionId: conn } // no actor presented at all
+      principalCtx(conn) // no actor presented at all
     );
 
     const [m1] = await readMembershipMoves({ recordId: one.id, projectId });

@@ -35,13 +35,24 @@ export const projectsApi = {
     return (unwrapData(body, 'Failed to list projects')?.projects ?? []) as ProjectEntity[];
   },
 
-  /** GET /api/projects/watchable */
-  async watchable(config?: AxiosRequestConfig): Promise<ProjectEntity[]> {
-    const body = await http.get<ApiEnvelope<{ projects?: ProjectEntity[] }>>(
-      '/projects/watchable',
-      config
-    );
-    return (unwrapData(body, 'Failed to list watchable projects')?.projects ?? []) as ProjectEntity[];
+  /**
+   * GET /api/projects/sessions/latest — the project of the most recent session, ONE row.
+   *
+   * The ambient-project fallback's input (ProjectContext). It replaces
+   * `allSessions()` there: fetching every session (with a count subquery per row) just to
+   * read the newest was 19% of prod DB time. GLOBAL BY CONSTRUCTION like `list()` — the
+   * fallback must consider every project the caller may see, not just the ambient one it
+   * is trying to choose — so it sends the explicit `project_id=all` sentinel.
+   */
+  async latestSession(
+    config?: AxiosRequestConfig
+  ): Promise<{ project_id: string; project_name: string; started_at: string | null } | null> {
+    const body = await http.get<
+      ApiEnvelope<{
+        session?: { project_id: string; project_name: string; started_at: string | null } | null;
+      }>
+    >('/projects/sessions/latest', withConfig(config, globalReadConfig()));
+    return unwrapData(body, 'Failed to fetch latest session')?.session ?? null;
   },
 
   /** GET /api/projects/:id */
@@ -147,20 +158,6 @@ export const projectsApi = {
       withParams(config, params ?? {})
     );
     return unwrapData(body, 'Failed to fetch all sessions')?.sessions ?? [];
-  },
-
-  /** POST /api/projects/:id/set-primary */
-  async setPrimary(id: string, config?: AxiosRequestConfig): Promise<void> {
-    await http.post<ApiEnvelope<unknown>>(
-      `/projects/${encodeURIComponent(id)}/set-primary`,
-      undefined,
-      config
-    );
-  },
-
-  /** POST /api/projects/clear-primary */
-  async clearPrimary(config?: AxiosRequestConfig): Promise<void> {
-    await http.post<ApiEnvelope<unknown>>('/projects/clear-primary', undefined, config);
   },
 };
 

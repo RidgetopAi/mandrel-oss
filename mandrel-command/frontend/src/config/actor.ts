@@ -11,6 +11,8 @@
  * sprawling as a literal "anonymous" row plus a separate "unattributed" row.
  */
 
+import { ACTOR_ANONYMOUS } from '@mandrel/contracts';
+
 /**
  * The one neutral label shown for a session with no attributable actor. Sourced here so
  * no component hardcodes the string (previously duplicated across dashboard/sessions
@@ -19,10 +21,10 @@
 export const UNATTRIBUTED_ACTOR = 'unattributed' as const;
 
 /**
- * The mcp-server sentinel actor (mirrors mcp-server config/actorRegistry `ACTOR_ANONYMOUS`)
+ * The mcp-server sentinel actor (`ACTOR_ANONYMOUS` from `@mandrel/contracts`)
  * — a stamped-but-not-really-attributed value we normalize to UNATTRIBUTED_ACTOR.
  */
-export const ANONYMOUS_ACTOR = 'anonymous' as const;
+export const ANONYMOUS_ACTOR = ACTOR_ANONYMOUS;
 
 /**
  * True when `actor` is a real, attributable principal. False for null/undefined, an

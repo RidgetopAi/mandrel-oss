@@ -50,6 +50,8 @@ export const toQuery = (params: ContextSearchParams): Record<string, unknown> =>
   offset: params.offset,
   sort_by: params.sort_by,
   sort_order: params.sort_order,
+  source: params.source,
+  unread: params.unread ? true : undefined,
 });
 
 export const contextsApi = {

@@ -38,6 +38,7 @@ import type { Pool } from 'pg';
 import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { mintEdge } from './links.js';
+import { readLiveHandoffIds, readHandoffSelfRow, readTimelinePredecessor } from '../repos/handoffReadsRepo.js';
 import { EDGE_MINT_VIA } from '../config/edgeProvenanceConfig.js';
 import {
   READ_HANDOFF_LANE_TAG_PREFIX,
@@ -165,13 +166,8 @@ async function pickExplicitPredecessor(
       }
     }
     if (resolved.length === 0) return [];
-    const live = await pool.query(
-      `SELECT id::text AS id FROM contexts
-        WHERE id = ANY($1::uuid[]) AND project_id = $2 AND context_type = $3
-          AND archived_at IS NULL AND id <> $4
-          AND (NOT $5::boolean
-               OR mandrel_handoff_lane(tags, $6::text, NULL::text) IS NOT DISTINCT FROM $7::text)`,
-      [
+    const live = {
+      rows: await readLiveHandoffIds(pool, [
         resolved.map((r) => r.id),
         projectId,
         TRUNK_CONTEXT_TYPE,
@@ -179,8 +175,8 @@ async function pickExplicitPredecessor(
         sameLaneOnly,
         READ_HANDOFF_LANE_TAG_PREFIX(),
         lane,
-      ]
-    );
+      ]),
+    };
     const liveIds = new Set(live.rows.map((row) => row.id as string));
     const out: Array<{ id: string; tag: string }> = [];
     for (const r of resolved) {
@@ -257,11 +253,7 @@ export async function mintHandoffSupersession(input: {
     // (migration 105, unchanged): NULL = no lane tag. Same lane-tag parse as the read rule,
     // without the read rule's untagged→default mapping.
     const prefix = READ_HANDOFF_LANE_TAG_PREFIX();
-    const selfRow = await pool.query(
-      `SELECT tags, mandrel_handoff_lane(tags, $2::text, NULL::text) AS lane
-         FROM contexts WHERE id = $1`,
-      [input.recordId, prefix]
-    );
+    const selfRow = { rows: await readHandoffSelfRow(pool, input.recordId, prefix) };
     if (selfRow.rows.length === 0) {
       notes.push(`handoff supersession skipped: context ${input.recordId} not found`);
       return finish();
@@ -278,20 +270,9 @@ export async function mintHandoffSupersession(input: {
 
     // 2. TIMELINE on the EXACT lane tag.
     if (targetId === null && !explicit.blocked) {
-      const prior = await pool.query(
-        `SELECT c.id
-           FROM contexts c, contexts self
-          WHERE self.id = $1
-            AND c.project_id = self.project_id
-            AND c.context_type = $2
-            AND c.archived_at IS NULL
-            AND c.id <> self.id
-            AND mandrel_handoff_lane(c.tags, $3::text, NULL::text) IS NOT DISTINCT FROM $4::text
-            AND (c.created_at, c.id) < (self.created_at, self.id)
-          ORDER BY c.created_at DESC, c.id DESC
-          LIMIT 1`,
-        [input.recordId, TRUNK_CONTEXT_TYPE, prefix, lane]
-      );
+      const prior = {
+        rows: await readTimelinePredecessor(pool, input.recordId, TRUNK_CONTEXT_TYPE, prefix, lane),
+      };
       if (prior.rows.length === 0) return finish(); // first in its lane — nothing to corroborate.
       targetId = prior.rows[0].id as string;
       source = HANDOFF_PREDECESSOR_SOURCE.timeline;

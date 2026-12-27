@@ -30,27 +30,24 @@
  * SQL. The caller passes a starting param index and we return the next free one.
  */
 
+import {
+  isFullUuid as contractsIsFullUuid,
+  normalizeShortId as contractsNormalizeShortId,
+  shortIdShapeRejection,
+} from '@mandrel/contracts';
 import { searchConfig } from '../config/search';
 
-/** A canonical v4-ish UUID (8-4-4-4-12 hex). Mirrors idResolver.isFullUuid. */
-const FULL_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
- * A hex id-prefix the user typed. Dashes are allowed (a user often pastes a
- * dashed partial like `0f39f00d-db79`); we normalize them away before matching,
- * exactly like idResolver.normalizeShortId. After stripping dashes it must be
- * pure hex.
+ * Strip dashes + lower-case, after trimming. The contracts function does not trim; the
+ * search box tolerates pasted whitespace, so this wrapper does.
  */
-const HEX_PREFIX_RE = /^[0-9a-f-]+$/i;
-
-/** Strip dashes — mirrors idResolver.normalizeShortId. */
 export function normalizeShortId(value: string): string {
-  return value.trim().replace(/-/g, '').toLowerCase();
+  return contractsNormalizeShortId(value.trim());
 }
 
+/** True for a complete canonical UUID, ignoring surrounding whitespace (trims, then contracts). */
 export function isFullUuid(value: string): boolean {
-  return FULL_UUID_RE.test(value.trim());
+  return contractsIsFullUuid(value.trim());
 }
 
 /**
@@ -61,9 +58,7 @@ export function isFullUuid(value: string): boolean {
  */
 export function looksLikeId(query: string): boolean {
   const q = query.trim();
-  if (isFullUuid(q)) return true;
-  if (!HEX_PREFIX_RE.test(q)) return false;
-  return normalizeShortId(q).length >= searchConfig.idPrefixMinLength;
+  return shortIdShapeRejection(q, searchConfig.idPrefixMinLength) === null;
 }
 
 /**
@@ -73,11 +68,7 @@ export function looksLikeId(query: string): boolean {
  */
 export function isAmbiguousIdPrefix(query: string): boolean {
   const q = query.trim();
-  return (
-    !isFullUuid(q) &&
-    HEX_PREFIX_RE.test(q) &&
-    normalizeShortId(q).length >= searchConfig.idPrefixMinLength
-  );
+  return !isFullUuid(q) && shortIdShapeRejection(q, searchConfig.idPrefixMinLength) === null;
 }
 
 /**

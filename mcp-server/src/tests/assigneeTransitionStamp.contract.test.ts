@@ -6,8 +6,8 @@
  * moves the status directly. So THE DOER WAS LOST AT COMPLETION TIME. Measured on prod
  * 2026-08-09, project riverbend: 364 of 925 live tasks are `completed` with no assignee.
  *
- * THE SEMANTIC (declared once in config/assigneeStamp.ts; the Command backend carries a
- * byte-pinned mirror, so the two surfaces cannot answer differently):
+ * THE SEMANTIC (declared once in config/assigneeStamp.ts; the Command backend keeps no copy
+ * because it sends task writes through task_update, so this file tests the rule for both surfaces):
  *   → in_progress / completed, assignee would be empty: write the session actor
  *   → in_progress / completed, assignee non-empty:      leave it (explicit always wins)
  *   → todo / blocked / cancelled:                       never stamp (unowned is TRUE)
@@ -26,9 +26,10 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { ASSIGNEE_STAMP_CONFIG } from '../config/assigneeStamp.js';
 import { cap } from '../config/fieldLimits.js';
+import { ACTOR_PREFIX_RULES } from '../config/actorRegistry.js';
 
 /** The status enum the validator actually enforces (same unwrap the shipped code uses). */
 const zodStatusOptions = (tool: string): string[] => {
@@ -43,7 +44,7 @@ const STATUSES = zodStatusOptions('task_update');
 const STAMPING = [...ASSIGNEE_STAMP_CONFIG.stampOnStatuses];
 const NON_STAMPING = STATUSES.filter((s) => !STAMPING.includes(s));
 
-const ACTOR = 'builder-0544f00d';
+const ACTOR = `${ACTOR_PREFIX_RULES[0].prefix}lane-india`;
 const PROJ_NAME = `assignee-stamp-${Date.now()}`;
 let projectId: string;
 

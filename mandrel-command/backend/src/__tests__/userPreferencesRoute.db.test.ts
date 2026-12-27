@@ -1,6 +1,6 @@
 /**
  * ROUTE-LEVEL guard for `GET` / `PATCH /api/users/preferences`
- * (an earlier epic §A / §A5, migration 076 `admin_users.default_project_id`).
+ * (an earlier epic §A / §A5, migration 076 `principals.default_project_id`).
  *
  * ════════════════════════════════════════════════════════════════════════════════════
  *  THE DEFECT THIS EXISTS TO CATCH (Reviewer B2, reject round 1)
@@ -19,7 +19,7 @@
  * ════════════════════════════════════════════════════════════════════════════════════
  *  THE ANCHOR
  * ════════════════════════════════════════════════════════════════════════════════════
- * Every scoping assertion reads `admin_users.default_project_id` with THIS suite's own
+ * Every scoping assertion reads `principals.default_project_id` with THIS suite's own
  * SQL, through the shared app pool, against the REAL migrated schema. The route is never
  * asked to report on itself: a 403 body is not proof that nothing was written, so each
  * refusal case asserts BOTH the status AND that the raw column still holds exactly what
@@ -87,23 +87,23 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
    * that reports on the code under test.
    */
   const rawStoredDefault = async (id: string): Promise<string | null> => {
-    const r = await pool.query('SELECT default_project_id FROM admin_users WHERE id = $1', [id]);
+    const r = await pool.query('SELECT default_project_id FROM principals WHERE id = $1', [id]);
     return r.rows[0]?.default_project_id ?? null;
   };
 
   const rawStoredTheme = async (id: string): Promise<string | null> => {
-    const r = await pool.query('SELECT theme FROM admin_users WHERE id = $1', [id]);
+    const r = await pool.query('SELECT theme FROM principals WHERE id = $1', [id]);
     return r.rows[0]?.theme ?? null;
   };
 
   const cleanup = async () => {
-    await pool.query('DELETE FROM user_project_access WHERE user_id = ANY($1::uuid[])', [
+    await pool.query('DELETE FROM project_members WHERE user_id = ANY($1::uuid[])', [
       [U_USER, U_ADMIN],
     ]);
     await pool.query('DELETE FROM auth_tokens WHERE user_id = ANY($1::uuid[])', [
       [U_USER, U_ADMIN],
     ]);
-    await pool.query('DELETE FROM admin_users WHERE id = ANY($1::uuid[])', [[U_USER, U_ADMIN]]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[U_USER, U_ADMIN]]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_GRANTED, P_DENIED]]);
   };
 
@@ -118,7 +118,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
       [P_GRANTED, P_DENIED]
     );
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active)
        VALUES ($1,'prefrouteuser','prefrouteuser@x.test','$2b$04$notarealhashnotarealhashno','user',true),
               ($2,'prefrouteadmin','prefrouteadmin@x.test','$2b$04$notarealhashnotarealhashno','admin',true)`,
       [U_USER, U_ADMIN]
@@ -127,7 +127,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
     // projects, but both users and both projects are created after that seed ran, so the
     // non-admin starts with zero grants and gets exactly one here.
     await pool.query(
-      'INSERT INTO user_project_access (user_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
+      'INSERT INTO project_members (user_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
       [U_USER, P_GRANTED]
     );
 
@@ -156,7 +156,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
   // ── PRE-CONDITION: the fixture really is asymmetric ────────────────────────────────
   it('the fixture is asymmetric: the non-admin holds exactly ONE grant', async () => {
     const rows = await pool.query(
-      'SELECT project_id FROM user_project_access WHERE user_id = $1',
+      'SELECT project_id FROM project_members WHERE user_id = $1',
       [U_USER]
     );
     expect(rows.rows.map((r) => r.project_id)).toEqual([P_GRANTED]);
@@ -199,7 +199,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
     });
 
     it('returns the value the RAW COLUMN holds after one is set', async () => {
-      await pool.query('UPDATE admin_users SET default_project_id = $1 WHERE id = $2', [
+      await pool.query('UPDATE principals SET default_project_id = $1 WHERE id = $2', [
         P_GRANTED,
         U_USER,
       ]);
@@ -228,14 +228,14 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
     beforeEach(async () => {
       // A KNOWN prior value, so "nothing was written" is a positive assertion and not
       // "the column was null and stayed null" (which a no-op handler also satisfies).
-      await pool.query('UPDATE admin_users SET default_project_id = $1 WHERE id = $2', [
+      await pool.query('UPDATE principals SET default_project_id = $1 WHERE id = $2', [
         P_GRANTED,
         U_USER,
       ]);
     });
 
     it('accepts a project the user IS granted (200, lands in the raw column)', async () => {
-      await pool.query('UPDATE admin_users SET default_project_id = NULL WHERE id = $1', [U_USER]);
+      await pool.query('UPDATE principals SET default_project_id = NULL WHERE id = $1', [U_USER]);
       const res = await patch(userToken, { defaultProjectId: P_GRANTED });
       expect(res.status).toBe(200);
       expect(await rawStoredDefault(U_USER)).toBe(P_GRANTED);
@@ -294,7 +294,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
   // ══════════════════════════════════════════════════════════════════════════════════
   describe('PATCH — omitted key != null (the ABSENT member)', () => {
     it('a theme-only PATCH does NOT null the stored default project', async () => {
-      await pool.query('UPDATE admin_users SET default_project_id = $1 WHERE id = $2', [
+      await pool.query('UPDATE principals SET default_project_id = $1 WHERE id = $2', [
         P_GRANTED,
         U_USER,
       ]);
@@ -302,19 +302,19 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
       expect(res.status).toBe(200);
       expect(await rawStoredTheme(U_USER)).toBe('dark');
       // THE §A5 ASSERTION. Naively extending the old unconditional
-      // `UPDATE admin_users SET theme = $1` writes NULL here.
+      // `UPDATE principals SET theme = $1` writes NULL here.
       expect(await rawStoredDefault(U_USER)).toBe(P_GRANTED);
     });
 
     it('a defaultProjectId-only PATCH does NOT null the stored theme', async () => {
-      await pool.query('UPDATE admin_users SET theme = $1 WHERE id = $2', ['dark', U_USER]);
+      await pool.query('UPDATE principals SET theme = $1 WHERE id = $2', ['dark', U_USER]);
       const res = await patch(userToken, { defaultProjectId: P_GRANTED });
       expect(res.status).toBe(200);
       expect(await rawStoredTheme(U_USER)).toBe('dark');
     });
 
     it('an explicit null CLEARS the default (the EMPTY member, always allowed)', async () => {
-      await pool.query('UPDATE admin_users SET default_project_id = $1 WHERE id = $2', [
+      await pool.query('UPDATE principals SET default_project_id = $1 WHERE id = $2', [
         P_GRANTED,
         U_USER,
       ]);
@@ -324,7 +324,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
     });
 
     it('an empty-string defaultProjectId clears rather than 400s or stores ""', async () => {
-      await pool.query('UPDATE admin_users SET default_project_id = $1 WHERE id = $2', [
+      await pool.query('UPDATE principals SET default_project_id = $1 WHERE id = $2', [
         P_GRANTED,
         U_USER,
       ]);
@@ -334,7 +334,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
     });
 
     it('theme: null leaves the stored theme alone (no 400, no wipe)', async () => {
-      await pool.query('UPDATE admin_users SET theme = $1 WHERE id = $2', ['dark', U_USER]);
+      await pool.query('UPDATE principals SET theme = $1 WHERE id = $2', ['dark', U_USER]);
       const res = await patch(userToken, { theme: null });
       expect(res.status).toBe(200);
       expect(await rawStoredTheme(U_USER)).toBe('dark');
@@ -342,7 +342,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
 
     it('theme: null alongside a defaultProjectId still only writes the project', async () => {
       await pool.query(
-        'UPDATE admin_users SET theme = $1, default_project_id = NULL WHERE id = $2',
+        'UPDATE principals SET theme = $1, default_project_id = NULL WHERE id = $2',
         ['dark', U_USER]
       );
       const res = await patch(userToken, { theme: null, defaultProjectId: P_GRANTED });
@@ -353,7 +353,7 @@ describeDb('GET/PATCH /api/users/preferences — the ROUTE, not the service', ()
 
     it('an EMPTY body is a no-op, not a wipe', async () => {
       await pool.query(
-        'UPDATE admin_users SET default_project_id = $1, theme = $2 WHERE id = $3',
+        'UPDATE principals SET default_project_id = $1, theme = $2 WHERE id = $3',
         [P_GRANTED, 'dark', U_USER]
       );
       const res = await patch(userToken, {});

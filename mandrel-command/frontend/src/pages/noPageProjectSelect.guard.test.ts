@@ -118,7 +118,6 @@ const rendersProjectSwitch = (relPath: string): boolean =>
 const ALLOWED_RENDERERS: Record<string, string> = {
   'components/shell/ProjectSwitch.tsx': 'THE switch — the one control that scopes every page',
   'pages/punch/PunchForm.tsx': 'the "Where" field of the punch FORM — chooses where a record files, not what a page shows',
-  'pages/sessions/NewSessionModal.tsx': 'the new-session FORM — pre-selected from the page scope, overridable per record',
   'pages/PrimitivesGallery.tsx': 'the unauthenticated /dev/ui gallery — inline fixtures, no ProjectProvider',
 };
 

@@ -1,11 +1,9 @@
 /**
  * Session Activity & File Tracking Handler
  * 
- * Phase 2D/2E functionality for detailed session tracking.
- * - Activity event recording
+ * Read-only views for detailed session tracking.
  * - Activity timeline retrieval
- * - File modification tracking
- * - Productivity score calculation
+ * - Modified-file listing
  */
 
 import { SessionTracker } from '../../../services/session/SessionTracker.js';
@@ -13,37 +11,6 @@ import { MCPToolResponse } from '../types.js';
 import { logger } from '../../../utils/logger.js';
 
 export class ActivityHandler {
-  /**
-   * Record session activity event (Phase 2D/2E)
-   */
-  static async recordSessionActivity(
-    sessionId: string,
-    activityType: string,
-    activityData: Record<string, any> = {}
-  ): Promise<MCPToolResponse> {
-    try {
-      await SessionTracker.recordActivity(sessionId, activityType, activityData);
-
-      return {
-        content: [{
-          type: 'text',
-          text: `✅ Activity recorded successfully!\n\n` +
-                `📋 Session: ${sessionId.substring(0, 8)}...\n` +
-                `🔄 Type: ${activityType}\n` +
-                `📊 Data: ${JSON.stringify(activityData, null, 2)}\n\n` +
-                `ℹ️  View activities with session_get_activities("${sessionId}")`
-        }]
-      };
-    } catch (error) {
-      logger.error('❌ Failed to record session activity', error as Error, {
-        component: 'ActivityHandler',
-        operation: 'recordSessionActivity',
-        metadata: { sessionId, activityType }
-      });
-      throw error;
-    }
-  }
-
   /**
    * Get session activities with optional filtering (Phase 2D/2E)
    */
@@ -71,6 +38,7 @@ export class ActivityHandler {
         const data = JSON.stringify(act.activity_data, null, 2);
         return `${index + 1}. **${act.activity_type}**\n` +
                `   ⏰ ${timestamp}\n` +
+               (act.to_session_id ? `   🔗 Linked session: ${act.to_session_id}\n` : '') +
                `   📊 Data: ${data}`;
       });
 
@@ -90,46 +58,6 @@ export class ActivityHandler {
         component: 'ActivityHandler',
         operation: 'getSessionActivitiesHandler',
         metadata: { sessionId, activityType, limit }
-      });
-      throw error;
-    }
-  }
-
-  /**
-   * Record file modification in session (Phase 2D/2E)
-   */
-  static async recordFileEdit(
-    sessionId: string,
-    filePath: string,
-    linesAdded: number,
-    linesDeleted: number,
-    source: 'tool' | 'git' | 'manual' = 'tool'
-  ): Promise<MCPToolResponse> {
-    try {
-      if (!['tool', 'git', 'manual'].includes(source)) {
-        throw new Error('source must be "tool", "git", or "manual"');
-      }
-
-      await SessionTracker.recordFileModification(sessionId, filePath, linesAdded, linesDeleted, source);
-
-      const netChange = linesAdded - linesDeleted;
-
-      return {
-        content: [{
-          type: 'text',
-          text: `✅ File modification recorded!\n\n` +
-                `📁 File: ${filePath}\n` +
-                `📊 LOC: +${linesAdded} -${linesDeleted} (net: ${netChange >= 0 ? '+' : ''}${netChange})\n` +
-                `🔍 Source: ${source}\n` +
-                `🆔 Session: ${sessionId.substring(0, 8)}...\n\n` +
-                `ℹ️  View all files with session_get_files("${sessionId}")`
-        }]
-      };
-    } catch (error) {
-      logger.error('❌ Failed to record file edit', error as Error, {
-        component: 'ActivityHandler',
-        operation: 'recordFileEdit',
-        metadata: { sessionId, filePath, linesAdded, linesDeleted, source }
       });
       throw error;
     }
@@ -181,42 +109,6 @@ export class ActivityHandler {
         component: 'ActivityHandler',
         operation: 'getSessionFilesHandler',
         metadata: { sessionId }
-      });
-      throw error;
-    }
-  }
-
-  /**
-   * Calculate productivity score for session (Phase 2D/2E)
-   */
-  static async calculateSessionProductivity(
-    sessionId: string,
-    configName: string = 'default'
-  ): Promise<MCPToolResponse> {
-    try {
-      const score = await SessionTracker.calculateProductivityScore(sessionId, configName);
-
-      return {
-        content: [{
-          type: 'text',
-          text: `⭐ Productivity Score Calculated!\n\n` +
-                `🆔 Session: ${sessionId.substring(0, 8)}...\n` +
-                `📊 Score: ${score}/100\n` +
-                `⚙️  Config: ${configName}\n\n` +
-                `ℹ️  Score is based on:\n` +
-                `   • Tasks completed (30%)\n` +
-                `   • Context stored (20%)\n` +
-                `   • Lines of code (30%)\n` +
-                `   • Decisions recorded (10%)\n` +
-                `   • Time efficiency (10%)\n\n` +
-                `ℹ️  View updated score with session_details("${sessionId}")`
-        }]
-      };
-    } catch (error) {
-      logger.error('❌ Failed to calculate productivity score', error as Error, {
-        component: 'ActivityHandler',
-        operation: 'calculateSessionProductivity',
-        metadata: { sessionId, configName }
       });
       throw error;
     }

@@ -35,7 +35,7 @@
  *        - no ref, exactly one grant        → bind to it (least surprise).
  *        - no ref, zero grants              → 403 (deny-by-default now covers ambient).
  *        - no ref, multiple grants or admin → 400 naming the fix: there is NO default-
- *          project concept in the grant model (user_project_access, migration 075), so
+ *          project concept in the grant model (project_members, migration 075), so
  *          any server-side pick would be invented semantics — the caller must name one
  *          (arguments.projectId or X-Project-ID).
  *   5. the internal bearer token is attached by McpProxyService — it exists only
@@ -55,6 +55,7 @@ import {
   MCP_READ_TOOL_ALLOWLIST,
 } from '../config/mcpReadAllowlist';
 import { logger } from '../config/logger';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 const router = Router();
 
@@ -143,7 +144,7 @@ async function resolveScopeBinding(
     };
   }
 
-  if ((user as { role?: string | null }).role === 'admin') {
+  if (roleReachesEveryProject((user as { role?: string | null }).role)) {
     // Admin holds ALL projects — there is no single project to bind, and no default-
     // project concept exists in the grant model to fall back on. Require an explicit ref.
     return {
@@ -208,7 +209,7 @@ router.get('/healthz', async (_req: AuthenticatedRequest, res: Response) => {
  */
 router.get('/tools', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    relay(res, await McpProxyService.forwardToolList(req.user?.username));
+    relay(res, await McpProxyService.forwardToolList(req.user?.username, req.user?.id));
   } catch (error) {
     upstreamFailure(res, error, 'tools list');
   }
@@ -332,7 +333,8 @@ router.post(
           toolName,
           req.body ?? {},
           req.user?.username,
-          decision.kind === 'bind' ? decision.projectId : undefined
+          decision.kind === 'bind' ? decision.projectId : undefined,
+          req.user?.id
         )
       );
     } catch (error) {

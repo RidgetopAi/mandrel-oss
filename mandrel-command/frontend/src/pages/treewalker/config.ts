@@ -8,6 +8,7 @@
  * dots) is REUSED from the shared `config/graphEdges` module — NOT re-copied here
  * (one home for the edge vocab). Only the trust vocab is new, and it lives here.
  */
+import { TRUST_BANDS } from '@mandrel/contracts';
 import type { TrustLevel } from '../../api/domains/treewalker';
 
 // Re-export the shared typed-edge vocabulary so the parts import it from the module home.
@@ -46,7 +47,44 @@ export const HEADER_CONFIG = {
   cappedNote: '{shown} of {total} branches',
   jumpLabel: 'Jump to trunk',
   trustedLabel: 'Only trusted',
+  searchLabel: 'Search branches',
+  searchPlaceholder: 'Search all branches…',
+  rangeLabel: 'Time range',
+  pinnedHeading: 'Pinned',
+  allHeading: 'Branches',
+  noMatches: 'No branches match',
+  /** `{max}` is multiSelectMax. Shown only while the selection is at the limit. */
+  limitNote: 'limit {max}',
+  openMarker: 'open',
+  pinLabel: 'Pin branch',
+  unpinLabel: 'Unpin branch',
+  checkLabel: 'Select branch',
 } as const;
+
+/** Debounce (ms) between the last keystroke in the branch search box and the server ask. */
+export const BRANCH_SEARCH_DEBOUNCE_MS = 250;
+
+/** Most branches that may be selected at once: the primary (URL `anchor`) plus extras (`with`). */
+export const multiSelectMax = 10;
+
+/**
+ * The time range options for the branch list shown BEFORE typing. `days` is the `sinceDays` sent
+ * to the server; "all time" is the server's sinceDays ceiling (MANDREL_TW_BRANCH_SINCE_DAYS_MAX).
+ * The first option is today's default (the server's own default window), used when `since` is
+ * absent from the URL. Search ignores the range and always covers all time.
+ */
+export const BRANCH_RANGES = [
+  { days: 45, label: '45 days' },
+  { days: 90, label: '90 days' },
+  { days: 3650, label: 'All time' },
+] as const;
+export const DEFAULT_BRANCH_RANGE_DAYS: number = BRANCH_RANGES[0].days;
+
+/** Parse the `since` URL value to a known range's days, else undefined (absent = default). */
+export function resolveSinceDays(raw: string | null | undefined): number | undefined {
+  const n = Number(raw);
+  return BRANCH_RANGES.some((r) => r.days === n) ? n : undefined;
+}
 
 /**
  * TRUST VOCABULARY — the CANONICAL bands (PHASE 2 item e), one per
@@ -70,15 +108,8 @@ export const TRUST_META: Record<TrustLevel, { label: string; dotVar: string; rin
   contradicted: { label: 'contradicted', dotVar: '--rose', ring: 'contradicted' },
 } as const;
 
-/** The FIXED categorical order trust reads render in (legend + trust bar) — most→least trustworthy, the canonical TRUST_BANDS order. */
-export const TRUST_ORDER: readonly TrustLevel[] = [
-  'trusted',
-  'ok',
-  'unproven',
-  'stale',
-  'superseded',
-  'contradicted',
-] as const;
+/** The FIXED categorical order trust reads render in (legend + trust bar) — most→least trustworthy: the canonical TRUST_BANDS order, declared once in @mandrel/contracts. */
+export { TRUST_BANDS as TRUST_ORDER };
 
 export function trustLabel(trust: TrustLevel | undefined | null): string {
   if (!trust) return '—';
@@ -104,7 +135,16 @@ export const VIEW_REGISTRY = [
 export type TreeWalkerViewId = (typeof VIEW_REGISTRY)[number]['id'];
 export const DEFAULT_VIEW_ID: TreeWalkerViewId = 'story';
 /** URL query keys carrying the page state, so a view + branch is linkable. */
-export const URL_PARAMS = { view: 'view', anchor: 'anchor', record: 'record', beat: 'beat' } as const;
+export const URL_PARAMS = { view: 'view', anchor: 'anchor', record: 'record', beat: 'beat', mapScope: 'mapScope', with: 'with', since: 'since' } as const;
+/**
+ * Values of the Map's branch-scope URL param. Absent = the selected branch only when an
+ * anchor is set (all branches when there is none); `all` is the explicit opt-in to every branch.
+ */
+export const MAP_SCOPE_SELECTED = 'selected';
+export const MAP_SCOPE_ALL = 'all';
+
+/** Room kept right of the newest station for its label ("you are here" + gap), so it is never clipped. */
+const MAP_LABEL_ROOM_PX = 96;
 
 /** The view ids a record id / branch id navigates to (see WhyView + StoryView links). */
 export const WHY_VIEW_ID: TreeWalkerViewId = 'why';
@@ -157,6 +197,18 @@ export const STORY_CONFIG = {
   timeFormat: { hour: '2-digit', minute: '2-digit', hour12: false } as Intl.DateTimeFormatOptions,
 } as const;
 
+/** The Story's "Worked here" section: records worked on from the branch that are not members. */
+export const WORKED_HERE_CONFIG = {
+  heading: 'Worked here',
+  note: 'Records updated from this branch. They are not members.',
+  listLabel: 'Records worked on from this branch',
+  changesLabel: 'What changed',
+  /** Shown for a change entry with no recorded `what`. */
+  noWhat: 'updated',
+  locale: STORY_CONFIG.locale,
+  dateFormat: { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false } as Intl.DateTimeFormatOptions,
+} as const;
+
 /** The Why view's copy + shape tunables (labels are the mockup's "D · Why" artboard). */
 export const WHY_CONFIG = {
   columns: { because: 'Because of', series: 'Same series' },
@@ -168,6 +220,7 @@ export const WHY_CONFIG = {
   emptyCauses: 'No declared cause recorded.',
   emptySeries: 'Not part of a suggested series.',
   emptyBefore: 'Nothing earlier on a branch.',
+  walk: { back: '◀ Walk back', forward: 'Walk forward ▶', label: 'Step through the branch', of: 'of', on: 'on' },
   noRecord: 'Pick a record in Story — click its id — to see why it exists.',
   /** Kind → label for the record kind marker. */
   kindLabels: { decision: 'Decision', task: 'Task', context: 'Context', handoff: 'Handoff' } as Record<string, string>,
@@ -238,11 +291,25 @@ export const TIMELINE_CONFIG = {
 export const MAP_CONFIG = {
   /** Horizontal pixels per day of the window on the linear scale. */
   pxPerDay: 24,
+  /** When the window is fitted to the branches, never squash below this many px per day. */
+  minPxPerDay: 48,
+  /** Lead-in kept before the earliest visible branch's first activity, in days. */
+  fitMarginDays: 1,
+  /** Selected only: the axis ends this many days after the branch's last activity (never past now). */
+  selectedEndMarginDays: 1,
+  /** Opacity of every branch that is not the selected one while a branch is selected. */
+  dimmedOpacity: 0.35,
+  /** Labels of the "Selected only / All branches" toggle. */
+  scopeAllLabel: 'All branches',
+  scopeSelectedLabel: 'Selected only',
+  scopeToggleLabel: 'Branches shown',
   /** The plot's minimum width, so a short window still fills its box. */
-  minPlotPx: 360,
+  minPlotPx: 480,
   /** Space left of the window start / right of the window end (labels never cross the right one). */
   padLeftPx: 24,
-  padRightPx: 24,
+  padRightPx: MAP_LABEL_ROOM_PX,
+  /** Room a label at the newest station needs right of it; the plot's right padding is never less. */
+  labelRoomPx: MAP_LABEL_ROOM_PX,
   /** Space above the topmost / below the bottommost branch row. */
   padTopPx: 20,
   padBottomPx: 40,

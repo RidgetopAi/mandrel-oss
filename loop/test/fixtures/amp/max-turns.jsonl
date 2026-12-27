@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","cwd":"/work","session_id":"T-3","tools":[]}
+{"type":"result","subtype":"error_max_turns","duration_ms":9000,"is_error":false,"num_turns":50,"session_id":"T-3","usage":{"input_tokens":900,"output_tokens":400}}

@@ -22,9 +22,10 @@
  *     could not fix. Non-ref tags pass through completely untouched.
  */
 
-/** The canonical ref slug grammar: lowercase alphanumerics and single hyphens. */
-export const REF_PREFIX = 'ref:';
-export const REF_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+import { REF_PREFIX, REF_SLUG_PATTERN } from '@mandrel/contracts';
+
+export { REF_PREFIX, REF_SLUG_PATTERN };
+
 /** Matches a tag that CLAIMS to be a ref (prefix only) regardless of slug validity. */
 const REF_TAG_PREFIX = /^ref:/i;
 

@@ -219,28 +219,19 @@ export interface ThreadEdge {
 // FRONTIER PRIORITY — which reachable nodes survive the maxNodes cap (PURE)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * A node discovered at a BFS level, awaiting admission under the `maxNodes` cap. The
- * traverse() gatherer builds these per level (DB side); the ranking below is PURE so it is
- * unit-testable with zero database (one definition of the rule, in isolation).
- */
+/** A node discovered at a BFS level, awaiting admission under the `maxNodes` cap; ranked by a PURE function. */
 export interface FrontierCandidate<T> {
   /** The candidate node id. */
   id: string;
   /** The edge type via which it was (best) reached — the PRIMARY priority signal. */
   edgeType: EdgeType;
-  /**
-   * A numeric SAME-CLASS tie-break (edge weight / similarity / confidence) read from the
-   * reaching edge's metadata, or null when that edge carries none (most structural edges do).
-   */
+  /** A numeric SAME-CLASS tie-break read from the reaching edge's metadata, or null. */
   weight: number | null;
-  /**
-   * Discovery order within the level — the FINAL, deterministic tie-break. Preserving it on a
-   * full tie keeps the pre-prioritization insertion order, so the walk is unchanged when the
-   * cap is NOT hit.
-   */
+  /** Reaching edge's mint time (epoch ms); absent sorts last, newest first. */
+  mintedAt?: number | null;
+  /** Discovery order within the level — the FINAL deterministic tie-break. */
   order: number;
-  /** The caller's payload for an admitted candidate (the raw node to enqueue). */
+  /** The caller's payload for an admitted candidate. */
   payload: T;
 }
 
@@ -271,16 +262,15 @@ export function readEdgeWeight(metadata: unknown, config: ThreadConfig): number 
 }
 
 /**
- * Order frontier candidates by DESCENDING priority so that, when the maxNodes cap forces a
- * subset, the HIGHEST-VALUE reachable nodes survive instead of arbitrary insertion order.
- * PURE, total, and STABLE. Sort key (each a tie-break of the previous):
+ * Order frontier candidates by DESCENDING priority so the HIGHEST-VALUE nodes survive the
+ * maxNodes cap. PURE, total, and STABLE. Sort key (each a tie-break of the previous):
  *   1. edge-type priority DESC — the structural/evidential value of the reaching edge,
  *   2. numeric edge weight DESC — same-class similarity/confidence; an absent weight sorts
  *      LAST within its tier (a present, comparable signal beats "no signal"),
- *   3. discovery order ASC — deterministic; preserves the pre-prioritization order on a full tie.
- * Returns a NEW array; does NOT apply the cap (the caller admits the prefix that fits). BFS
- * DEPTH is intentionally NOT a key here — the level-by-level walk already admits every closer
- * node before any farther one, so ranking only ever orders nodes at the SAME depth.
+ *   3. edge mint time DESC — a branch's newest members survive; absent sorts LAST,
+ *   4. discovery order ASC — deterministic; preserves the pre-prioritization order on a full tie.
+ * Returns a NEW array; does NOT apply the cap. BFS DEPTH is not a key: the walk already
+ * admits every closer node first, so ranking only orders nodes at the SAME depth.
  */
 export function prioritizeFrontier<T>(
   candidates: FrontierCandidate<T>[],
@@ -293,6 +283,9 @@ export function prioritizeFrontier<T>(
     const wa = a.weight ?? Number.NEGATIVE_INFINITY;
     const wb = b.weight ?? Number.NEGATIVE_INFINITY;
     if (wa !== wb) return wb - wa; // higher same-class weight first; absent sorts last
+    const ma = a.mintedAt ?? Number.NEGATIVE_INFINITY;
+    const mb = b.mintedAt ?? Number.NEGATIVE_INFINITY;
+    if (ma !== mb) return mb - ma; // newest-minted edge first; absent sorts last
     return a.order - b.order; // stable: original discovery order
   });
 }

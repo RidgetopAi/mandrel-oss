@@ -86,6 +86,7 @@ import { validateToolArguments } from '../middleware/validation.js';
 import { resolveAnchor } from '../services/recallThread.js';
 import { routeExecutor } from '../routes/index.js';
 import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const VEC = `[${fixedVector().join(',')}]`;
 
@@ -446,7 +447,7 @@ describe('ordered-and-paged surfaces carry a TOTAL order', () => {
     const resp: any = await routeExecutor(
       'project_list',
       validateToolArguments('project_list', { limit, offset }),
-      { connectionId: plistConnectionId },
+      principalCtx(plistConnectionId),
     );
     expect(resp.isError, 'project_list returned an error').not.toBe(true);
     return resp?.structuredContent?.results ?? [];
@@ -523,7 +524,7 @@ describe('ordered-and-paged surfaces carry a TOTAL order', () => {
     const first: any = await routeExecutor(
       'project_list',
       validateToolArguments('project_list', { limit: 2, offset: 0 }),
-      { connectionId: plistConnectionId },
+      principalCtx(plistConnectionId),
     );
     const total: number = first?.structuredContent?.total ?? 0;
     expect(total).toBeGreaterThanOrEqual(6);

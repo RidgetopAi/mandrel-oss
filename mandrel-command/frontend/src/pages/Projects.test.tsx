@@ -25,6 +25,11 @@ vi.mock('../api', () => ({
   },
 }));
 
+const settings: { defaultProjectId: string | undefined } = { defaultProjectId: undefined };
+vi.mock('../hooks/useSettings', () => ({
+  useSettings: () => ({ defaultProjectId: settings.defaultProjectId }),
+}));
+
 import Projects from './Projects';
 import { api } from '../api';
 
@@ -145,6 +150,7 @@ function clickText(label: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  settings.defaultProjectId = undefined;
   lastPath = '';
   setHappy();
 });
@@ -168,13 +174,24 @@ describe('Projects — data state + vital-signs mapping', () => {
     expect(mockApi.projects.insights).toHaveBeenCalledWith(PA.id);
   });
 
-  it('marks the primary project (real metadata.is_primary), not the others', async () => {
+  it('tags the viewing user\'s default project PRIMARY, not the one carrying metadata.is_primary', async () => {
+    // PA carries the retired flag; the viewer's default is PB. Exactly one tag, on PB's card.
+    settings.defaultProjectId = PB.id;
     await mount();
     await settle();
-    expect(container.textContent).toContain('PRIMARY');
-    // only one PRIMARY tag
     const tags = (container.textContent ?? '').match(/PRIMARY/g) ?? [];
     expect(tags.length).toBe(1);
+    const cards = Array.from(container.querySelectorAll('button[aria-label^="Open project"]'));
+    const cardOf = (name: string) => cards.find((b) => b.getAttribute('aria-label') === `Open project ${name}`);
+    expect(cardOf(PB.name)?.textContent).toContain('PRIMARY');
+    expect(cardOf(PA.name)?.textContent).not.toContain('PRIMARY');
+  });
+
+  it('renders no PRIMARY tag when the viewer has no default project', async () => {
+    settings.defaultProjectId = undefined;
+    await mount();
+    await settle();
+    expect(container.textContent).not.toContain('PRIMARY');
   });
 
   it('derives active vs dormant from recency (header + segment counts are live, not faked)', async () => {
@@ -302,5 +319,37 @@ describe('Projects — error state', () => {
     await mount();
     await settle();
     expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  });
+});
+
+describe('Projects — project id on the card', () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  beforeEach(() => {
+    writeText.mockClear();
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  });
+
+  it('renders the id8 from the API response, full UUID in the title, with a named copy button', async () => {
+    await mount();
+    await settle();
+    const ids = Array.from(container.querySelectorAll('[data-testid="project-id"]'));
+    expect(ids.map((e) => e.textContent)).toEqual([PA.id.slice(0, 8), PB.id.slice(0, 8)]);
+    expect(ids[0].getAttribute('title')).toBe(PA.id);
+    const btn = container.querySelector('button[aria-label="Copy project ID of riverbend"]');
+    expect(btn).not.toBeNull();
+  });
+
+  it('copy puts the FULL UUID on the clipboard, shows Copied, and does not open the project', async () => {
+    await mount();
+    await settle();
+    const btn = container.querySelector(
+      'button[aria-label="Copy project ID of riverbend"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(writeText).toHaveBeenCalledWith(PA.id);
+    expect(btn.textContent).toBe('Copied');
+    expect(lastPath).toBe('/projects');
   });
 });

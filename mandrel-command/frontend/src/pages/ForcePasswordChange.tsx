@@ -1,8 +1,11 @@
+import { queryKeys } from '../lib/queryKeys';
 import React, { useState } from 'react';
 import { Typography, Card, Form, Input, Button, Space, message } from 'antd';
 import { LockOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthContext } from '../contexts/AuthContext';
+import { api } from '../api';
+import { apiErrorMessage } from '../api/request';
 import { logger } from '../utils/logger';
 
 const { Title, Text } = Typography;
@@ -23,9 +26,6 @@ const ForcePasswordChange: React.FC = () => {
   const [form] = Form.useForm();
   const [isSaving, setIsSaving] = useState(false);
 
-  const apiBaseUrl = import.meta.env.VITE_API_URL || '/api';
-  const token = localStorage.getItem('aidis_token') || '';
-
   const handleSubmit = async (values: any) => {
     setIsSaving(true);
     try {
@@ -43,33 +43,22 @@ const ForcePasswordChange: React.FC = () => {
         return;
       }
 
-      const response = await fetch(`${apiBaseUrl}/users/change-password`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-        },
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-
-      const data = await response.json();
-
-      if (response.ok && data.success) {
-        message.success('Password updated. Welcome!');
-        form.resetFields();
-        // Force the profile (and its must_change_password flag) to be refetched so
-        // ProtectedRoute stops gating and lets the user into the app.
-        await queryClient.invalidateQueries({ queryKey: ['auth', 'profile'] });
-      } else {
-        if (data.details && Array.isArray(data.details) && data.details.length > 0) {
-          message.error(`Password requirements not met: ${data.details.join('; ')}`, 6);
-        } else {
-          message.error(data.message || 'Failed to change password');
-        }
-      }
+      await api.users.changePassword(currentPassword, newPassword);
+      message.success('Password updated. Welcome!');
+      form.resetFields();
+      // Force the profile (and its must_change_password flag) to be refetched so
+      // ProtectedRoute stops gating and lets the user into the app.
+      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.profile() });
     } catch (error) {
-      logger.error('Forced password change failed:', error);
-      message.error('Failed to change password. Please try again.');
+      // The shared client rejects with `details` = the server's response body, so the
+      // password-policy list arrives as `details.details`.
+      const policy = (error as { details?: { details?: unknown } } | null)?.details?.details;
+      if (Array.isArray(policy) && policy.length > 0) {
+        message.error(`Password requirements not met: ${policy.join('; ')}`, 6);
+      } else {
+        logger.error('Forced password change failed:', error);
+        message.error(apiErrorMessage(error, 'Failed to change password'));
+      }
     } finally {
       setIsSaving(false);
     }

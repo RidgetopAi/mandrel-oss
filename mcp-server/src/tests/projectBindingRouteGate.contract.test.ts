@@ -49,6 +49,7 @@ import {
 } from '../services/projectBinding.js';
 import { validationSchemas } from '../middleware/validation.js';
 import { PROJECT_BINDING_ENV_VAR } from '../config/projectBindingConfig.js';
+import { inCtxScope, principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const BOUND_PROJECT = `rg-amp-exp-1-${STAMP}`;
@@ -141,13 +142,13 @@ describe('ACCEPTANCE 1 — a client configured for `amp-exp-1` STARTS in that pr
   test('a bound client’s very first context_store lands in the bound project, with no switch', async () => {
     const conn = `bind-first-write-${STAMP}`;
     // Pre-condition: this connection has NEVER switched. Left to auto-selection it would
-    // land wherever `initializeSession` picks (the eval's `daily log` failure).
-    expect(await projectHandler.getCurrentProjectId(conn)).toBeNull();
+    // land wherever the retired ambient fallback picks (the eval's `daily log` failure).
+    expect(await projectHandler.getCurrentProjectId()).toBeNull();
 
     const resp = await routeExecutor(
       'context_store',
       { content: `bound first write ${STAMP}`, type: 'completion' },
-      { connectionId: conn, projectBinding: BOUND_PROJECT }
+      { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
     );
     expect(resp.isError).toBeFalsy();
 
@@ -164,14 +165,14 @@ describe('ACCEPTANCE 1 — a client configured for `amp-exp-1` STARTS in that pr
     const conn = `bind-beats-current-${STAMP}`;
     // Put the connection's INTERACTIVE current project on the WRONG project, the way a
     // fresh orb's auto-selection did.
-    await routeExecutor('project_switch', { project: OTHER_PROJECT }, { connectionId: conn });
-    expect(await projectHandler.getCurrentProjectId(conn)).toBe(otherId);
+    await routeExecutor('project_switch', { project: OTHER_PROJECT }, principalCtx(conn));
+    expect(await inCtxScope(principalCtx(conn), () => projectHandler.getCurrentProjectId())).toBe(otherId);
 
     const content = `bound over current ${STAMP}`;
     await routeExecutor(
       'context_store',
       { content, type: 'completion' },
-      { connectionId: conn, projectBinding: BOUND_PROJECT }
+      { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
     );
     const row = await db.query(`SELECT project_id FROM contexts WHERE content = $1`, [content]);
     expect(row.rows[0].project_id).toBe(boundId);
@@ -182,7 +183,7 @@ describe('ACCEPTANCE 1 — a client configured for `amp-exp-1` STARTS in that pr
     process.env[PROJECT_BINDING_ENV_VAR] = BOUND_PROJECT;
     const conn = `bind-env-${STAMP}`;
     const content = `bound via env ${STAMP}`;
-    await routeExecutor('context_store', { content, type: 'completion' }, { connectionId: conn });
+    await routeExecutor('context_store', { content, type: 'completion' }, principalCtx(conn));
     const row = await db.query(`SELECT project_id FROM contexts WHERE content = $1`, [content]);
     expect(row.rows[0].project_id).toBe(boundId);
     ActiveSessionStore.clear(conn);
@@ -213,7 +214,7 @@ describe('ACCEPTANCE 2 — a mismatched explicit project FAILS CLEARLY, naming b
       const resp = await routeExecutor(
         tool,
         { ...minimalArgsFor(tool), [scopeParam!]: otherId },
-        { connectionId: conn, projectBinding: BOUND_PROJECT }
+        { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
       );
 
       expect(resp.isError).toBe(true);
@@ -240,7 +241,7 @@ describe('ACCEPTANCE 2 — a mismatched explicit project FAILS CLEARLY, naming b
     const resp = await routeExecutor(
       'project_switch',
       { project: OTHER_PROJECT },
-      { connectionId: conn, projectBinding: BOUND_PROJECT }
+      { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
     );
     expect(resp.isError).toBe(true);
     expect(textOf(resp)).toContain(PROJECT_BINDING_ERROR_CODES.MISMATCH);
@@ -275,7 +276,7 @@ describe('ACCEPTANCE 3 — the write audit records the project id', () => {
     await routeExecutor(
       'context_store',
       { content: `audited bound ${STAMP}`, type: 'completion' },
-      { connectionId: conn, projectBinding: BOUND_PROJECT }
+      { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
     );
 
     const audits = seen.filter((e) => e.msg.startsWith(PROJECT_AUDIT_PREFIX));
@@ -290,7 +291,7 @@ describe('ACCEPTANCE 3 — the write audit records the project id', () => {
 
   test('an UNBOUND write is audited too — the project id is recorded from the interactive rung', async () => {
     const conn = `audit-unbound-${STAMP}`;
-    await routeExecutor('project_switch', { project: OTHER_PROJECT }, { connectionId: conn });
+    await routeExecutor('project_switch', { project: OTHER_PROJECT }, principalCtx(conn));
 
     const seen: Array<{ msg: string; meta: any }> = [];
     vi.spyOn(logger, 'info').mockImplementation(((msg: string, meta?: any) => {
@@ -300,7 +301,7 @@ describe('ACCEPTANCE 3 — the write audit records the project id', () => {
     await routeExecutor(
       'context_store',
       { content: `audited unbound ${STAMP}`, type: 'completion' },
-      { connectionId: conn }
+      principalCtx(conn)
     );
 
     const audits = seen.filter((e) => e.msg.startsWith(PROJECT_AUDIT_PREFIX));
@@ -316,7 +317,7 @@ describe('ACCEPTANCE 3 — the write audit records the project id', () => {
     vi.spyOn(logger, 'info').mockImplementation(((msg: string) => {
       seen.push(msg);
     }) as any);
-    await routeExecutor('project_current', {}, { connectionId: `audit-passive-${STAMP}` });
+    await routeExecutor('project_current', {}, principalCtx(`audit-passive-${STAMP}`));
     expect(seen.filter((m) => m.startsWith(PROJECT_AUDIT_PREFIX))).toHaveLength(0);
   });
 });
@@ -327,13 +328,13 @@ describe('LEGACY == TODAY — the unbound (human) path is untouched', () => {
     const sw = await routeExecutor(
       'project_switch',
       { project: OTHER_PROJECT },
-      { connectionId: conn }
+      principalCtx(conn)
     );
     expect(sw.isError).toBeFalsy();
     expect(textOf(sw)).toContain(OTHER_PROJECT);
 
     const content = `legacy human write ${STAMP}`;
-    await routeExecutor('context_store', { content, type: 'completion' }, { connectionId: conn });
+    await routeExecutor('context_store', { content, type: 'completion' }, principalCtx(conn));
     const row = await db.query(`SELECT project_id FROM contexts WHERE content = $1`, [content]);
     expect(row.rows[0].project_id).toBe(otherId);
 
@@ -341,10 +342,10 @@ describe('LEGACY == TODAY — the unbound (human) path is untouched', () => {
     const back = await routeExecutor(
       'project_switch',
       { project: BOUND_PROJECT },
-      { connectionId: conn }
+      principalCtx(conn)
     );
     expect(back.isError).toBeFalsy();
-    expect(await projectHandler.getCurrentProjectId(conn)).toBe(boundId);
+    expect(await inCtxScope(principalCtx(conn), () => projectHandler.getCurrentProjectId())).toBe(boundId);
     ActiveSessionStore.clear(conn);
   });
 
@@ -354,7 +355,7 @@ describe('LEGACY == TODAY — the unbound (human) path is untouched', () => {
     const resp = await routeExecutor(
       'context_store',
       { content, type: 'completion', projectId: otherId },
-      { connectionId: conn }
+      principalCtx(conn)
     );
     expect(resp.isError).toBeFalsy();
     const row = await db.query(`SELECT project_id FROM contexts WHERE content = $1`, [content]);
@@ -389,7 +390,11 @@ describe('LEGACY == TODAY — the unbound (human) path is untouched', () => {
 // decision_answer / decision_discuss, each declaring a `projectId` scope param (it scopes
 // the short-id resolution of `decisionId`) — both join the gate's blast radius.
 // 53 -> 48: the five code-scan ops (each declared a `projectId`) removed.
-const SWEPT_SCOPE_TOOL_COUNT = 48;
+// 48 -> 51: attachment_put / attachment_get / attachment_delete each declare a projectId scope param (task attachments through the BlobStore port).
+// 51 -> 52: context_bulk_delete declares a projectId scope param.
+// 52 -> 53: session_git_push declares a projectId scope param.
+// 53 -> 54: branch_pin declares a projectId scope param.
+const SWEPT_SCOPE_TOOL_COUNT = 54;
 
 describe('MATERIALISATION COMPATIBILITY — every tool the gate injects into accepts a canonical UUID', () => {
   /**
@@ -431,6 +436,9 @@ describe('MATERIALISATION COMPATIBILITY — every tool the gate injects into acc
     context_update: { contextId: '00000000-0000-0000-0000-000000000000', content: 'x' },
     context_delete: { contextId: '00000000-0000-0000-0000-000000000000' },
     context_restore: { contextId: '00000000-0000-0000-0000-000000000000' },
+    context_bulk_delete: { contextIds: ['00000000-0000-0000-0000-000000000000'] },
+    session_git_push: { sessionId: '00000000-0000-0000-0000-000000000000', commits: [{ sha: 'x' }] },
+    branch_pin: { spineId: '00000000-0000-0000-0000-000000000000' },
     context_search: { query: 'sweep' },
     context_artifact: { uri: 'https://example.com/a', kind: 'url' },
     task_create: { title: 'sweep' },
@@ -442,6 +450,9 @@ describe('MATERIALISATION COMPATIBILITY — every tool the gate injects into acc
     task_claim: { taskId: '00000000-0000-0000-0000-000000000000' },
     task_renew: { taskId: '00000000-0000-0000-0000-000000000000' },
     task_release: { taskId: '00000000-0000-0000-0000-000000000000' },
+    attachment_get: { attachmentId: '00000000-0000-0000-0000-000000000000' },
+    attachment_delete: { attachmentId: '00000000-0000-0000-0000-000000000000' },
+    attachment_put: { taskId: '00000000-0000-0000-0000-000000000000', filename: 'a.txt', mime: 'text/plain', bytes: 'aGk=' },
     task_bulk_update: { taskIds: ['00000000-0000-0000-0000-000000000000'], status: 'todo' },
     decision_record: {
       title: 'sweep', description: 'd', rationale: 'r',
@@ -495,10 +506,7 @@ describe('MATERIALISATION COMPATIBILITY — every tool the gate injects into acc
       const conn = `sweep-${tool}-${STAMP}`;
 
       // BOUND: no explicit project — the gate injects the canonical UUID.
-      const boundResp = await routeExecutor(tool, { ...base }, {
-        connectionId: conn,
-        projectBinding: BOUND_PROJECT,
-      });
+      const boundResp = await routeExecutor(tool, { ...base }, { ...principalCtx(conn), projectBinding: BOUND_PROJECT });
       ActiveSessionStore.clear(conn);
 
       if (!boundResp.isError) {
@@ -511,7 +519,7 @@ describe('MATERIALISATION COMPATIBILITY — every tool the gate injects into acc
       const nameResp = await routeExecutor(
         tool,
         { ...base, [scopeParam]: BOUND_PROJECT },
-        { connectionId: nameConn }
+        principalCtx(nameConn)
       );
       ActiveSessionStore.clear(nameConn);
 
@@ -618,7 +626,7 @@ describe('SCOPE OVERRIDE — an all-projects flag NARROWS to the binding, and is
     await routeExecutor(
       'context_store',
       { content: `narrow audit ${STAMP}`, type: 'completion' },
-      { connectionId: conn, projectBinding: BOUND_PROJECT }
+      { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
     );
     const audits = seen.filter((e) => e.msg.startsWith(PROJECT_AUDIT_PREFIX));
     expect(audits).toHaveLength(1);
@@ -687,7 +695,7 @@ describe('SCOPE OVERRIDE — an all-projects flag NARROWS to the binding, and is
       const resp = await routeExecutor(
         WRITE_TOOL,
         { content: `narrowed write ${STAMP}`, type: 'completion', allProjects: true },
-        { connectionId: conn, projectBinding: BOUND_PROJECT }
+        { ...principalCtx(conn), projectBinding: BOUND_PROJECT }
       );
       // The write still SUCCEEDS and still lands in the bound project — the binding narrows,
       // it does not refuse. Asserting this keeps the guard honest about what it is guarding:

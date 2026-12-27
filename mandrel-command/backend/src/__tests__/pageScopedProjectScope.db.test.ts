@@ -125,7 +125,7 @@ describeDb('per-page project scope — the request names the PAGE\'s project', (
     }
     await pool.query('DELETE FROM auth_tokens WHERE user_id = $1', [U_ADMIN]);
     await pool.query('DELETE FROM projects WHERE id = ANY($1::uuid[])', [[P_DEFAULT, P_PAGE]]);
-    await pool.query('DELETE FROM admin_users WHERE id = $1', [U_ADMIN]);
+    await pool.query('DELETE FROM principals WHERE id = $1', [U_ADMIN]);
   };
 
   beforeAll(async () => {
@@ -161,13 +161,13 @@ describeDb('per-page project scope — the request names the PAGE\'s project', (
     }
 
     await pool.query(
-      `INSERT INTO admin_users (id, username, email, password_hash, role, is_active)
+      `INSERT INTO principals (id, username, email, password_hash, role, is_active)
        VALUES ($1,'pagescopeadmin','pagescopeadmin@x.test',$2,'admin',true)`,
       [U_ADMIN, '$2b$04$notarealhashnotarealhashno']
     );
     // ADMIN ON PURPOSE — see the header. As a non-admin, "unscoped" would silently mean
     // "your granted projects", masking exactly the failure being probed. An admin has
-    // ZERO rows in user_project_access; the bypass is by role.
+    // ZERO rows in project_members; the bypass is by role.
     const { tokenId } = await AuthService.createSession(U_ADMIN);
     adminToken = AuthService.generateJWT(
       { id: U_ADMIN, username: 'pagescopeadmin', email: 'a@x.test', role: 'admin' } as never,

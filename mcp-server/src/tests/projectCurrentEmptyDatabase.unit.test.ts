@@ -7,7 +7,6 @@ import { describe, it, expect, vi } from 'vitest';
 vi.mock('../handlers/project.js', () => ({
   projectHandler: {
     getCurrentProject: vi.fn(async () => null),
-    initializeSession: vi.fn(async () => null),
   },
 }));
 

@@ -3,7 +3,8 @@
  * (stacked on a phone): "Because of" (its DECLARED causes, each decision cause carrying the
  * records it spawned, then the branch it is part of), the record itself, and "Same series"
  * (suggested, never causal). "Just before, on this branch" is read by TIME and labelled so.
- * Every cause, spawned record and series entry opens Why for that record; the branch link
+ * Every cause, spawned record and series entry opens Why for that record; the record's own card
+ * opens the record on its Context / Decision / Task page (/r/<id>); the branch link
  * opens Story. Colour is token-only: a kind's token name comes from config / graphEdges and
  * is handed to CSS as a custom property.
  */
@@ -14,6 +15,7 @@ import type { WhyNode, WhyResult } from '../../api/domains/treewalker';
 import { WHY_CONFIG, edgeLabel, kindDotVar, trustDotVar, trustLabel } from './config';
 import { storyTo, whyTo } from './links';
 import { id8 } from './parts';
+import { buildNavHref } from '../../utils/navIdLinkify';
 import styles from './Why.module.css';
 
 export interface WhyViewProps {
@@ -121,10 +123,16 @@ const Self: React.FC<{ why: WhyResult }> = ({ why }) => {
         <div className={styles.cardMeta}>
           <span className={styles.dot} aria-hidden="true" />
           <span className={styles.nodeKind}>{kindName(record)}</span>
-          <span className={styles.nodeId}>{id8(record.id)}</span>
+          <Link className={cx(styles.nodeId, styles.recordLink)} to={buildNavHref(record.id)} aria-hidden="true" tabIndex={-1}>
+            {id8(record.id)}
+          </Link>
           <Trust trust={record.trust} />
         </div>
-        <div className={styles.cardTitle}>{record.title}</div>
+        <div className={styles.cardTitle}>
+          <Link className={styles.recordLink} to={buildNavHref(record.id)} data-testid="tw-why-open-record">
+            {record.title}
+          </Link>
+        </div>
         <time className={styles.cardTime} dateTime={record.createdAt}>
           {when(record.createdAt)}
         </time>
@@ -172,6 +180,39 @@ const Series: React.FC<{ why: WhyResult }> = ({ why }) => (
   </section>
 );
 
+/** One step control: a link to Why for the neighbour, or an aria-disabled span (no href) at the branch end. */
+const WalkStep: React.FC<{ target: WhyNode | null; label: string; testId: string }> = ({ target, label, testId }) => {
+  const [params] = useSearchParams();
+  if (!target) {
+    return (
+      <span className={cx(styles.walkStep, styles.walkDisabled)} role="link" aria-disabled="true" data-testid={testId}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <Link className={styles.walkStep} to={whyTo(params, target.id)} title={target.title} data-testid={testId}>
+      {label}
+    </Link>
+  );
+};
+
+const WalkBar: React.FC<{ why: WhyResult }> = ({ why }) => {
+  const { walk, branch } = why;
+  if (!walk) return null;
+  const c = WHY_CONFIG.walk;
+  return (
+    <nav className={styles.walkBar} aria-label={c.label} data-testid="tw-why-walk">
+      <WalkStep target={walk.prev} label={c.back} testId="tw-why-walk-back" />
+      <span className={styles.walkPos} data-testid="tw-why-walk-pos">
+        {walk.position} {c.of} {walk.total}
+        {branch ? ` ${c.on} ${branch.title}` : ''}
+      </span>
+      <WalkStep target={walk.next} label={c.forward} testId="tw-why-walk-forward" />
+    </nav>
+  );
+};
+
 export const WhyView: React.FC<WhyViewProps> = ({ recordId, why, unavailable, isLoading, isError }) => {
   if (unavailable) {
     return <div className={styles.status} data-testid="tw-why">The why read is not available yet.</div>;
@@ -186,10 +227,13 @@ export const WhyView: React.FC<WhyViewProps> = ({ recordId, why, unavailable, is
     return <div className={styles.status} data-testid="tw-why">Loading why…</div>;
   }
   return (
-    <div className={styles.why} data-testid="tw-why">
-      <Because why={why} />
-      <Self why={why} />
-      <Series why={why} />
+    <div className={styles.whyPage} data-testid="tw-why">
+      <WalkBar why={why} />
+      <div className={styles.why}>
+        <Because why={why} />
+        <Self why={why} />
+        <Series why={why} />
+      </div>
     </div>
   );
 };

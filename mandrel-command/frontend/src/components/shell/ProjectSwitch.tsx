@@ -36,9 +36,10 @@ export const ProjectSwitch: React.FC = () => {
     loading,
     projectsUnavailable,
     currentProject,
+    selectedProjectId,
     setSelectedProjectId,
   } = useProjectContext();
-  const { defaultProjectId } = useSettings();
+  const { defaultProjectId, defaultProjectState } = useSettings();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const projects = React.useMemo(
@@ -51,6 +52,20 @@ export const ProjectSwitch: React.FC = () => {
   const value = currentProject?.id;
 
   const isDefault = !!defaultProjectId && value === defaultProjectId;
+
+  // D2: the default could not be read and nothing cached covers it, so the pages are on
+  // the most-recently-active project by FALLBACK. Say so — once, inline, non-blocking —
+  // unless the user (switch pick) or a deep link has chosen. `undefined` state (partial
+  // useSettings mocks) is not-unreadable.
+  const urlPick = searchParams.get(PROJECT_URL_PARAM);
+  const explicitPick = !!selectedProjectId && selectedProjectId === currentProject?.id;
+  const urlPicked = !!urlPick && urlPick === currentProject?.id;
+  const showDefaultUnreadable =
+    defaultProjectState === 'unreadable' &&
+    !projectsUnavailable &&
+    !!currentProject &&
+    !explicitPick &&
+    !urlPicked;
 
   const onChange = React.useCallback(
     (next: string) => {
@@ -87,6 +102,15 @@ export const ProjectSwitch: React.FC = () => {
           data-testid="project-switch-default-marker"
         >
           default
+        </span>
+      )}
+      {showDefaultUnreadable && (
+        <span
+          className={styles.projectSwitchNotice}
+          role="status"
+          data-testid="project-switch-default-unreadable"
+        >
+          {`Couldn't load your default project; showing ${currentProject.name}`}
         </span>
       )}
     </div>

@@ -4,40 +4,36 @@
  * allowlist are read from here everywhere they're needed (multer's own limit,
  * the mime-sniff check, the 413/415 error bodies, and migration 102's CHECK
  * constraint comment) rather than re-typed at each call site.
+ * The wire values (cap, kinds, default kind, mime allowlist, filename cap) are declared once
+ * in @mandrel/contracts; the names below bind to them.
  */
+import {
+  ATTACHMENT_MAX_BYTES,
+  ATTACHMENT_KINDS as CONTRACTS_ATTACHMENT_KINDS,
+  ATTACHMENT_DEFAULT_KIND,
+  ATTACHMENT_ALLOWED_MIMES,
+  ATTACHMENT_FILENAME_MAX_CHARS,
+  type AttachmentKind as ContractsAttachmentKind,
+  type AttachmentMime,
+} from '@mandrel/contracts';
 
 /** Max bytes a single attachment may hold. Matches migration 102's `byte_size` CHECK. */
-export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MiB = 5242880
+export const MAX_ATTACHMENT_BYTES = ATTACHMENT_MAX_BYTES; // 5 MiB = 5242880
 
 /** The two producers named in a phone-filed bug report, and a
  *  later reviewer/critic's evidence. */
-export const ATTACHMENT_KINDS = ['before', 'evidence'] as const;
-export type AttachmentKind = (typeof ATTACHMENT_KINDS)[number];
-export const DEFAULT_ATTACHMENT_KIND: AttachmentKind = 'before';
+export const ATTACHMENT_KINDS = CONTRACTS_ATTACHMENT_KINDS;
+export type AttachmentKind = ContractsAttachmentKind;
+export const DEFAULT_ATTACHMENT_KIND: AttachmentKind = ATTACHMENT_DEFAULT_KIND;
 
 /**
  * MIME allowlist. Images are verified by magic-byte sniff (see
- * `services/taskAttachment.ts#sniffImageMime`); `text/plain` and `application/json`
+ * the mcp-server attachment ops, which own the sniff); `text/plain` and `application/json`
  * have no reliable magic-byte signature so they are accepted on the client-declared
  * type alone — same trust level the rest of this API already gives request bodies.
  */
-export const ALLOWED_ATTACHMENT_MIMES = [
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-  'text/plain',
-  'application/json',
-] as const;
-export type AllowedAttachmentMime = (typeof ALLOWED_ATTACHMENT_MIMES)[number];
-
-/** MIME types whose bytes are sniffed rather than trusted from the client header. */
-export const SNIFFABLE_IMAGE_MIMES: readonly AllowedAttachmentMime[] = [
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-];
+export const ALLOWED_ATTACHMENT_MIMES = ATTACHMENT_ALLOWED_MIMES;
+export type AllowedAttachmentMime = AttachmentMime;
 
 /**
  * Max task ids the bulk read (`GET /attachments?taskIds=...`) accepts in one call —
@@ -52,11 +48,4 @@ export const MAX_BULK_ATTACHMENT_IDS = 100;
  * code point too; a longer name is truncated with its extension preserved rather than
  * surfacing pg's "value too long" as a 500.
  */
-export const MAX_ATTACHMENT_FILENAME_CHARS = 255;
-
-/** Longest suffix (`.ext`, dot included) the truncation treats as an extension worth
- *  preserving. A 100-character "extension" is not one — it is just more name. */
-export const MAX_ATTACHMENT_FILENAME_EXT_CHARS = 16;
-
-/** What an upload whose name sanitizes to nothing is stored as. */
-export const DEFAULT_ATTACHMENT_FILENAME = 'attachment';
+export const MAX_ATTACHMENT_FILENAME_CHARS = ATTACHMENT_FILENAME_MAX_CHARS;

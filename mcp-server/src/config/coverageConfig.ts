@@ -29,6 +29,7 @@
  * like currentStateConfig.envInt / envUnitFloat.
  */
 
+import type { DecisionStatus } from '@mandrel/contracts';
 import { EDGE_TYPES } from './edgeTypes.js';
 import { TRUST_BANDS, type TrustBand } from './trustConfig.js';
 
@@ -96,7 +97,13 @@ export const COVERAGE_GROUNDING_EDGE_TYPES: readonly string[] = [
  * a real relationship, so counting it as grounding would let the weakest possible signal
  * manufacture the coverage this module exists to measure.
  */
-export const COVERAGE_WEAK_EDGE_TYPES: readonly string[] = ['related_to'];
+export const COVERAGE_WEAK_EDGE_TYPES: readonly string[] = [
+  'related_to',
+  // The worked-here activity trace: "a caller on branch B meaningfully updated
+  // this record". Real, declared, but activity — not grounding. Counting it as grounding would
+  // let triage-touching a record manufacture the coverage this module measures.
+  'worked_on',
+];
 
 /**
  * SUPERSESSION edge types: lifecycle, not grounding. A record is not "connected to its
@@ -190,7 +197,7 @@ assertEdgeTypePartitionTotal();
  * A retired status with no supersession signal is a dead end, and that is what
  * `undeclared-supersession` reports.
  */
-export const COVERAGE_RETIRED_DECISION_STATUSES: readonly string[] = ['superseded', 'deprecated'];
+export const COVERAGE_RETIRED_DECISION_STATUSES: readonly DecisionStatus[] = ['superseded', 'deprecated'];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // THE KNOBS

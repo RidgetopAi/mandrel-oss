@@ -24,7 +24,7 @@ import { describe, test, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { DEPLOYMENT_VOCABULARY } from '../config/deploymentVocabularyConfig.js';
 import { db } from '../config/database.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import {
   AGENT_ACTORS_ENV,
   AGENT_FOLD_IN_EXEMPT_TAG,

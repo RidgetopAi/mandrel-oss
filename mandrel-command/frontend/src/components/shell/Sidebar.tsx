@@ -13,6 +13,7 @@ import { cx } from '../ui/cx';
 import { LogoMark } from './icons';
 import { NAV_GROUPS, NAV_UTILITY, type NavItem } from './navConfig';
 import { useOpenDecisionCount } from '../../pages/decisionInbox/hooks';
+import { useUnreadReportCount } from '../../pages/reports/hooks';
 import styles from './Sidebar.module.css';
 
 export interface SidebarProps {
@@ -55,6 +56,17 @@ const NavItemLink: React.FC<{ item: NavItem; onNavigate?: () => void; badge?: Re
  * (an earlier task DONE WHEN 5). Renders NOTHING at zero (and while loading/erroring): an
  * empty inbox and "could not measure" must not both render as a visible zero pill.
  */
+/** The Reports nav badge — total unread reports; renders NOTHING at zero or while unresolved. */
+export const ReportsBadge: React.FC = () => {
+  const { data: count } = useUnreadReportCount();
+  if (!count) return null;
+  return (
+    <span className={styles.navBadge} data-testid="reports-badge">
+      {count}
+    </span>
+  );
+};
+
 const DecisionInboxBadge: React.FC = () => {
   const { data: count } = useOpenDecisionCount();
   if (!count) return null;
@@ -94,7 +106,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             key={item.id}
             item={item}
             onNavigate={onNavigate}
-            badge={item.id === 'decision-inbox' ? <DecisionInboxBadge /> : undefined}
+            badge={
+              item.id === 'decision-inbox' ? (
+                <DecisionInboxBadge />
+              ) : item.id === 'reports' ? (
+                <ReportsBadge />
+              ) : undefined
+            }
           />
         ))}
       </React.Fragment>

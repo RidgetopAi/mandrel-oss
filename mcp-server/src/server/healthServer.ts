@@ -4,22 +4,29 @@
  */
 
 import * as http from 'http';
+import { correlationIdMiddleware } from '../middleware/correlationId.js';
+import { corsMiddleware } from '../middleware/cors.js';
 import express from 'express';
 import { logger } from '../utils/logger.js';
 import { embeddingService } from '../services/embedding.js';
 import { MANDREL_VERSION } from '../version.js';
 import { portManager } from '../utils/portManager.js';
-import { dbPool, poolHealthCheck } from '../services/databasePool.js';
+import { poolHealthCheck, poolStats } from '../infra/db/poolHealth.js';
 import { AIDIS_TOOL_DEFINITIONS } from '../config/toolDefinitions.js';
-import { ProjectController } from '../api/controllers/projectController.js';
 import createSessionRouter from '../api/v2/sessionRoutes.js';
 import { createDecisionsRestRouter } from '../api/decisionsRestRoutes.js';
 import { AI_MODELS } from '../config/aiModels.js';
+import { GUIDANCE_PATH, buildGuidanceBlock, renderGuidanceText } from '../services/guidanceBlock.js';
 import { readProvenanceMeter } from '../services/provenanceMeter.js';
 import { deriveActor } from '../config/actorRegistry.js';
 import { PROJECT_BINDING_HEADER } from '../config/projectBindingConfig.js';
 import { LOOP_ID_HEADER } from '../config/positionKeyConfig.js';
-import { bearerAuth, dualBearerAuth, bridgeAuth } from '../middleware/bearerAuth.js';
+import { declaredConnectionIdOf } from '../config/sessionConfig.js';
+import { buildTransportCall } from '../identity/buildTransportCall.js';
+import { credentialKindOf, flatTransportFacts } from '../identity/transportFacts.js';
+import { bearerAuth, dualBearerAuth, bridgeAuth, tokenPrincipalOf } from '../middleware/bearerAuth.js';
+import { callerTokenRoleOf } from '../middleware/readOnlyTokenScope.js';
+import { refuseUnbuiltCall, type TransportRouteContext } from '../routes/execute.js';
 import { defaultApiTokenVerifier } from '../services/apiTokenAuth.js';
 import { mountOAuthRoutes } from './oauthRoutes.js';
 import { mountDashboardAuthDisabled } from './dashboardAuthRoutes.js';
@@ -32,7 +39,6 @@ import { mcpJsonBody } from './mcpBodyParser.js';
 import {
   MCP_FLAT_MAX_REQUEST_BODY_BYTES,
   MCP_MAX_REQUEST_BODY_BYTES,
-  MCP_REST_MAX_REQUEST_BODY_BYTES,
 } from '../config/mcpRequestLimitsConfig.js';
 
 /**
@@ -46,29 +52,7 @@ const ACTOR_ID_HEADER = 'x-actor-id';
  * HTTP Health Check Server
  * Provides health endpoints and MCP tool HTTP bridge
  */
-export interface McpExecutorContext {
-  connectionId?: string;
-  /**
-   * TRANSPORT IDENTITY MARKER — REQUIRED on this surface. `false` = this
-   * request presented NO `X-Connection-ID` and the shared literal below was substituted for
-   * it. See routes/index.ts TransportRouteContext for why a transport does not get to leave
-   * this undefined.
-   */
-  identified: boolean;
-  /** Sessions Foundation Phase 1: the actor to attribute a lazily-created session to.
-   *  Derived at the edge by `deriveActor` from the VERIFIED OAuth `sub` and/or the
-   *  client-DECLARED X-Actor-ID header. The combining rule is flag-gated —
-   *  override by default, scoped composite when enabled — so read deriveActor, not this line. */
-  actor?: string;
-  /** PROJECT BINDING: the raw client-declared X-Mandrel-Project scope for
-   *  this call, if any. Undefined = no declared header (MANDREL_PROJECT_ID is then consulted
-   *  by config/projectBindingConfig.ts; with neither set there is no binding at all). */
-  projectBinding?: string;
-  /** THE AGENT LOOP: the raw client-declared X-Loop-ID for this call, if
-   *  any. Undefined = the caller declared none, and position keying falls back to the
-   *  connection identity scoped by actor (config/positionKeyConfig.ts). */
-  loopId?: string;
-}
+export type McpExecutorContext = TransportRouteContext;
 
 export class HealthServer {
   private server: http.Server | null = null;
@@ -77,7 +61,6 @@ export class HealthServer {
   private dbHealthy: boolean = false;
   private circuitBreakerState: string = 'closed';
   private mcpToolExecutor?: (toolName: string, args: any, context?: McpExecutorContext) => Promise<any>;
-  private projectController: ProjectController;
   private remoteMcp?: RemoteMcpTransport;
 
   constructor(
@@ -87,7 +70,6 @@ export class HealthServer {
     this.app = express();
     this.mcpToolExecutor = mcpToolExecutor;
     this.remoteMcp = remoteMcp;
-    this.projectController = new ProjectController();
     this.setupMiddleware();
     this.setupRoutes();
   }
@@ -100,22 +82,10 @@ export class HealthServer {
     // Default to localhost:3000 for security, allow override via env
     const allowedOrigins = process.env.CORS_ORIGIN?.split(',') || ['http://localhost:3000'];
     
-    this.app.use((req, res, next) => {
-      const origin = req.headers.origin;
-      if (origin && allowedOrigins.includes(origin)) {
-        res.setHeader('Access-Control-Allow-Origin', origin);
-      }
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Version, X-Request-ID, X-Correlation-ID');
+    // Per-request correlation id: FIRST, before CORS/auth/parsers.
+    this.app.use(correlationIdMiddleware);
 
-      // Handle OPTIONS preflight requests immediately
-      if (req.method === 'OPTIONS') {
-        res.status(200).end();
-        return;
-      }
-
-      next();
-    });
+    this.app.use(corsMiddleware(allowedOrigins));
 
     // OAuth authorization-server surface (better-auth) — MOUNTED BEFORE express.json().
     // The better-auth handler reads the raw request body itself; applying express.json()
@@ -193,6 +163,30 @@ export class HealthServer {
       res.status(200).json({ success: true, data: { models: AI_MODELS } });
     });
 
+    // Registry-generated orientation + capture-policy guidance (D5 part 1).
+    // UNAUTHENTICATED by ruling (the coordinator 2026-11-07): it holds no project data, only op
+    // names/descriptions already public on the tool list. ETag = block.version.
+    this.app.get(GUIDANCE_PATH, (req, res) => {
+      try {
+        const block = buildGuidanceBlock();
+        res.set('ETag', block.version);
+        res.set('Cache-Control', 'public, max-age=0, must-revalidate');
+        const inm = String(req.headers['if-none-match'] ?? '').replace(/"/g, '');
+        if (inm && inm === block.version) {
+          res.status(304).end();
+          return;
+        }
+        if (req.query.format === 'text') {
+          res.type('text/markdown').send(renderGuidanceText(block));
+          return;
+        }
+        res.json(block);
+      } catch (error) {
+        logger.error('guidance block build failed', error as Error);
+        res.status(500).json({ error: 'guidance block unavailable' });
+      }
+    });
+
     // EDGE PROVENANCE METER: declared vs guessed edge
     // minting per week × project × source — the read surface of the instrument the
     // 2026-07-28 dead-mechanism incident lacked. bearerAuth: this reads cross-project
@@ -263,25 +257,6 @@ export class HealthServer {
     // V2 MCP API (handle all v2/mcp paths as middleware)
     this.app.use('/v2/mcp', this.handleV2McpExpress.bind(this));
 
-    // Project API.
-    //
-    // SECURITY (sibling sweep of an earlier change / trust boundary):
-    // POST /api/v2/projects/:id/set-primary MUTATES prod state — it flips which project is
-    // primary for every new session — and was reachable UNAUTHENTICATED directly on
-    // :8080, so an anonymous caller could change that state. Gate it with the SAME
-    // mount-level static Bearer guard the /api/v2/sessions family uses (714af00): the sole
-    // legitimate caller is the Command backend (:5000, authenticates the USER via JWT), which
-    // already presents MCP_AUTH_TOKEN as the INTERNAL SERVICE TOKEN on this proxied call
-    // (McpService.callMcpEndpoint → authHeader()). UNCONDITIONAL + FAIL-CLOSED (not behind the
-    // dark bridge flag): no/blank/wrong token → 401; MCP_AUTH_TOKEN unset → 503 (never open).
-    // One guard at the mount = the mutation is authed by construction.
-    this.app.post(
-      '/api/v2/projects/:id/set-primary',
-      bearerAuth(),
-      express.json({ limit: MCP_REST_MAX_REQUEST_BODY_BYTES }),
-      this.handleProjectSetPrimaryExpress.bind(this),
-    );
-
     // 404 handler
     this.app.use((req, res) => {
       res.status(404).json({ error: 'Not found', path: req.path });
@@ -317,8 +292,6 @@ export class HealthServer {
         try {
           const actualPort = (this.server!.address() as any)?.port || this.port;
 
-          // Register the service with its actual port
-          await portManager.registerService('aidis-mcp', actualPort, '/healthz');
           await portManager.logPortConfiguration('aidis-mcp', actualPort);
 
           logger.info(`✅ Health endpoints available:`);
@@ -340,10 +313,8 @@ export class HealthServer {
     if (this.server) {
       logger.info('🏥 Closing health check server...');
       await new Promise<void>((resolve) => {
-        this.server!.close(async () => {
-          // Unregister the service from port registry
-          await portManager.unregisterService('aidis-mcp');
-          logger.info('✅ Health check server closed and unregistered');
+        this.server!.close(() => {
+          logger.info('✅ Health check server closed');
           resolve();
         });
       });
@@ -372,7 +343,7 @@ export class HealthServer {
 
   private async handleReadinessCheckExpress(_req: express.Request, res: express.Response): Promise<void> {
     const poolHealth = await poolHealthCheck();
-    const poolStats = dbPool.getStats();
+    const stats = poolHealth.details;
 
     const isReady = this.dbHealthy &&
                    this.circuitBreakerState !== 'open' &&
@@ -384,10 +355,10 @@ export class HealthServer {
       circuit_breaker: this.circuitBreakerState,
       pool: {
         healthy: poolHealth.healthy,
-        total_connections: poolStats.totalCount,
-        active_connections: poolStats.activeQueries,
-        pool_utilization: `${poolStats.poolUtilization.toFixed(1)}%`,
-        health_status: poolStats.healthStatus
+        total_connections: stats.totalCount,
+        active_connections: stats.activeQueries,
+        pool_utilization: `${stats.poolUtilization.toFixed(1)}%`,
+        health_status: stats.healthStatus
       },
       timestamp: new Date().toISOString()
     };
@@ -416,15 +387,15 @@ export class HealthServer {
   }
 
   private async handleDatabaseHealthCheckExpress(_req: express.Request, res: express.Response): Promise<void> {
-    const poolStats = dbPool.getStats();
+    const stats = poolStats();
     const dbHealth = {
       status: this.dbHealthy ? 'healthy' : 'unhealthy',
       connected: this.dbHealthy,
       pool: {
-        total: poolStats.totalCount,
-        active: poolStats.activeQueries,
-        idle: poolStats.idleCount,
-        utilization: `${poolStats.poolUtilization.toFixed(1)}%`
+        total: stats.totalCount,
+        active: stats.activeQueries,
+        idle: stats.idleCount,
+        utilization: `${stats.poolUtilization.toFixed(1)}%`
       },
       timestamp: new Date().toISOString()
     };
@@ -563,33 +534,20 @@ export class HealthServer {
       // throw lands in the catch below as McpError -32602 → 400.
       assertToolInputWithinLimit(toolName, args);
 
-      // THE COLLAPSE. `|| 'http-default'` merges every caller that presents
-      // no identity onto ONE shared, sticky, last-writer-wins project slot. It is LEFT IN
-      // PLACE deliberately — deleting it re-keys reads, and 5 of 7 tenants have no primary
-      // project, so their auto-select would fall to a non-deterministic `projects[0]`
-      // (guard G3; the real removal is an earlier task). What was missing is that the collapse
-      // DESTROYED the distinction it collapses: downstream, "absent" and "explicitly named
-      // http-default" are the same string, and substituting `undefined` instead only moves
-      // the problem to the SECOND shared literal ('default-session', 16 sites). So the fact
-      // is carried forward explicitly, next to the value that erases it.
-      const declaredConnectionId = req.header('X-Connection-ID');
-      const identified = declaredConnectionId !== undefined && declaredConnectionId.trim() !== '';
-      const connectionId = declaredConnectionId || 'http-default';
+      // A header-less caller keeps connectionId undefined end to end: it is keyed by its own
+      // principal and actor downstream, never by a string shared with other callers.
+      const rawConnectionId = req.header('X-Connection-ID');
+      const declaredConnectionId = declaredConnectionIdOf(rawConnectionId);
+      const identified = declaredConnectionId !== undefined;
+      const connectionId = rawConnectionId || undefined;
       if (!identified) {
-        logger.debug('MCP tool request without X-Connection-ID header, using shared session state');
+        logger.debug('MCP tool request without X-Connection-ID header; keyed by principal');
       }
 
-      // Sessions Foundation Phase 1: derive the ACTOR to attribute a lazily-created session
-      // to (attribution, not authz). This surface is guarded by bridgeAuth() (see route wiring
-      // above): when OAuth is ENABLED and the caller presents a valid OAuth JWT, bridgeAuth
-      // populates req.oauthSubject and req.oauthSubject.sub IS the authenticated principal
-      //. X-Actor-ID is the DECLARED handle for static-bearer
-      // on-box callers (the tick runtime, the Claude Code bridge) that have no authenticated
-      // principal. deriveActor unifies both under ONE flag-gated rule: default
-      // OFF = a verified sub OVERRIDES the declared header; ON = the sub SCOPES it into a
-      // server-assembled composite. ADDITIVE either way: a static-bearer caller has no
-      // oauthSubject → sub is undefined → falls through to X-Actor-ID → `anonymous` if unset,
-      // exactly as before.
+      // Sessions Foundation Phase 1: the ACTOR to attribute a lazily-created session to
+      // (attribution, not authz). One flag-gated rule, owned by deriveActor:
+      // a verified OAuth/API-token `sub` and the declared X-Actor-ID header go in, the actor
+      // comes out; a header-less static caller falls to `anonymous`. See actorFor.
       const actor = this.actorFor(req);
 
       // PROJECT BINDING: the client-declared project scope for this call.
@@ -602,8 +560,9 @@ export class HealthServer {
       // share both a connection id and an actor can declare that they are different loops.
       // Raw pass-through — the whole keying ladder lives in config/positionKeyConfig.ts.
       const loopId = req.header(LOOP_ID_HEADER);
-
-      const result = await this.mcpToolExecutor(toolName, args, { connectionId, identified, actor, projectBinding, loopId });
+      // W3.2 punch 8 (shadow): the CallContext, built fail-safe; carried, never read.
+      const call = await buildTransportCall('flat', () => flatTransportFacts(req, actor), credentialKindOf(req), { toolName, args, identified });
+      const result = call === undefined ? refuseUnbuiltCall(toolName) : await this.mcpToolExecutor(toolName, args, { connectionId, identified, declaredConnectionId, actor, projectBinding, loopId, tokenRole: callerTokenRoleOf(req), tokenPrincipal: tokenPrincipalOf(req), call });
       // THE ENVELOPE MUST AGREE WITH THE RESULT IT WRAPS.
       //
       // WAS: an unconditional `success: true`. Every error raised INSIDE routeExecutorInner is
@@ -713,36 +672,6 @@ export class HealthServer {
         success: false,
         error: 'V2 API endpoint not found',
         version: '2.0.0'
-      });
-    }
-  }
-
-  private async handleProjectSetPrimaryExpress(req: express.Request, res: express.Response): Promise<void> {
-    try {
-      const mockReq = {
-        params: { id: req.params.id },
-        body: req.body
-      } as any;
-
-      let responseData: any = null;
-      let statusCode = 200;
-
-      const mockRes = {
-        status: (code: number) => {
-          statusCode = code;
-          return mockRes;
-        },
-        json: (data: any) => {
-          responseData = data;
-        }
-      } as any;
-
-      await this.projectController.setPrimary(mockReq, mockRes);
-      res.status(statusCode).json(responseData);
-    } catch (error: any) {
-      res.status(500).json({
-        success: false,
-        error: error.message || 'Internal server error'
       });
     }
   }

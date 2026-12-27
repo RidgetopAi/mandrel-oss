@@ -38,7 +38,7 @@ vi.mock('../services/embedding.js', () => ({
 }));
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import {
   extractDueHint,
   findTagSpellingCollisions,
@@ -76,7 +76,7 @@ async function viaTool(tool: string, args: any): Promise<any> {
  *
  * ⚠️ THE ARG IS `project`, NOT `projectId` (routes/project.routes.ts:614). An earlier cut of
  * this helper passed `projectId`, which project_briefing does not read — so it silently fell
- * through to `getCurrentProject(sessionId)` and these tests rendered whatever project the
+ * through to `getCurrentProject()` and these tests rendered whatever project the
  * connection's ambient slot happened to hold. It PASSED once and then failed as the slot
  * moved, which is the tell: a test whose subject is chosen by ambient state is not asserting
  * about the project it names.

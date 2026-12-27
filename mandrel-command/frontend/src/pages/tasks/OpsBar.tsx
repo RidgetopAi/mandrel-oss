@@ -8,7 +8,7 @@
  *    each as its assignee actor chip → the task title. This is REAL (status + assigned_to
  *    columns).
  *
- * DATA-GAP POLICY: the mock's richer "→ builder-<id>" / branch substate
+ * DATA-GAP POLICY: the mock's richer "→ <agent actor>" / branch substate
  * is NOT in the Command DB, so it is NOT fabricated here — we show only the real assignee
  * and the real in-progress state. When nothing is in progress, an honest empty line.
  */

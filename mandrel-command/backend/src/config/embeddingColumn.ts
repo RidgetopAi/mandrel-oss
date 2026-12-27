@@ -1,3 +1,6 @@
+import { EMBEDDER_DEFAULTS, EMBEDDER_GEOMETRY, EMBEDDER_KEYS, isEmbedderKey } from '@mandrel/contracts';
+import type { EmbedderKey } from '@mandrel/contracts';
+
 /**
  * ACTIVE EMBEDDING COLUMN — the ONE name every backend vector-SQL site must use.
  *
@@ -10,14 +13,11 @@
  *   them — so every hardcoded ref silently points at the stale/empty column. That
  *   is N drifting copies of one decision. This centralizes it into ONE helper.
  *
- * SOURCE PATTERN (mirrored deliberately, like searchPredicates mirrors idResolver):
- *   The Mandrel core owns the authoritative registry at
- *   mcp-server/src/config/embeddingConfig.ts (embedders()[key].column, selected by
- *   MANDREL_EMBEDDER). That module can't be imported across the workspace/tsconfig
- *   boundary (different rootDir, core-only deps), so we MIRROR the same 2-entry
- *   key→column map here, keyed off the SAME `MANDREL_EMBEDDER` env the core reads.
- *   If the core's column names/keys change, update THIS map to match (pinned by
- *   embeddingColumn.contract.test.ts so the two can't drift silently).
+ * SOURCE: the geometry (keys, each key's default column, each key's dimensions) is declared
+ *   ONCE in @mandrel/contracts (EMBEDDER_GEOMETRY) and read by both the Mandrel core
+ *   (mcp-server/src/config/embeddingConfig.ts) and this file. Only the env overrides of the
+ *   column names (MANDREL_MINILM_COLUMN / MANDREL_GEMMA_COLUMN) and the active key
+ *   (MANDREL_EMBEDDER) are read here.
  *
  * SECURITY: the returned value is a TRUSTED identifier sourced from config (never
  * user input) — safe to interpolate into SQL. The analytics SQL already filters
@@ -25,57 +25,33 @@
  * NULLs.
  */
 
-/** Env override names, mirroring embeddingConfig.ts's `envStr(...)` column keys. */
-const MINILM_COLUMN = process.env.MANDREL_MINILM_COLUMN || 'embedding';
-const GEMMA_COLUMN = process.env.MANDREL_GEMMA_COLUMN || 'embedding_gemma';
-
-/** key → column, mirroring embedders() in mcp-server/src/config/embeddingConfig.ts. */
-const EMBEDDER_COLUMNS: Record<string, string> = {
-  minilm: MINILM_COLUMN,
-  gemma: GEMMA_COLUMN,
-};
+/** key → column: the env override (as the core's embedders() reads it), else the contracts default. */
+function embedderColumn(key: EmbedderKey): string {
+  const override =
+    key === 'minilm' ? process.env.MANDREL_MINILM_COLUMN : process.env.MANDREL_GEMMA_COLUMN;
+  return override || EMBEDDER_GEOMETRY[key].column;
+}
 
 /**
- * key → stored column dimensionality, mirroring embedders()[k].dimensions in the core.
- *
- * NOT env-overridable, on purpose and unlike the column names above: the dimension is a
- * physical property of the model AND of the postgres column (migration 056 puts a
- * `vector_dims(embedding_gemma) = 768` CHECK on the gemma column), so a "tunable" here
- * could only ever produce rows postgres rejects. The core writes them as literals for the
- * same reason (embeddingConfig.ts: minilm 1536, gemma 768).
- *
- * ADDED 2026-08-19 because the column mirror alone was not enough: three sites in this
- * package still said `1536` in longhand — the dataset-listing payload the UI renders, and
- * two DB fixtures — so they were correct only while the active embedder happened to be
- * minilm. That is the identical "correct by coincidence" shape as the env-vs-code-default
- * bug this task exists to delete, one layer down. Keys MUST stay in step with
- * EMBEDDER_COLUMNS; embeddingColumn.contract.test.ts pins both maps against each other.
- */
-const EMBEDDER_DIMENSIONS: Record<string, number> = {
-  minilm: 1536,
-  gemma: 768,
-};
-
-/**
- * The active embedder key — selected by MANDREL_EMBEDDER, defaulting to `minilm`.
+ * The active embedder key — selected by MANDREL_EMBEDDER, defaulting to `gemma`.
  *
  * IDENTICAL semantics to the core's activeEmbedderKey() (embeddingConfig.ts), and that
  * is the whole point of this mirror: if these two disagree, the backend queries a
  * different column than the mcp-server writes, and the UI's search goes empty with no
- * error. `minilm` is the default (built in, offline; the fleet runs
- * `MANDREL_EMBEDDER=gemma`); `gemma` stays selectable.
+ * error. `gemma` is the default (embeddinggemma via Ollama, what the
+ * fleet runs); `minilm` (in-process, offline) stays selectable as an explicit opt-in.
  *
  * An UNRECOGNIZED value THROWS rather than falling back — a typo'd env used to land on
  * the legacy column silently, which is the exact split-brain this file exists to prevent.
- * ABSENT is not an error; absent means minilm.
+ * ABSENT is not an error; absent means gemma.
  */
-export function activeEmbedderKey(): string {
-  const k = process.env.MANDREL_EMBEDDER || 'minilm';
-  if (!EMBEDDER_COLUMNS[k]) {
+export function activeEmbedderKey(): EmbedderKey {
+  const k = process.env.MANDREL_EMBEDDER || EMBEDDER_DEFAULTS.key;
+  if (!isEmbedderKey(k)) {
     throw new Error(
       `MANDREL_EMBEDDER=${JSON.stringify(k)} is not a known embedder. ` +
-        `Valid values: ${Object.keys(EMBEDDER_COLUMNS).sort().join(', ')}. ` +
-        `Unset it to get the default (minilm). Refusing to guess a vector column: ` +
+        `Valid values: ${EMBEDDER_KEYS.join(', ')}. ` +
+        `Unset it to get the default (gemma). Refusing to guess a vector column: ` +
         `guessing wrong makes every analytics/search query silently return nothing.`,
     );
   }
@@ -87,7 +63,7 @@ export function activeEmbedderKey(): string {
  * Import THIS in every backend vector-SQL site instead of hardcoding `embedding`.
  */
 export function activeEmbeddingColumn(): string {
-  return EMBEDDER_COLUMNS[activeEmbedderKey()];
+  return embedderColumn(activeEmbedderKey());
 }
 
 /**
@@ -100,16 +76,12 @@ export function activeEmbeddingColumn(): string {
  * flips MANDREL_EMBEDDER between files would silently keep the first value.
  */
 export function activeEmbeddingDimensions(): number {
-  return EMBEDDER_DIMENSIONS[activeEmbedderKey()];
+  return EMBEDDER_GEOMETRY[activeEmbedderKey()].dimensions;
 }
 
-/**
- * The registry's key population — the UNION of both maps, so a key present in only one
- * of them is IN the population and therefore resolves an undefined half. Conformance
- * checks walk THIS, never a hand-typed list.
- */
-export function knownEmbedderKeys(): string[] {
-  return [...new Set([...Object.keys(EMBEDDER_COLUMNS), ...Object.keys(EMBEDDER_DIMENSIONS)])].sort();
+/** The registry's key population (sorted) — conformance checks walk THIS, never a hand-typed list. */
+export function knownEmbedderKeys(): readonly EmbedderKey[] {
+  return EMBEDDER_KEYS;
 }
 
 export default activeEmbeddingColumn;

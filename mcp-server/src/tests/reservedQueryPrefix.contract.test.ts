@@ -73,8 +73,10 @@ import { activeEmbeddingColumn } from '../config/embeddingConfig.js';
 import { contextRoutes } from '../routes/context.routes.js';
 import { decisionsRoutes } from '../routes/decisions.routes.js';
 import { searchRoutes } from '../routes/search.routes.js';
-import { dispatchGateway } from '../routes/gateway.js';
-import { routeExecutor } from '../routes/index.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import {
   queryLooksLikeId,

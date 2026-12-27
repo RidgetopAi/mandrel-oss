@@ -72,6 +72,15 @@
  */
 
 import type { Pool } from 'pg';
+import { currentBranchName } from './branchNames.js';
+import { selectOpenBriefingTaskRows, countExcludedBriefingTasks, type BriefingTaskFilter } from '../repos/briefingTasksRepo.js';
+import { selectLiveBriefingDecisionRows, selectDeadEndDecisionRows } from '../repos/briefingDecisionsRepo.js';
+import {
+  selectBriefingHandoffRow,
+  selectBriefingConventionRows,
+  selectBriefingDeadEndContextRows,
+  selectBriefingDeadEndTaggedRows,
+} from '../repos/briefingContextsRepo.js';
 import { db } from '../config/database.js';
 import {
   READ_BRIEFING_MAX_CHARS,
@@ -363,6 +372,8 @@ export interface BriefingBranchMember {
  */
 export interface BriefingBranch {
   spineId: string;
+  /** The spine's stored branch name; absent/null renders exactly as an unnamed spine. */
+  branchName?: string | null;
   members: BriefingBranchMember[];
 }
 
@@ -797,14 +808,7 @@ export async function gatherBriefingData(
   //    `project_id` here is redundant with the resolver's own scoping and kept anyway —
   //    this is the query that puts bytes in front of a customer.
   const handoffRow = handoffHead.status === 'resolved'
-    ? (
-        await pool.query(
-          `SELECT id, content, created_at, metadata
-             FROM contexts c
-            WHERE c.id = $1 AND c.project_id = $2 AND c.archived_at IS NULL`,
-          [handoffHead.headId, projectId],
-        )
-      ).rows[0]
+    ? await selectBriefingHandoffRow(pool, handoffHead.headId, projectId)
     : undefined;
 
   // 1b. THE STALENESS OVERLAY. Resolved HERE, not in the renderer, because
@@ -856,120 +860,50 @@ export async function gatherBriefingData(
   //    The exclusion is COUNTED in the same predicate it is applied by, so the disclosed
   //    number cannot drift from the filter that produced it — one predicate, two readers.
   const excludedTaskPatterns = config.excludedTaskTags.map((t) => `${t}:%`);
-  const taskRows = (
-    await pool.query(
-      // `tags` joins the projection for P5.1's full-prose gate — the record's own vocabulary,
-      // read once here rather than re-queried per slot.
-      `SELECT id, title, description, status, priority, tags, metadata, created_at
-         FROM tasks
-        WHERE project_id = $1 AND archived_at IS NULL AND status = ANY($2)
-          AND NOT EXISTS (
-                SELECT 1 FROM unnest(tags) tag
-                 WHERE tag = ANY($4) OR tag LIKE ANY($5)
-              )
-        ORDER BY created_at DESC, id DESC
-        LIMIT $3`,
-      [projectId, config.openTaskStatuses as string[], max,
-       config.excludedTaskTags as string[], excludedTaskPatterns],
-    )
-  ).rows;
+  const taskFilter: BriefingTaskFilter = {
+    projectId,
+    openStatuses: config.openTaskStatuses,
+    excludedTags: config.excludedTaskTags,
+    excludedPatterns: excludedTaskPatterns,
+  };
+  const taskRows = await selectOpenBriefingTaskRows(pool, taskFilter, max);
 
   // The excluded population, counted UNBOUNDED (no LIMIT): it is a disclosure, not a
   // rendered list, so it must be a total rather than a fetch-bounded floor.
-  const excludedTaskCount: number = (
-    await pool.query(
-      `SELECT count(*)::int AS n
-         FROM tasks
-        WHERE project_id = $1 AND archived_at IS NULL AND status = ANY($2)
-          AND EXISTS (
-                SELECT 1 FROM unnest(tags) tag
-                 WHERE tag = ANY($3) OR tag LIKE ANY($4)
-              )`,
-      [projectId, config.openTaskStatuses as string[],
-       config.excludedTaskTags as string[], excludedTaskPatterns],
-    )
-  ).rows[0].n;
+  const excludedTaskCount: number = await countExcludedBriefingTasks(pool, taskFilter);
 
   // 3. LIVE decisions only — the body is current guidance, so it excludes every
   //    rejected-record signal the schema carries (Reviewer R1 T1):
-  //      - supersession: status='superseded' OR superseded_by named;
+  //      - supersession: status='superseded' OR superseded_by named OR a declared
+  //        `supersedes` edge into it (not the belief adjudicator's soft one — the same
+  //        rule trust.ts applies; see repos/briefingDecisionsRepo.ts);
   //      - REFUTATION: outcome_status='failed' — the learning loop measured this
   //        decision as wrong; rendering its rationale as a live WHY is the exact
   //        re-try hazard dead-ends exist to prevent (trust.ts maps failed → 0);
   //      - deprecation: status='deprecated' leaves the body too (ruling: dead-ends
   //        only if it carries a reason; otherwise omitted entirely).
-  const decisionRows = (
-    await pool.query(
-      `SELECT id, title, rationale, decision_type, superseded_by, outcome_status, tags,
-              metadata, decision_date AS created_at
-         FROM technical_decisions
-        WHERE project_id = $1 AND archived_at IS NULL
-          AND status NOT IN ('superseded', 'deprecated') AND superseded_by IS NULL
-          AND outcome_status IS DISTINCT FROM 'failed'
-        ORDER BY decision_date DESC, id DESC
-        LIMIT $2`,
-      [projectId, max],
-    )
-  ).rows;
+  const decisionRows = await selectLiveBriefingDecisionRows(pool, projectId, max);
 
   // 4. Convention/constraint contexts: a tag EQUAL to a configured value or PREFIXED
   //    `<value>:`. Non-superseded only (superseded content is dead-ends-only), and the
   //    handoff type is excluded (the trunk is section 1, not a convention record).
   const likePatterns = config.conventionTags.map((t) => `${t}:%`);
-  const conventionRows = (
-    await pool.query(
-      `SELECT id, content, tags, metadata, created_at
-         FROM contexts c
-        WHERE c.project_id = $1 AND c.archived_at IS NULL AND c.context_type <> $2
-          AND EXISTS (
-                SELECT 1 FROM unnest(c.tags) tag
-                 WHERE tag = ANY($3) OR tag LIKE ANY($4)
-              )
-          AND NOT EXISTS (SELECT 1 FROM links l WHERE l.to_id = c.id AND l.edge_type = 'supersedes')
-        ORDER BY c.created_at DESC, c.id DESC
-        LIMIT $5`,
-      [projectId, TRUNK_CONTEXT_TYPE, config.conventionTags as string[], likePatterns, max],
-    )
-  ).rows;
+  const conventionRows = await selectBriefingConventionRows(
+    pool, projectId, TRUNK_CONTEXT_TYPE, config.conventionTags, likePatterns, max,
+  );
 
   // 5a. Dead-end CONTEXTS: live rows with an incoming declared supersedes edge —
   //     EXCLUDING the routine handoff-timeline mints (an old handoff is history, not a
   //     rejected approach; including them would flood dead-ends with every handoff ever).
-  const deadContextRows = (
-    await pool.query(
-      `SELECT d.id, d.content, d.created_at, d.superseded_by_id
-         FROM (
-           SELECT DISTINCT ON (c.id) c.id, c.content, c.created_at, l.from_id AS superseded_by_id
-             FROM contexts c
-             JOIN links l ON l.to_id = c.id AND l.edge_type = 'supersedes'
-            WHERE c.project_id = $1 AND c.archived_at IS NULL
-              AND l.created_by IS DISTINCT FROM $2
-            ORDER BY c.id, l.created_at DESC
-         ) d
-        ORDER BY d.created_at DESC, d.id DESC
-        LIMIT $3`,
-      [projectId, HANDOFF_SUPERSESSION_CREATED_BY, max],
-    )
-  ).rows;
+  const deadContextRows = await selectBriefingDeadEndContextRows(
+    pool, projectId, HANDOFF_SUPERSESSION_CREATED_BY, max,
+  );
 
   // 5b. Dead-end DECISIONS — every rejected-record signal (Reviewer R1 T1):
   //     superseded lifecycle / named supersessor / REFUTED (outcome_status='failed') /
   //     deprecated. The deprecated-without-reason filter happens in TS below, at the
   //     reason computation, so the choice sits next to the chain it modifies.
-  const deadDecisionRows = (
-    await pool.query(
-      `SELECT id, title, superseded_by, superseded_reason, outcome_status, outcome_notes,
-              status, rationale, decision_date AS created_at
-         FROM technical_decisions
-        WHERE project_id = $1 AND archived_at IS NULL
-          AND (status IN ('superseded', 'deprecated')
-               OR superseded_by IS NOT NULL
-               OR outcome_status = 'failed')
-        ORDER BY decision_date DESC, id DESC
-        LIMIT $2`,
-      [projectId, max],
-    )
-  ).rows;
+  const deadDecisionRows = await selectDeadEndDecisionRows(pool, projectId, max);
 
   // 5c. Dead-end TAGGED CONTEXTS: a context the AUTHOR marked as a rejected approach —
   //     tag EQUAL to a configured value or PREFIXED `<value>:`. Same matching shape as the
@@ -981,21 +915,9 @@ export async function gatherBriefingData(
   //     Superseded rows are excluded here so 5a stays the single source for those (no
   //     duplicate lines); the handoff type is excluded (the trunk is section 1).
   const deadEndLikePatterns = config.deadEndTags.map((t) => `${t}:%`);
-  const deadTaggedRows = (
-    await pool.query(
-      `SELECT id, content, tags, created_at
-         FROM contexts c
-        WHERE c.project_id = $1 AND c.archived_at IS NULL AND c.context_type <> $2
-          AND EXISTS (
-                SELECT 1 FROM unnest(c.tags) tag
-                 WHERE tag = ANY($3) OR tag LIKE ANY($4)
-              )
-          AND NOT EXISTS (SELECT 1 FROM links l WHERE l.to_id = c.id AND l.edge_type = 'supersedes')
-        ORDER BY c.created_at DESC, c.id DESC
-        LIMIT $5`,
-      [projectId, TRUNK_CONTEXT_TYPE, config.deadEndTags as string[], deadEndLikePatterns, max],
-    )
-  ).rows;
+  const deadTaggedRows = await selectBriefingDeadEndTaggedRows(
+    pool, projectId, TRUNK_CONTEXT_TYPE, config.deadEndTags, deadEndLikePatterns, max,
+  );
 
   // 6. THE READER'S BRANCH (SK5). SK2 made membership a STORED FACT, so this is one flat
   //    equality through the `branch_membership` view — deliberately NOT a graph walk (that
@@ -1010,6 +932,7 @@ export async function gatherBriefingData(
     spineId && branchRead
       ? {
           spineId,
+          branchName: await currentBranchName(projectId, spineId, pool),
           members: branchRead.members.map((m) => ({
             id: m.id,
             type: m.type,
@@ -1087,11 +1010,16 @@ export async function gatherBriefingData(
           // (rationale is NOT NULL by schema, so a failed decision always renders).
           basis = 'refuted';
           reason = notes ?? supReason ?? trimmed(r.rationale);
-        } else if (r.status === 'superseded' || r.superseded_by !== null) {
+        } else if (
+          r.status === 'superseded' ||
+          r.superseded_by !== null ||
+          r.superseded_by_edge !== null
+        ) {
           basis = 'superseded';
+          const successor = r.superseded_by ?? r.superseded_by_edge;
           reason =
             supReason ??
-            (r.superseded_by ? `superseded by decision ${short(r.superseded_by)}` : 'marked superseded');
+            (successor ? `superseded by decision ${short(successor)}` : 'marked superseded');
         } else {
           basis = 'deprecated';
           // DEPRECATED, not failed/superseded (ruling, R1): a dead-end line needs a
@@ -1737,7 +1665,10 @@ function renderCarriedFields(handoff: BriefingHandoff): string[] {
     // this is a LABEL ON A REFERENCE, not a served record. A context spine's "title" is its
     // type plus its body, which is unbounded — and these chars land in the one section the
     // size cap cannot trim. The ellipsis is emitted so a cut label never reads as a whole one.
-    ? ` — ${excerpt(handoff.spineResolved.title, CARRIED_FIELDS_SPINE_TITLE_CHARS)}`
+    ? ` — ${
+        handoff.spineResolved.branchName ??
+        excerpt(handoff.spineResolved.title, CARRIED_FIELDS_SPINE_TITLE_CHARS)
+      }`
     // An unresolvable spine is a FACT worth telling: the reader's `branch_open` will fail,
     // and saying so beats dropping the line (the `[now: deleted]` reasoning).
     : ` — ${CARRIED_FIELDS_SPINE_UNRESOLVED}`;
@@ -2188,7 +2119,7 @@ export function renderBriefing(
           : [];
       lines.push(
         ...renderSectionHeading(
-          `On this branch [spine:${short(branch.spineId)}]`,
+          `On this branch ${branch.branchName ? `${branch.branchName} ` : ''}[spine:${short(branch.spineId)}]`,
           members.length,
           data.census.branchMembers,
           `the branch reserved budget (${config.branchReservedChars} chars, ` +

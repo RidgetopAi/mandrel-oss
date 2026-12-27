@@ -52,7 +52,9 @@
  */
 
 import type { Pool } from 'pg';
+import { opCall } from './callerOpCall.js';
 import { BLOCKED_ON_VALUES } from '../config/blockedOnConfig.js';
+import { countExistingTasks, countUnnamedBlockers } from '../repos/taskBlockersRepo.js';
 import { readTaskBlockedOnCapability } from './taskBlockedOnCapability.js';
 import type { TaskWaitingFields } from './taskBlockedOnCapability.js';
 
@@ -80,7 +82,7 @@ export class BlockerNotNamedError extends Error {
           `A dependency is accepted as a blocker because it names WHICH task, so "is this ` +
           `blocker still valid?" can be answered by asking whether that task is still open. ` +
           `An id that names nothing cannot be asked while LOOKING answered, which is worse ` +
-          `than naming nothing at all. Check the id with task_list, or name a party instead.` +
+          `than naming nothing at all. Check the id with ${opCall('task_list')}, or name a party instead.` +
           `\n\n`
         : `${tool}: refusing to set status='${BLOCKED_STATUS}' without naming what it is ` +
           `WAITING ON (${unnamedCount} task(s) affected). NOTHING WAS WRITTEN — every other ` +
@@ -139,14 +141,8 @@ function callNamesParty(waiting: TaskWaitingFields): boolean {
  */
 async function countRealTasks(pool: Pool, ids: readonly string[]): Promise<number> {
   if (ids.length === 0) return 0;
-  // SOFT-DELETE-EXEMPT: an ARCHIVED task still exists and can still be un-archived, so it is
-  // a real answer to "which task are you waiting on". Excluding archived rows would refuse a
-  // legitimate blocker; the question here is existence, not visibility.
-  const { rows } = await pool.query(
-    `SELECT count(*)::int AS n FROM tasks WHERE id = ANY($1)`,
-    [ids as string[]],
-  );
-  return rows[0].n;
+  // SOFT-DELETE-EXEMPT: see countExistingTasks — existence, not visibility.
+  return countExistingTasks(pool, ids);
 }
 
 /**
@@ -266,49 +262,17 @@ export async function assertBlockerNamed(
   const cap = await readTaskBlockedOnCapability(pool);
   if (cap.blockedOn !== 'present') return;
 
-  // UPDATE / BULK UPDATE. ONE statement rather than a per-id loop, so a 500-id bulk sweep
-  // costs the same as a single update; the COUNT is what the error reports, so a caller
-  // learns how many rows are the problem instead of just that some are.
-  //
-  //   resulting status       = the supplied status, or the row's own when none was supplied
-  //   resulting blocked_on    = NULL if this call clears it, else the row's own
-  //   resulting dependencies  = the supplied array if this call sets one, else the row's own
-  // A blocker already on the row through EITHER channel satisfies the rule — re-saving an
-  // already-justified blocked task must not demand the justification again. The row is
-  // counted as a problem only when BOTH channels come out empty, which is the two-channel
-  // rule expressed as one predicate rather than as two passes that could disagree.
-  //
-  // SOFT-DELETE-EXEMPT: this counts ARCHIVED rows on purpose. It is not a report — it is a
-  // per-id integrity check over the exact ids this write targets, and an archived task is
-  // still an updatable row. Adding `archived_at IS NULL` would open a real evasion: archive
-  // a task, move it to blocked with no blocker (now unguarded), restore it, and the forbidden
-  // state is back on the board through a three-call detour. The archived-row exclusion that
-  // matters for reporting (the decision_stats/decision_search split this sweep exists to
-  // prevent) does not apply to a gate whose population is "the ids in this request".
-  //
-  // `$5::boolean` says "this call SETS dependencies", and `$6` carries what it sets. When it
-  // is false the row's own `dependencies` is consulted; when true the supplied array wins —
-  // including the empty array, which is how a caller strands a row by erasing the only
-  // channel that was justifying it.
+  // UPDATE / BULK UPDATE. ONE statement (repos/taskBlockersRepo.countUnnamedBlockers — the
+  // resulting-status/blocked_on/dependencies reasoning and the SOFT-DELETE-EXEMPT argument live
+  // with it): a row is a problem only when BOTH blocker channels come out empty.
   const setsDeps = deps !== undefined;
-  const { rows } = await pool.query(
-    `SELECT count(*)::int AS n FROM tasks
-      WHERE id = ANY($1)
-        AND COALESCE($2, status) = $3
-        AND ($4::boolean OR blocked_on IS NULL OR btrim(blocked_on) = '')
-        AND NOT EXISTS (
-              SELECT 1 FROM tasks dep
-               WHERE dep.id = ANY(
-                 CASE WHEN $5::boolean THEN $6::uuid[] ELSE tasks.dependencies END))`,
-    [
-      taskIds as string[],
-      status ?? null,
-      BLOCKED_STATUS,
-      waiting.blockedOn === null,
-      setsDeps,
-      setsDeps ? (deps ?? []) : null,
-    ],
-  );
-  const unnamed: number = rows[0].n;
+  const unnamed = await countUnnamedBlockers(pool, {
+    taskIds,
+    requestedStatus: status ?? null,
+    blockedStatus: BLOCKED_STATUS,
+    clearsBlockedOn: waiting.blockedOn === null,
+    setsDeps,
+    deps: setsDeps ? (deps ?? []) : null,
+  });
   if (unnamed > 0) throw new BlockerNotNamedError(tool, unnamed, danglingIds);
 }

@@ -43,6 +43,7 @@
 
 import { ProjectAccessService } from './projectAccess';
 import { getRequestProjectId, type ProjectScopedRequestLike } from './projectScopeResolver';
+import { roleReachesEveryProject } from '@mandrel/contracts';
 
 /**
  * The explicit sentinel for "every project on the box". A WORD, not `undefined`/`null`,
@@ -137,7 +138,7 @@ export async function resolveCallerScope(
 ): Promise<ProjectListScope> {
   const user = req.user;
   if (!user?.id) throw new ListScopeCallerMissingError();
-  if (user.role === 'admin') return allProjects;
+  if (roleReachesEveryProject(user.role)) return allProjects;
 
   return projectsScope(await ProjectAccessService.listAccessibleProjectIds(user.id));
 }

@@ -40,4 +40,5 @@ export const TIMELINE_THREAD: ThreadGraph = {
   trunkAnchorId: null,
   memberTotal: NODES.length,
   truncated: false,
+  workedHere: [],
 };

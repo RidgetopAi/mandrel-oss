@@ -32,6 +32,10 @@ export interface AnalyticsProps {
   rows: Task[];
   /** The LIST query's loading flag — drives the row-derived panels (priority / aging). */
   rowsLoading: boolean;
+  /** How many open rows `rows` holds vs the server's real open total. When the total is
+   *  larger the panel says so instead of deriving silently from a partial set. */
+  openShown?: number;
+  openTotal?: number;
   stats: TaskStats | undefined;
   statsLoading: boolean;
   statsError: boolean;
@@ -53,6 +57,8 @@ export interface AnalyticsProps {
 export const Analytics: React.FC<AnalyticsProps> = ({
   rows,
   rowsLoading,
+  openShown,
+  openTotal,
   stats,
   statsLoading,
   statsError,
@@ -104,6 +110,12 @@ export const Analytics: React.FC<AnalyticsProps> = ({
         loading={throughputLoading}
         responsive={responsive}
       />
+
+      {openShown !== undefined && openTotal !== undefined && openTotal > openShown && (
+        <Alert variant="info" title="Partial open set">
+          {`showing ${openShown.toLocaleString()} of ${openTotal.toLocaleString()} open`}
+        </Alert>
+      )}
 
       <div className={styles.analyticsCols}>
         <StatusBreakdown stats={stats} loading={statsLoading} responsive={responsive} />

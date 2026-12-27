@@ -1,9 +1,9 @@
 /**
  * ProjectCard — one portfolio card: the project's vital signs (contexts / tasks /
- * decisions), status, PRIMARY badge, and the honest "active work" footer.
+ * decisions), status, PRIMARY badge (the viewer's default project), and the honest "active work" footer.
  *
  * Data sources (ALL real, never fabricated):
- *  - contexts, last_activity, status, metadata.is_primary → the list row (instant);
+ *  - contexts, last_activity, status → the list row (instant);
  *  - tasks.total, decisions.total, tasks.in_progress → this card's own insights query
  *    (its own loading skeleton / error dash, so a slow insights read never blocks the grid).
  *
@@ -15,14 +15,15 @@
 import React from 'react';
 import { Skeleton, StatusPill, Tooltip, cx } from '../../components/ui';
 import type { ProjectEntity } from '../../api/generated';
+import { useSettings } from '../../hooks/useSettings';
 import { useProjectInsights } from './hooks';
 import { formatRelative } from './parts';
 import { BranchIcon } from './icons';
+import { CopyProjectId } from '../../components/copyId/CopyProjectId';
 import {
   STAT_COLORS,
   ACTIVE_WORK_GAP_NOTE,
   activeWorkLabel,
-  isPrimaryProject,
   isProjectActive,
   projectDotVar,
   statusLabel,
@@ -65,8 +66,10 @@ const Stat: React.FC<{
 export const ProjectCard: React.FC<ProjectCardProps> = ({ project, now, onOpen }) => {
   const insights = useProjectInsights(project.id);
   const active = isProjectActive(project, now);
-  const primary = isPrimaryProject(project);
-  const dotVar = projectDotVar(project, active);
+  // PRIMARY marks the VIEWING user's own default project, not an instance-wide flag.
+  const { defaultProjectId } = useSettings();
+  const primary = defaultProjectId !== undefined && defaultProjectId === project.id;
+  const dotVar = projectDotVar(project, active, primary);
 
   const tasks = insights.data?.tasks?.total;
   const decisions = insights.data?.decisions?.total;
@@ -74,9 +77,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({ project, now, onOpen }
   const hasWork = Boolean(inProgress && inProgress > 0);
 
   return (
+    <div className={cx(styles.card, primary && styles.cardPrimary)}>
     <button
       type="button"
-      className={cx(styles.card, primary && styles.cardPrimary)}
+      className={styles.cardOpen}
       onClick={() => onOpen(project.id)}
       aria-label={`Open project ${project.name}`}
     >
@@ -138,6 +142,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({ project, now, onOpen }
         </span>
       </div>
     </button>
+      <div className={styles.idRow}>
+        <CopyProjectId id={project.id} variant="short" projectName={project.name} />
+      </div>
+    </div>
   );
 };
 

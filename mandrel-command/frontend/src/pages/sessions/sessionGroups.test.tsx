@@ -234,7 +234,10 @@ describe('Sessions grouping — the heading agrees with the pills', () => {
     // BUG 2 of an earlier task is not fixable from the browser: `last_activity_at` only
     // advances on Mandrel WRITES, so an agent working without writing reads dormant. The
     // UI cannot make the signal better, but it must stop overstating it.
-    expect(sectionText('Live now')).toContain(`recorded activity in the last ${w}`);
+    // Live now states the HEARTBEAT rule and keeps the activity fallback.
+    expect(sectionText('Live now')).toContain('owner heartbeat within 3m = live');
+    expect(sectionText('Live now')).toContain('silent for 10m+ = LOST');
+    expect(sectionText('Live now')).toContain(`no heartbeat ever: recorded activity in the last ${w}`);
     expect(sectionText('Dormant')).toContain(`no recorded activity for ${w}+`);
     expect(sectionText('Dormant')).toContain('may still be working');
   });

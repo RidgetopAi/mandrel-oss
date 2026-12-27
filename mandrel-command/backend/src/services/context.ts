@@ -1,10 +1,10 @@
 import { db as pool } from '../database/connection';
-import {
-  scopePredicate,
-  type ProjectListScope,
-} from './projectListScope';
+import { scopePredicate, type ProjectListScope } from './projectListScope';
 import { logger } from '../config/logger';
+import { McpService } from './mcp';
+import { archiveContextsViaMcp } from './contextBulkArchive';
 import { LinkService } from './links';
+import { contextMetadataPredicate } from './contextMetadataFilters';
 
 /*
  * ┌─────────────────────────────────────────────────────────────────────────┐
@@ -52,6 +52,10 @@ export interface ContextSearchParams {
   scope: ProjectListScope;
   session_id?: string;
   type?: string;
+  /** Exact metadata.source match (browse mode). */
+  source?: string;
+  /** Only rows with no metadata.readAt (browse mode). */
+  unread?: boolean;
   tags?: string[];
   /** UI-scale minimum similarity, 0–1 (the adapter ×100s it for the canonical engine). */
   min_similarity?: number;
@@ -62,13 +66,9 @@ export interface ContextSearchParams {
   sort_by?: 'created_at' | 'relevance' | 'updated_at';
   sort_order?: 'asc' | 'desc';
   /**
-   * ARCHIVE SCOPE — mirrors TaskFilter's pair exactly, because two
-   * spellings of "show me deleted things" on one product is how the two surfaces drifted
-   * in the first place. Absent BOTH flags you get LIVE rows only (`archived_at IS NULL`),
-   * which is what every existing caller means. `archived_only` is the explicit Archived
-   * view (`IS NOT NULL`); `include_archived` is the both-worlds escape hatch (no archive
-   * predicate at all). `archived_only` WINS if somehow both are set — the narrower,
-   * explicit intent.
+   * ARCHIVE SCOPE — mirrors TaskFilter's pair. Neither flag = LIVE rows only
+   * (`archived_at IS NULL`); `archived_only` = the Archived view; `include_archived` = no
+   * archive predicate. `archived_only` wins if both are set.
    */
   include_archived?: boolean;
   archived_only?: boolean;
@@ -212,6 +212,8 @@ export class ContextService {
       scope,
       session_id,
       type,
+      source,
+      unread,
       tags,
       date_from,
       date_to,
@@ -253,6 +255,9 @@ export class ContextService {
       sqlParams.push(type);
     }
 
+    sql += contextMetadataPredicate({ source, unread }, sqlParams);
+    paramIndex = sqlParams.length + 1;
+
     // Exact-tag chips (structured filter, NOT text matching): rows whose tags[]
     // overlap the requested set.
     if (tags && tags.length > 0) {
@@ -279,16 +284,10 @@ export class ContextService {
     } else if (sort_by === 'created_at') {
       sortColumn = 'c.created_at';
     }
-    // TOTAL ORDER. Every sortColumn above is non-unique — `created_at`
-    // ties for rows written in one batch, and `relevance_score` ties constantly (it is a
-    // coarse bucket) — and this browse list is LIMIT/OFFSET paged on the very next line.
-    // Two page requests are two independent sorts of the same tied block, so a partial
-    // order can show one context twice and silently drop another. `c.id` is the primary
-    // key: unique (making the composite total), STABLE under updates so a page boundary
-    // cannot shift beneath a concurrent write (the reason the tiebreaker is a PK and never
-    // `updated_at`), and already covered by the PK btree. The tiebreaker mirrors the
-    // caller's sort_order so an ascending browse reads in a consistent direction; either
-    // direction would be total, only determinism matters.
+    // TOTAL ORDER. Every sortColumn is non-unique and this list is LIMIT/OFFSET paged, so
+    // `c.id` (the PK: unique and stable under updates) breaks ties; otherwise a page
+    // boundary could show one context twice and drop another. It mirrors sort_order, so
+    // an ascending browse reads in a consistent direction.
     sql += ` ORDER BY ${sortColumn} ${sort_order.toUpperCase()}, c.id ${sort_order.toUpperCase()}`;
 
     // Pagination
@@ -375,7 +374,23 @@ export class ContextService {
   }
 
   /**
-   * Update context
+   * Update context — DELEGATES to the mcp-server `context_update` / `project_move_record`
+   * tools (the contexts analogue of TaskService.updateTask).
+   *
+   * THE DEFECT THIS CLOSES. This ran a raw SQL write on the contexts table, so a UI edit changed
+   * `content` with NO re-embed (search kept finding the OLD text), no tag normalisation,
+   * REPLACED metadata instead of merging it, and a project change skipped reproject (edges
+   * and branch history did not follow). The MCP tools do all of it; one owner, one write.
+   *
+   * WHY IT STILL READS THE ROW FIRST: absence (REST 404 → `null`), the ROW's own project
+   * for scoping the edit, and the response body (the tool returns the edited record in its
+   * own camelCase shape; the REST `Context` is re-read so no field is dropped).
+   *
+   * Order: field edits run in the row's CURRENT project, then the move. A move changes
+   * nothing but project membership, so it is last and the re-read reflects both.
+   *
+   * @param actor the logged-in principal, forwarded as X-Actor-ID (see McpService.callTool).
+   * @param delegatedUser the logged-in principals id, forwarded as X-Mandrel-Delegated-By.
    */
   static async updateContext(id: string, updates: {
     content?: string;
@@ -383,144 +398,116 @@ export class ContextService {
     metadata?: Record<string, any>;
     relevance_score?: number;
     project_id?: string;
-  }): Promise<Context | null> {
-    const setClauses: string[] = [];
-    const values: any[] = [];
-    let paramIndex = 1;
+  }, actor?: string, delegatedUser?: string): Promise<Context | null> {
+    const edit: Record<string, any> = {};
+    if (updates.content !== undefined) edit.content = updates.content;
+    if (updates.tags !== undefined) edit.tags = updates.tags;
+    if (updates.metadata !== undefined) edit.metadata = updates.metadata;
+    if (updates.relevance_score !== undefined) edit.relevanceScore = updates.relevance_score;
 
-    if (updates.content !== undefined) {
-      setClauses.push(`content = $${paramIndex++}`);
-      values.push(updates.content);
-    }
-
-    if (updates.tags !== undefined) {
-      setClauses.push(`tags = $${paramIndex++}`);
-      values.push(updates.tags);
-    }
-
-    if (updates.metadata !== undefined) {
-      setClauses.push(`metadata = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.metadata));
-    }
-
-    if (updates.relevance_score !== undefined) {
-      setClauses.push(`relevance_score = $${paramIndex++}`);
-      values.push(updates.relevance_score);
-    }
-
-    if (updates.project_id !== undefined) {
-      setClauses.push(`project_id = $${paramIndex++}`);
-      values.push(updates.project_id);
-    }
-
-    if (setClauses.length === 0) {
+    if (Object.keys(edit).length === 0 && updates.project_id === undefined) {
       throw new Error('No updates provided');
     }
 
-    // Note: contexts table doesn't have updated_at column
-    values.push(id);
+    const current = await ContextService.getContextById(id);
+    if (current === null) return null;
 
-    try {
-      const result = await pool.query(`
-        UPDATE contexts
-        SET ${setClauses.join(', ')}
-        WHERE id = $${paramIndex}
-        RETURNING
-          id, project_id, context_type as type, content, metadata, tags,
-          relevance_score, session_id, created_at, created_at as updated_at
-      `, values);
-
-      if (result.rows.length === 0) {
-        return null;
+    if (Object.keys(edit).length > 0) {
+      // mcp-write-scope: self-scoped — `projectId` is the ROW's own project_id, read from
+      // the record being edited; an id-addressed edit has no other correct project.
+      const result = await McpService.callTool('context_update',
+        { contextId: id, projectId: current.project_id, ...edit }, actor, delegatedUser);
+      if (!ContextService.toolApplied(result)) {
+        logger.error('Update context delegation failed', { id, error: result.error, data: result.data });
+        throw new Error('Failed to update context');
       }
-
-      return result.rows[0];
-    } catch (error) {
-      logger.error('Update context error', { error });
-      throw new Error('Failed to update context');
     }
+
+    if (updates.project_id !== undefined && updates.project_id !== current.project_id) {
+      // mcp-write-scope: self-scoped — `toProject` is the destination the caller named (the
+      // subject of the move, authorized by the controller); the record is addressed by id.
+      const moved = await McpService.callTool('project_move_record',
+        { recordType: 'context', recordId: id, toProject: updates.project_id }, actor, delegatedUser);
+      if (!ContextService.toolApplied(moved)) {
+        logger.error('Move context delegation failed', { id, error: moved.error, data: moved.data });
+        throw new Error('Failed to update context');
+      }
+    }
+
+    return ContextService.getContextById(id);
+  }
+
+  /** A delegated write succeeded: transport ok AND no in-band `ok:false` / `isError`. */
+  private static toolApplied(result: { success: boolean; data?: any }): boolean {
+    if (!result.success) return false;
+    const d = result.data;
+    if (d && typeof d === 'object' && (d.ok === false || d.found === false)) return false;
+    return true;
   }
 
   /**
-   * SOFT-DELETE (archive) ONE context — the Command UI's Delete.
+   * SOFT-DELETE (archive) ONE context — the Command UI's Delete. The write is mcp-server's
+   * `context_delete` (the single owner of this table's writes), scoped to the row's OWN
+   * project, read here first; it only ever sets `archived_at`, so the row and its edges
+   * survive and `restoreContext` can undo it.
    *
-   * THE DEFECT THIS CLOSES. This ran `DELETE FROM contexts WHERE id = $1`. The row was
-   * DESTROYED — unlistable, unrecoverable, and with it every typed edge pointing at it —
-   * while the MCP surface on the SAME table (`context_delete` → ContextHandler
-   * .archiveContext, handlers/context.ts) only ever set `archived_at`. Two delete
-   * semantics on one table meant a Command UI delete could annihilate a record the MCP
-   * layer believed was merely archived, and `context restore` — a live, advertised
-   * gateway action — had nothing left to clear. The frontend's own comment claimed this
-   * was already a soft delete. It was not.
+   * IDEMPOTENT: deleting an already-archived context is a no-op that does NOT rewrite the
+   * original `archived_at`. Absent row, or `found:false` from the tool -> `found: false`
+   * (the controller's 404). A transport failure or an answer without the context record
+   * THROWS (the controller's 500) — never a phantom success.
    *
-   * Both surfaces now set and clear the same column.
-   *
-   * IDEMPOTENT and non-destructive: deleting an already-archived context is a no-op that
-   * does NOT rewrite the original `archived_at`, so the first delete's timestamp survives
-   * a double-click.
-   *
-   * NOT project-scoped, unlike ContextHandler.archiveContext — deliberately, and it is
-   * safe here for a reason that does NOT hold for the bulk path below: this route is
-   * `router.param('id', authorizeIdParam)` on routes/contexts.ts, so the id is authorized
-   * against the caller's grants during ROUTING, before this ever runs. The bulk route has
-   * no such per-id authorization, which is why it takes an explicit scope.
+   * @param actor the logged-in principal, forwarded as X-Actor-ID (see McpService.callTool).
+   * @param delegatedUser the logged-in principals id, forwarded as X-Mandrel-Delegated-By.
    */
-  static async deleteContext(id: string): Promise<ContextArchiveResult> {
-    try {
-      const updated = await pool.query(
-        `UPDATE contexts SET archived_at = now()
-         WHERE id = $1 AND archived_at IS NULL
-         RETURNING archived_at`,
-        [id]
-      );
-      if (updated.rowCount && updated.rowCount > 0) {
-        return { found: true, alreadyArchived: false, archivedAt: updated.rows[0].archived_at };
-      }
+  static async deleteContext(id: string, actor?: string, delegatedUser?: string): Promise<ContextArchiveResult> {
+    const row = await ContextService.getContextById(id);
+    if (row === null) return { found: false, alreadyArchived: false, archivedAt: null };
 
-      // Nothing updated → either already archived, or not there at all. Those are very
-      // different answers to the caller (409-ish vs 404) and must not be collapsed.
-      const probe = await pool.query('SELECT archived_at FROM contexts WHERE id = $1', [id]);
-      if (probe.rowCount === 0) {
-        return { found: false, alreadyArchived: false, archivedAt: null };
-      }
-      return { found: true, alreadyArchived: true, archivedAt: probe.rows[0].archived_at };
-    } catch (error) {
-      logger.error('Delete context error', { error });
+    // mcp-write-scope: self-scoped — `projectId` is the ROW's own project_id, read above from
+    // the record being archived; an id-addressed archive has no other correct project.
+    const result = await McpService.callTool('context_delete',
+      { contextId: id, projectId: row.project_id }, actor, delegatedUser);
+    if (result.success && result.data?.found === false) {
+      return { found: false, alreadyArchived: false, archivedAt: null };
+    }
+    const archived = result.success ? result.data?.context : undefined;
+    if (!archived || !archived.id) {
+      logger.error('Delete context delegation failed', { id, error: result.error, data: result.data });
       throw new Error('Failed to delete context');
     }
+    return {
+      found: true,
+      alreadyArchived: result.data.alreadyArchived === true,
+      archivedAt: archived.archivedAt ?? null
+    };
   }
 
   /**
-   * RESTORE (un-archive) ONE context — the undo for the soft delete above, and the thing
-   * that makes the `context restore` action honest for records deleted through the UI
-   *. Clears `archived_at` back to NULL so the row returns to the default
-   * list, counts and export.
-   *
-   * Mirror of deleteContext: idempotent (restoring a live context reports
-   * `alreadyArchived: false` — "it is not archived" is the true end-state either way),
-   * and it distinguishes "no such row" from "already live".
+   * RESTORE (un-archive) ONE context via mcp-server's `context_restore` — the undo for
+   * deleteContext. Clears `archived_at` so the row returns to the default list, counts and
+   * export. Idempotent: restoring a live context reports `alreadyArchived: false` ("it is
+   * not archived" is the true end-state either way), and "no such row" is distinguished
+   * from "already live". Failure semantics as deleteContext.
    */
-  static async restoreContext(id: string): Promise<ContextArchiveResult> {
-    try {
-      const updated = await pool.query(
-        `UPDATE contexts SET archived_at = NULL
-         WHERE id = $1 AND archived_at IS NOT NULL
-         RETURNING id`,
-        [id]
-      );
-      if (updated.rowCount && updated.rowCount > 0) {
-        return { found: true, alreadyArchived: false, archivedAt: null };
-      }
+  static async restoreContext(id: string, actor?: string, delegatedUser?: string): Promise<ContextArchiveResult> {
+    const row = await ContextService.getContextById(id);
+    if (row === null) return { found: false, alreadyArchived: false, archivedAt: null };
 
-      const probe = await pool.query('SELECT id FROM contexts WHERE id = $1', [id]);
-      if (probe.rowCount === 0) {
-        return { found: false, alreadyArchived: false, archivedAt: null };
-      }
-      return { found: true, alreadyArchived: false, archivedAt: null };
-    } catch (error) {
-      logger.error('Restore context error', { error });
+    // mcp-write-scope: self-scoped — `projectId` is the ROW's own project_id, read above from
+    // the record being restored; an id-addressed restore has no other correct project.
+    const result = await McpService.callTool('context_restore',
+      { contextId: id, projectId: row.project_id }, actor, delegatedUser);
+    if (result.success && result.data?.found === false) {
+      return { found: false, alreadyArchived: false, archivedAt: null };
+    }
+    const restored = result.success ? result.data?.context : undefined;
+    if (!restored || !restored.id) {
+      logger.error('Restore context delegation failed', { id, error: result.error, data: result.data });
       throw new Error('Failed to restore context');
     }
+    // The tool reports a live context as "already archived: true" (already in the target
+    // state); this service's contract has always been `false` for "it is not archived".
+    return { found: true, alreadyArchived: false, archivedAt: null };
   }
 
   /**
@@ -543,25 +530,26 @@ export class ContextService {
    * `deleted` counts rows this call actually TRANSITIONED live → archived. Ids that were
    * already archived, do not exist, or lie outside `scope` are all excluded, so the number
    * the UI shows is the number of things that changed.
+   *
+   * THE WRITE IS mcp-server's `context_bulk_delete` (services/contextBulkArchive.ts: one call per
+   * project, split at the op's id cap). This method only READS which requested live ids sit inside
+   * `scope` and where; only those are ever sent — an id outside the scope never reaches the tool.
+   * A failed call THROWS (the controller's 500). `actor`/`userId`: the logged-in username / principals id.
    */
-  static async bulkDeleteContexts(
-    ids: string[],
-    scope: ProjectListScope
-  ): Promise<{ deleted: number }> {
+  static async bulkDeleteContexts(ids: string[], scope: ProjectListScope, actor?: string, userId?: string): Promise<{ deleted: number }> {
     if (ids.length === 0) {
       return { deleted: 0 };
     }
 
     try {
       const params: any[] = [ids];
-      const sql =
-        `UPDATE contexts SET archived_at = now()
-         WHERE id = ANY($1::uuid[]) AND archived_at IS NULL` +
-        scopePredicate(scope, 'project_id', params);
+      const rows = await pool.query(
+        `SELECT id, project_id FROM contexts WHERE id = ANY($1::uuid[]) AND archived_at IS NULL` +
+          scopePredicate(scope, 'project_id', params),
+        params
+      );
 
-      const result = await pool.query(sql, params);
-
-      return { deleted: result.rowCount || 0 };
+      return { deleted: await archiveContextsViaMcp(rows.rows, actor, userId) };
     } catch (error) {
       logger.error('Bulk delete contexts error', { error });
       throw new Error('Failed to bulk delete contexts');
@@ -590,53 +578,60 @@ export class ContextService {
       tags?: string[];
       relevance_score?: number;
     },
-    scope: ProjectListScope
+    scope: ProjectListScope,
+    actor?: string,
+    delegatedUser?: string
   ): Promise<{ updated: number; skipped: string[] }> {
     if (ids.length === 0) {
       return { updated: 0, skipped: [] };
     }
 
     try {
-      // Build SET clause dynamically based on which fields are provided
-      const setClauses: string[] = [];
-      const values: any[] = [ids]; // $1 will be the ids array
-      let paramIndex = 2;
-
-      if (updates.project_id !== undefined) {
-        setClauses.push(`project_id = $${paramIndex}`);
-        values.push(updates.project_id);
-        paramIndex++;
-      }
-
-      if (updates.tags !== undefined) {
-        setClauses.push(`tags = $${paramIndex}`);
-        values.push(updates.tags);
-        paramIndex++;
-      }
-
-      if (updates.relevance_score !== undefined) {
-        setClauses.push(`relevance_score = $${paramIndex}`);
-        values.push(updates.relevance_score);
-        paramIndex++;
-      }
-
-      if (setClauses.length === 0) {
+      const wantsEdit = updates.tags !== undefined || updates.relevance_score !== undefined;
+      if (!wantsEdit && updates.project_id === undefined) {
         return { updated: 0, skipped: [...new Set(ids)] };
       }
 
-      const query =
-        `UPDATE contexts
-         SET ${setClauses.join(', ')}
-         WHERE id = ANY($1::uuid[])` +
-        scopePredicate(scope, 'project_id', values) +
-        ` RETURNING id`;
+      // READ-ONLY scope pre-read: which of the requested ids are in the caller's scope,
+      // and where they live now. The writes below go through the mcp-server tools.
+      const values: any[] = [ids];
+      const rows = await pool.query(
+        `SELECT id, project_id FROM contexts WHERE id = ANY($1::uuid[])` +
+          scopePredicate(scope, 'project_id', values),
+        values
+      );
 
-      const result = await pool.query(query, values);
-      const touched = new Set<string>(result.rows.map((r: { id: string }) => r.id));
+      const updated = new Set<string>();
+      for (const row of rows.rows as Array<{ id: string; project_id: string }>) {
+        try {
+          if (wantsEdit) {
+            const edit: Record<string, any> = { contextId: row.id, projectId: row.project_id };
+            if (updates.tags !== undefined) edit.tags = updates.tags;
+            if (updates.relevance_score !== undefined) edit.relevanceScore = updates.relevance_score;
+            // mcp-write-scope: self-scoped — projectId is the ROW's own project_id.
+            const r = await McpService.callTool('context_update', edit, actor, delegatedUser);
+            if (!ContextService.toolApplied(r)) throw new Error(r.error ?? 'context_update refused');
+          }
+          if (updates.project_id !== undefined && updates.project_id !== row.project_id) {
+            // mcp-write-scope: self-scoped — destination authorized by the controller.
+            const m = await McpService.callTool(
+              'project_move_record',
+              { recordType: 'context', recordId: row.id, toProject: updates.project_id },
+              actor,
+              delegatedUser
+            );
+            if (!ContextService.toolApplied(m)) throw new Error(m.error ?? 'project_move_record refused');
+          }
+          updated.add(row.id);
+        } catch (itemError) {
+          // Partial failure is reported through `skipped` (never a phantom success).
+          logger.error('Bulk update context item failed', { id: row.id, error: itemError });
+        }
+      }
 
       return {
-        updated: result.rowCount || 0,
-        skipped: [...new Set(ids)].filter((id) => !touched.has(id)),
+        updated: updated.size,
+        skipped: [...new Set(ids)].filter((id) => !updated.has(id)),
       };
     } catch (error) {
       logger.error('Bulk update contexts error', { error });

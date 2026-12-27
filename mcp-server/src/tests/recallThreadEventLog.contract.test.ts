@@ -26,6 +26,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { THREAD_CONFIG } from '../config/threadConfig.js';
 import { eventLogOf } from '../services/recallThreadCore.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-thread-ev-conn-${STAMP}`;
@@ -43,7 +44,7 @@ let emptyTaskId: string;
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 describe('recall_thread event log', () => {
@@ -51,7 +52,7 @@ describe('recall_thread event log', () => {
     const projectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'ev contract') RETURNING id`, [PROJ_NAME])
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
     taskId = (await viaTool('task_create', { title: `ev-anchor-${STAMP}`, type: 'feature' })).structuredContent.task.id;
     emptyTaskId = (await viaTool('task_create', { title: `ev-empty-${STAMP}`, type: 'feature' })).structuredContent.task.id;
     for (const note of NOTES) await viaTool('task_update', { taskId, notes: note });

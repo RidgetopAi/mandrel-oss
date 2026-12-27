@@ -12,6 +12,13 @@ import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { DECLARED_LIMBS_CONFIG } from '../config/declaredLimbsConfig.js';
 import {
+  LIMB_TABLES,
+  persistDeclaredLimbsBatch,
+  persistDeclaredLimbsRow,
+  readDeclaredLimbRows,
+  readId8Rows,
+} from '../repos/declaredLimbsRepo.js';
+import {
   buildId8Resolver,
   collectNamedId8s,
   composeLimbBody,
@@ -21,15 +28,8 @@ import {
   type LimbSourceRecord,
 } from './declaredLimbs.js';
 
-/**
- * Record type → its table. A const map, never a caller-supplied string: the table name is
- * interpolated into SQL, so it must be impossible for it to originate outside this file.
- */
-export const LIMB_TABLES: Readonly<Record<LimbResolvableType, string>> = {
-  context: 'contexts',
-  task: 'tasks',
-  decision: 'technical_decisions',
-};
+/** The one table registry lives in the repo that owns the SQL; re-exported for callers. */
+export { LIMB_TABLES };
 
 /**
  * Load the rows needed to resolve `id8s`, across EVERY project.
@@ -45,15 +45,7 @@ export async function loadId8Rows(
   pool: Pool = db
 ): Promise<Array<{ id: string; type: LimbResolvableType }>> {
   if (id8s.length === 0) return [];
-  const sql = `
-    SELECT id::text AS id, 'task'::text AS type     FROM tasks               WHERE left(id::text, 8) = ANY($1::text[])
-    UNION ALL
-    SELECT id::text,        'decision'::text        FROM technical_decisions WHERE left(id::text, 8) = ANY($1::text[])
-    UNION ALL
-    SELECT id::text,        'context'::text         FROM contexts            WHERE left(id::text, 8) = ANY($1::text[])
-  `;
-  const res = await pool.query(sql, [Array.from(new Set(id8s))]);
-  return res.rows.map(r => ({ id: r.id, type: r.type as LimbResolvableType }));
+  return readId8Rows(pool, id8s);
 }
 
 /**
@@ -87,11 +79,8 @@ export async function loadDeclaredLimbs(
   }
 
   for (const [type, ids] of byType) {
-    const res = await pool.query(
-      `SELECT id::text AS id, declared_limbs FROM ${LIMB_TABLES[type]} WHERE id = ANY($1::uuid[])`,
-      [Array.from(new Set(ids))]
-    );
-    for (const row of res.rows) {
+    const rows = await readDeclaredLimbRows(pool, type, ids);
+    for (const row of rows) {
       out.set(row.id, row.declared_limbs === null ? null : (row.declared_limbs as string[]));
     }
   }
@@ -114,13 +103,7 @@ export async function deriveAndPersistDeclaredLimbs(
     const { tagId8s, bodyId8s } = collectNamedId8s(rec);
     const rows = await loadId8Rows([...tagId8s, ...bodyId8s], pool);
     const derived = deriveDeclaredLimbs(rec, buildId8Resolver(rows));
-    await pool.query(
-      `UPDATE ${LIMB_TABLES[rec.type]}
-          SET declared_limbs = $1::uuid[],
-              declared_limbs_ambiguous_drops = $2
-        WHERE id = $3`,
-      [derived.limbs, derived.ambiguousDrops, rec.id]
-    );
+    await persistDeclaredLimbsRow(pool, rec.type, rec.id, derived.limbs, derived.ambiguousDrops);
     if (derived.ambiguousDrops > 0) {
       logger.warn(
         `🌿 declared limbs: dropped ${derived.ambiguousDrops} ambiguous id8 mention(s) on ${rec.type} ${rec.id.substring(0, 8)}`,
@@ -236,19 +219,12 @@ export async function persistDeclaredLimbsForRows(
     // ONE statement for the whole batch (was: one UPDATE per row). Same shape as the
     // backfill: a uuid[] per row cannot be unnested as a 2-D array (Postgres arrays are
     // rectangular), so each row's set travels as its literal text form and is cast.
-    const res = await pool.query(
-      `UPDATE ${LIMB_TABLES[type]} t
-          SET declared_limbs = v.limbs::uuid[],
-              declared_limbs_ambiguous_drops = v.drops
-         FROM (SELECT unnest($1::uuid[]) AS id,
-                      unnest($2::text[]) AS limbs,
-                      unnest($3::int[])  AS drops) v
-        WHERE t.id = v.id`,
-      [
-        derived.map(x => x.rec.id),
-        derived.map(x => `{${x.d.limbs.join(',')}}`),
-        derived.map(x => x.d.ambiguousDrops),
-      ]
+    const rowCount = await persistDeclaredLimbsBatch(
+      pool,
+      type,
+      derived.map(x => x.rec.id),
+      derived.map(x => `{${x.d.limbs.join(',')}}`),
+      derived.map(x => x.d.ambiguousDrops)
     );
 
     // Same warning, per affected row, as the per-row path — an ambiguous drop must be as
@@ -267,7 +243,7 @@ export async function persistDeclaredLimbsForRows(
         );
       }
     }
-    return res.rowCount ?? 0;
+    return rowCount;
   } catch (error) {
     logger.error(
       `🌿 declared limbs: batch derivation failed for ${rows.length} ${type} row(s); rows left NOT-DERIVED (the backfill closes it)`,

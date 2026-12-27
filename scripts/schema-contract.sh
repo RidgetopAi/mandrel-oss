@@ -33,6 +33,22 @@
 #                           gate CI runs is the CI gate STAGE 0c, not this.
 #   * regenerate          — overwrite the committed reference from a fresh migrate
 #                           (use this when a migration LEGITIMATELY changes schema).
+#   * exec <cmd> [args…]  — (STAGE 0c3) provision + migrate the same
+#                           disposable DB, then run <cmd> with DATABASE_NAME/USER/
+#                           PASSWORD/HOST/PORT pointing at it, and tear it down.
+#                           exit 0 = <cmd> passed, 1 = <cmd> failed (a measurement),
+#                           2 = could not provision/migrate (never a <cmd> verdict).
+#
+# PRE-PROVISIONED MODE (SCHEMA_CONTRACT_PREPROVISIONED_DB=<name>): a lane with no
+# superuser (no sudo -u postgres) is handed ONE empty, extension-equipped database
+# of its own that is dropped when the lane exits. With this set, every mode skips
+# role/db/extension creation and teardown, migrates THAT database as
+# SCHEMA_CONTRACT_PREPROVISIONED_USER at _HOST (peer auth; optional _PASSWORD/_PORT —
+# deliberately NOT DATABASE_*, which the clean gate scrubs as ambient product config), and
+# leaves it for its owner to drop. Refused unless
+# the name matches SCHEMA_CONTRACT_PREPROVISIONED_NAME_RE (a real DB is never named
+# like a disposable one) — see the schema inventory settings — and
+# refused (exit 2, naming the table count) if the DB already has a public table.
 #
 # This catches the class of bug where committed migrations no longer reproduce
 # the real/expected schema (e.g. golden-image drift: sessions 31 cols in-app vs
@@ -60,6 +76,7 @@
 set -euo pipefail
 
 MODE="${1:-verify}"
+[[ "$MODE" == "exec" ]] && shift
 
 # --- Paths -------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,6 +86,8 @@ EXT_SQL="$MCP_DIR/database/init/00-extensions.sql"
 FINGERPRINT_SQL="$SCRIPT_DIR/schema-fingerprint.sql"
 REFERENCE_FILE="$SCRIPT_DIR/schema-reference.sql.txt"
 PGSUPER="sudo -u postgres"
+PREPROV_DB="${SCHEMA_CONTRACT_PREPROVISIONED_DB:-}"
+PREPROV_NAME_RE="${SCHEMA_CONTRACT_PREPROVISIONED_NAME_RE:-^(ci_|ra_lane_)[A-Za-z0-9_]+$}"
 
 # --- Disposable DB identity (unique per run; mirrors the CI gate) ------------------
 SFX="$$_$(date +%s)"
@@ -90,8 +109,22 @@ cnm() {
   exit 2
 }
 
+# --- Pre-provisioned mode: adopt the lane's own database ---------------------
+if [[ -n "$PREPROV_DB" ]]; then
+  [[ "$PREPROV_DB" =~ $PREPROV_NAME_RE ]] \
+    || cnm "pre-provisioned DB name '$PREPROV_DB' does not match $PREPROV_NAME_RE — refusing to migrate it"
+  [[ -n "${SCHEMA_CONTRACT_PREPROVISIONED_USER:-}" && -n "${SCHEMA_CONTRACT_PREPROVISIONED_HOST:-}" ]] \
+    || cnm "pre-provisioned mode needs SCHEMA_CONTRACT_PREPROVISIONED_USER and _HOST"
+  DBNAME="$PREPROV_DB"; DBUSER="$SCHEMA_CONTRACT_PREPROVISIONED_USER"
+  # non-empty placeholder: peer auth ignores it, but suites refuse an empty DATABASE_PASSWORD
+  DBPASS="${SCHEMA_CONTRACT_PREPROVISIONED_PASSWORD:-peer-auth-no-password}"
+  DBHOST="$SCHEMA_CONTRACT_PREPROVISIONED_HOST"; DBPORT="${SCHEMA_CONTRACT_PREPROVISIONED_PORT:-$DBPORT}"
+  PGSUPER="env PGHOST=$DBHOST PGPORT=$DBPORT PGUSER=$DBUSER"
+fi
+
 # --- Cleanup (always; even on failure) --------------------------------------
 cleanup() {
+  [[ -n "$PREPROV_DB" ]] && return 0   # not ours: its owner drops it
   $PGSUPER dropdb --if-exists "$DBNAME" >/dev/null 2>&1 || true
   $PGSUPER psql -q -c "DROP ROLE IF EXISTS \"$DBUSER\";" >/dev/null 2>&1 || true
 }
@@ -100,6 +133,7 @@ trap cleanup EXIT
 # --- Guardrail: refuse to ever operate on a real DB --------------------------
 case "$DBNAME" in
   ci_*) : ;;
+  "$PREPROV_DB") [[ -n "$PREPROV_DB" ]] || cnm "empty disposable DB name" ;;
   *) cnm "disposable DB name '$DBNAME' is not ci_*-prefixed" ;;
 esac
 
@@ -108,10 +142,26 @@ esac
 # --- Preflight: the prerequisites this script cannot measure without --------
 # Named individually (not just "postgres is unhappy") so a gate's could-not-
 # measure message says exactly what a box is missing.
-for _prereq in sudo psql createdb; do
+_prereqs="sudo psql createdb"; [[ -n "$PREPROV_DB" ]] && _prereqs="psql"
+for _prereq in $_prereqs; do
   command -v "$_prereq" >/dev/null 2>&1 || cnm "prerequisite '$_prereq' not found on PATH"
 done
 unset _prereq
+if [[ -n "$PREPROV_DB" ]]; then
+  echo "Pre-provisioned database $DBNAME adopted (no role/db/extension creation, no teardown)."
+  # Refuse a polluted DB BEFORE migrating or writing the reference: a reference produced
+  # from a DB that already had tables is the failure.
+  PREPROV_TABLES_ERR="/tmp/schema_contract_preprov_tables_${SFX}.txt"
+  PREPROV_TABLES=$($PGSUPER psql -d "$DBNAME" -X -A -t -v ON_ERROR_STOP=1 \
+    -c "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public';" 2>"$PREPROV_TABLES_ERR") \
+    || { cat "$PREPROV_TABLES_ERR" >&2; rm -f "$PREPROV_TABLES_ERR"; cnm "could not count public tables in pre-provisioned DB '$DBNAME'"; }
+  rm -f "$PREPROV_TABLES_ERR"
+  [[ "$PREPROV_TABLES" =~ ^[0-9]+$ ]] \
+    || cnm "public table count of pre-provisioned DB '$DBNAME' is not a number ('$PREPROV_TABLES')"
+  if [[ "$PREPROV_TABLES" -gt 0 ]]; then
+    cnm "pre-provisioned DB '$DBNAME' already has a public table ($PREPROV_TABLES public tables) — it must be fresh and empty; refusing to migrate it or write the reference"
+  fi
+else
 PREFLIGHT_ERR="/tmp/schema_contract_preflight_${SFX}.txt"
 if ! $PGSUPER psql -q -c 'SELECT 1;' >/dev/null 2>"$PREFLIGHT_ERR"; then
   echo "${RED}Cannot run '$PGSUPER psql' — sudo/postgres access refused. Detail:${RST}" >&2
@@ -151,6 +201,7 @@ else
 fi
 rm -f "$PROV_ERR"
 echo "Provisioned + extensions installed."
+fi
 
 MIG_LOG="/tmp/schema_contract_migrate_${SFX}.log"
 if ( cd "$MCP_DIR" && env \
@@ -168,12 +219,26 @@ fi
 FRESH="/tmp/schema_contract_fresh_${SFX}.txt"
 # Keep ONLY real fingerprint rows (drop any psql \pset confirmation echoes / blanks).
 $PGSUPER psql -d "$DBNAME" -f "$FINGERPRINT_SQL" 2>/dev/null \
-  | grep -E '^(COLUMN|CONSTRAINT|INDEX|VIEW|SEQUENCE|ENUM) ' \
+  | grep -E '^(COLUMN|CONSTRAINT|INDEX|VIEW|SEQUENCE|ENUM|TRIGGER|FUNCTION) ' \
   | LC_ALL=C sort > "$FRESH"
 LINES=$(wc -l < "$FRESH")
 echo "Canonical fingerprint extracted: ${LINES} schema objects."
 if [[ "$LINES" -lt 50 ]]; then
   cnm "fingerprint extraction produced only ${LINES} lines (expected >=50) — extraction broke, not a drift"
+fi
+
+# =============================================================================
+# EXEC — run a command against the freshly migrated disposable DB (STAGE 0c3)
+# =============================================================================
+if [[ "$MODE" == "exec" ]]; then
+  [[ "$#" -gt 0 ]] || cnm "exec mode needs a command to run"
+  hdr "schema-contract: exec against $DBNAME: $*"
+  EXEC_RC=0
+  env DATABASE_NAME="$DBNAME" DATABASE_USER="$DBUSER" DATABASE_PASSWORD="$DBPASS" \
+      DATABASE_HOST="$DBHOST" DATABASE_PORT="$DBPORT" "$@" || EXEC_RC=$?
+  [[ "$EXEC_RC" -eq 0 ]] && exit 0
+  echo "${RED}exec: command exited rc=$EXEC_RC${RST}" >&2
+  exit 1
 fi
 
 # =============================================================================
@@ -220,6 +285,8 @@ else
   echo "${YLW}If this change is INTENTIONAL (a migration legitimately changed the schema),${RST}"
   echo "${YLW}regenerate the reference and commit it with the migration:${RST}"
   echo "    bash scripts/schema-contract.sh regenerate"
+  echo "${YLW}In a confined lane (no sudo; on a fresh, empty DATABASE_NAME DB):${RST}"
+  echo '    SCHEMA_CONTRACT_PREPROVISIONED_DB="$DATABASE_NAME" SCHEMA_CONTRACT_PREPROVISIONED_USER="$DATABASE_USER" SCHEMA_CONTRACT_PREPROVISIONED_HOST="$DATABASE_HOST" bash scripts/schema-contract.sh regenerate'
   echo "${RED}##########   SCHEMA CONTRACT RED   ##########${RST}"
   exit 1
 fi

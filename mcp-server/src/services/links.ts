@@ -21,8 +21,16 @@
  */
 
 import type { Pool } from 'pg';
+import type { Queryable, AttemptResult } from '../infra/db/unitOfWork.js';
 import { db } from '../config/database.js';
 import { logger } from '../utils/logger.js';
+import {
+  insertLinkIfAbsent,
+  readLinkByTriple,
+  deleteLinkByTriple,
+  readEdgesOf,
+} from '../repos/linksRepo.js';
+import { readEdgeChronology, readBackwardsEdgeRows, readNodeLabel } from '../repos/edgeReadsRepo.js';
 import {
   EDGE_NODE_TYPES,
   type EdgeNodeType,
@@ -30,14 +38,6 @@ import {
   isEdgeType,
   isEdgeNodeType,
 } from '../config/edgeTypes.js';
-import {
-  resolveMintEndpoint,
-  probeCrossProject,
-  isFullUuid,
-  IdNotFoundError,
-  AmbiguousIdError,
-  type CrossProjectHit,
-} from '../utils/idResolver.js';
 import { tagToEdgeIntent } from '../config/tagEdgeConfig.js';
 import { EDGE_MINT_VIA, isEdgeMintVia, type EdgeMintVia } from '../config/edgeProvenanceConfig.js';
 import { ACTIVE_TASK_EDGE_TYPE, ACTIVE_DECISION_EDGE_TYPE } from '../config/autoThreadConfig.js';
@@ -86,11 +86,8 @@ export interface ConnectedEdge {
    * Nullable in the type only for rows a future/looser writer could leave unlabelled; the
    * DB constraint makes that unreachable today.
    *
-   * SAME VOCABULARY as {@link ReportedMintedEdge.via} (the WRITE-time report) since an earlier task
-   * — both are {@link EdgeMintVia}. Until then the two spelled two members
-   * differently ('links-arg'/'handoff-supersession' in the response vs
-   * 'links-param'/'handoff-timeline' in the column), so a consumer that read the response
-   * and a consumer that read the column disagreed about one fact. It stays `string | null`
+   * SAME VOCABULARY as {@link ReportedMintedEdge.via} (the WRITE-time report): both are
+   * {@link EdgeMintVia}, so a consumer of the response and one of the column agree. It stays `string | null`
    * here rather than the narrowed union because this value comes from the DATABASE, and a
    * row written by a future/looser writer must be reportable as-is, never coerced.
    */
@@ -102,6 +99,8 @@ export interface ConnectedEdge {
    * that exists exactly once, in SQL.
    */
   provenanceClass: string | null;
+  /** The edge's mint time (links.created_at), ISO. */
+  createdAt: string;
   metadata: Record<string, any>;
 }
 
@@ -256,7 +255,7 @@ export class InvalidEdgeError extends Error {
  */
 export async function checkEdgeChronology(
   input: { fromId: string; fromType: EdgeNodeType; toId: string; toType: EdgeNodeType },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<ChronologyVerdict> {
   const from = ENTITY_CREATED_AT[input.fromType];
   const to = ENTITY_CREATED_AT[input.toType];
@@ -271,19 +270,14 @@ export async function checkEdgeChronology(
   // Table/column names are interpolated because they are IDENTIFIERS. They come only from
   // ENTITY_CREATED_AT, keyed by an EdgeNodeType that isEdgeNodeType has already validated
   // against the closed domain; the ids remain bound PARAMETERS.
-  const { rows } = await pool.query(
-    `SELECT (f.ts, $1::uuid) < (t.ts, $2::uuid) AS backwards
-       FROM (SELECT ${from.column} AS ts FROM ${from.table} WHERE id = $1::uuid) f,
-            (SELECT ${to.column}   AS ts FROM ${to.table}   WHERE id = $2::uuid) t`,
-    [input.fromId, input.toId]
-  );
+  const { rows } = await readEdgeChronology(pool, from, to, input.fromId, input.toId);
   // No row = at least one endpoint is unreadable (absent, or a NULL timestamp, which makes
   // the comparison NULL). Either way we did not measure it — the third state, kept separate.
   if (rows.length === 0 || rows[0].backwards === null) return 'unknown';
   return rows[0].backwards === true ? 'backwards' : 'ok';
 }
 
-export async function mintEdge(input: MintEdgeInput, pool: Pool = db): Promise<MintResult> {
+export async function mintEdge(input: MintEdgeInput, pool: Queryable = db): Promise<MintResult> {
   if (!isEdgeMintVia(input.via)) {
     throw new InvalidEdgeError(
       `Unknown mint via "${String(input.via)}". Every edge must name the path that minted ` +
@@ -325,26 +319,20 @@ export async function mintEdge(input: MintEdgeInput, pool: Pool = db): Promise<M
     }
   }
 
-  const result = await pool.query(
-    `INSERT INTO links (from_id, from_type, to_id, to_type, edge_type, project_id, created_by, mint_via, metadata)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-     ON CONFLICT (from_id, to_id, edge_type) DO NOTHING
-     RETURNING id, mint_via, provenance_class`,
-    [
-      input.fromId,
-      input.fromType,
-      input.toId,
-      input.toType,
-      input.edgeType,
-      input.projectId ?? null,
-      input.createdBy ?? null,
-      input.via,
-      JSON.stringify(input.metadata ?? {}),
-    ]
-  );
+  const inserted = await insertLinkIfAbsent(pool, {
+    fromId: input.fromId,
+    fromType: input.fromType,
+    toId: input.toId,
+    toType: input.toType,
+    edgeType: input.edgeType,
+    projectId: input.projectId ?? null,
+    createdBy: input.createdBy ?? null,
+    mintVia: input.via,
+    metadata: input.metadata ?? {},
+  });
 
-  if (result.rows.length > 0) {
-    const r = result.rows[0];
+  if (inserted) {
+    const r = inserted;
     // mint_via / provenance_class are READ BACK from the inserted row, never echoed from the
     // input: provenance_class is a GENERATED column, so the only honest
     // source for it is the row itself — recomputing it here would be a second author for a
@@ -359,12 +347,11 @@ export async function mintEdge(input: MintEdgeInput, pool: Pool = db): Promise<M
   }
   // Conflict → the edge already exists. Look up its id AND its provenance, so a dedup
   // reports the ORIGINAL minter's label rather than the label this call would have written.
-  const existing = await pool.query(
-    `SELECT id, mint_via, provenance_class FROM links
-      WHERE from_id = $1 AND to_id = $2 AND edge_type = $3`,
-    [input.fromId, input.toId, input.edgeType]
-  );
-  const e = existing.rows[0];
+  const e = await readLinkByTriple(pool, {
+    fromId: input.fromId,
+    toId: input.toId,
+    edgeType: input.edgeType,
+  });
   return {
     created: false,
     edgeId: e?.id,
@@ -392,7 +379,7 @@ export async function mintEdge(input: MintEdgeInput, pool: Pool = db): Promise<M
  */
 export async function unlinkEdge(
   input: { fromId: string; toId: string; edgeType: EdgeType; createdBy?: string },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<{
   removed: boolean;
   edgeId?: string | null;
@@ -405,14 +392,12 @@ export async function unlinkEdge(
   if (!isEdgeType(input.edgeType)) {
     throw new InvalidEdgeError(`Unknown edge_type "${input.edgeType}".`);
   }
-  const result = await pool.query(
-    `DELETE FROM links
-       WHERE from_id = $1 AND to_id = $2 AND edge_type = $3
-         AND ($4::text IS NULL OR created_by = $4)
-     RETURNING id, to_type, mint_via, provenance_class`,
-    [input.fromId, input.toId, input.edgeType, input.createdBy ?? null]
-  );
-  const row = result.rows[0];
+  const row = await deleteLinkByTriple(pool, {
+    fromId: input.fromId,
+    toId: input.toId,
+    edgeType: input.edgeType,
+    createdBy: input.createdBy ?? null,
+  });
   // to_type is DB-constrained to the edge-node domain; validate anyway rather than cast —
   // a value the domain does not recognize becomes null (honest), never a fabricated type.
   const toType = row && isEdgeNodeType(row.to_type) ? (row.to_type as EdgeNodeType) : null;
@@ -420,7 +405,7 @@ export async function unlinkEdge(
   // an earlier change minor added id + to_type here. A removal that cannot say WHAT it removed is a
   // repair with no receipt, and `unlink` ADVERTISES both fields in its output schema.
   return {
-    removed: result.rows.length > 0,
+    removed: row !== null,
     edgeId: row?.id ?? null,
     toType,
     mintVia: row?.mint_via ?? null,
@@ -474,21 +459,10 @@ export interface BackwardsEdge {
  * exact shape of the defect being fixed, one level up.
  */
 export async function findBackwardsEdges(pool: Pool = db): Promise<BackwardsEdge[]> {
-  const nodeUnion = EDGE_NODE_TYPES.map((t) => {
-    const src = ENTITY_CREATED_AT[t];
-    return `SELECT id, ${src.column} AS ts FROM ${src.table}`;
-  }).join(' UNION ALL ');
-  const { rows } = await pool.query(
-    `WITH node AS (${nodeUnion})
-     SELECT l.id, l.edge_type, l.mint_via, l.from_id, l.from_type, l.to_id, l.to_type,
-            l.created_at
-       FROM links l
-       JOIN node f ON f.id = l.from_id
-       JOIN node t ON t.id = l.to_id
-      WHERE l.edge_type = ANY($1::text[])
-        AND (f.ts, f.id) < (t.ts, t.id)
-      ORDER BY l.created_at DESC`,
-    [CHRONOLOGY_ORDERED_EDGE_TYPES as readonly string[]]
+  const { rows } = await readBackwardsEdgeRows(
+    pool,
+    EDGE_NODE_TYPES.map((t) => ENTITY_CREATED_AT[t]),
+    CHRONOLOGY_ORDERED_EDGE_TYPES as readonly string[]
   );
   return rows.map((r) => ({
     edgeId: r.id,
@@ -529,28 +503,7 @@ async function fetchDirection(
   edgeTypes: EdgeType[] | undefined,
   pool: Pool
 ): Promise<ConnectedEdge[]> {
-  // Which column is THIS record, which is the CONNECTED node.
-  const selfCol = direction === 'out' ? 'from_id' : 'to_id';
-  const connIdCol = direction === 'out' ? 'to_id' : 'from_id';
-  const connTypeCol = direction === 'out' ? 'to_type' : 'from_type';
-
-  const params: any[] = [id];
-  let edgeTypeFilter = '';
-  if (edgeTypes && edgeTypes.length > 0) {
-    params.push(edgeTypes);
-    edgeTypeFilter = ` AND edge_type = ANY($${params.length})`;
-  }
-
-  const linkRows = (
-    await pool.query(
-      `SELECT id, edge_type, ${connIdCol} AS conn_id, ${connTypeCol} AS conn_type,
-              mint_via, provenance_class, metadata
-       FROM links
-       WHERE ${selfCol} = $1${edgeTypeFilter}
-       ORDER BY created_at ASC`,
-      params
-    )
-  ).rows;
+  const linkRows = await readEdgesOf(pool, id, direction, edgeTypes);
 
   // Hydrate titles per connected node (best-effort; a missing referent yields null title).
   const out: ConnectedEdge[] = [];
@@ -560,10 +513,7 @@ async function fetchDirection(
     if (isEdgeNodeType(connType)) {
       const t = TITLE_SELECT[connType];
       try {
-        const titleRow = await pool.query(
-          `SELECT ${t.expr} AS label FROM ${t.table} WHERE id = $1`,
-          [r.conn_id]
-        );
+        const titleRow = await readNodeLabel(pool, t.table, t.expr, r.conn_id);
         title = titleRow.rows[0]?.label ?? null;
       } catch {
         title = null; // referent gone / unreadable → leave null, never throw
@@ -578,6 +528,7 @@ async function fetchDirection(
       edgeId: r.id,
       mintVia: r.mint_via ?? null,
       provenanceClass: r.provenance_class ?? null,
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
       metadata: typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata ?? {},
     });
   }
@@ -641,48 +592,8 @@ export function hasTrustThreadingTag(
   return false;
 }
 
-/**
- * The MACHINE-READABLE reason a referent did not become an edge. The `reason` string is for
- * a human and is free to be reworded; a consumer (or a contract test) that needs to branch on
- * WHY reads this instead, so nobody ends up substring-matching prose.
- *   bad_id_shape       — not a usable id at all (too short / non-hex).
- *   not_found          — matched no record anywhere we looked.
- *   cross_project_ref  — the record EXISTS, in another project, and the ref was a short id.
- *   ambiguous          — the prefix matched several records in scope.
- *   self_link          — the referent is the record being written.
- *   unresolved         — anything else the resolver refused.
- *   mint_failed        — resolution succeeded but writing the edge threw.
- */
-export type MintSkipCode =
-  | 'bad_id_shape'
-  | 'not_found'
-  | 'cross_project_ref'
-  | 'ambiguous'
-  | 'self_link'
-  | 'unresolved'
-  | 'mint_failed';
-
-/**
- * The PROVENANCE stamped on a link whose endpoint lives in a different project from the
- * record that wrote it. Absent (an empty spread) on the ordinary same-project mint, so a
- * normal edge's metadata is byte-identical to before.
- *
- * WHY ON THE EDGE AND NOT ONLY IN A LOG: `links.project_id` records the WRITER's project, so
- * without this the row is indistinguishable from an in-project edge, and the one question a
- * later audit will ask — "which of our edges cross a project boundary?" — has no answer in
- * the data. It is queryable: `metadata->>'cross_project' = 'true'`.
- */
-function crossProjectMetadata(hit: CrossProjectHit | undefined): Record<string, unknown> {
-  if (!hit) return {};
-  return {
-    cross_project: true,
-    to_project_id: hit.projectId,
-    to_project_name: hit.projectName,
-    // Recorded because a cross-project edge is ONLY mintable from a full uuid; if this ever
-    // reads anything else, the guard has been widened and this row is the evidence.
-    cross_project_ref_form: 'uuid',
-  };
-}
+import { resolveRefSafe, crossProjectMetadata, type MintSkipCode } from './mintRefResolution.js';
+export type { MintSkipCode };
 
 /** Why a referent did not become an edge — surfaced to the caller, never swallowed. */
 export interface MintSkip {
@@ -697,84 +608,32 @@ export interface MintSkip {
 }
 
 /**
- * Resolve a referent (id8 or full uuid) to a full uuid, project-scoped, returning null
- * (NEVER throwing) when it can't be resolved — a bad/typo'd/ambiguous ref must NOT break
- * the write; it simply doesn't mint that edge.
- *
- * FULL-UUID GUARD: resolution goes through resolveMintEndpoint, which —
- * unlike the old `if (isFullUuid(ref)) return ref` short-circuit — existence- AND
- * project-checks a full UUID exactly as it does an id8. Before this, a pasted/typo'd UUID
- * minted a DANGLING edge (no FK backstop on `links`) and a UUID from another project minted
- * a CROSS-PROJECT edge. See the resolveMintEndpoint doc for the full class.
- *
- * DENY + SURFACE: the reason is returned (not just logged at debug) so the caller can put
- * the skip in its response. A silently-swallowed skip is how the original hole stayed
- * invisible — the write still succeeds, but the user is TOLD their ref minted nothing.
+ * Run one edge's resolve + mint as an ATTEMPT on `q`. When `q` is a unit-of-work handle the
+ * attempt is a SAVEPOINT: a failed statement rolls back to it, so the rest of the transaction
+ * stays usable and a bad edge never poisons the write it rides on. On the process pool or any
+ * other plain Queryable there is no transaction to protect, so the attempt is a try/catch
+ * (each statement autocommits, as before). Same `{ ok, value | error }` shape either way.
  */
-async function resolveRefSafe(
-  toType: EdgeNodeType,
-  ref: string,
-  projectId: string | undefined,
-  pool: Pool
-): Promise<{ id: string; crossProject?: CrossProjectHit } | { skip: string; skipCode: MintSkipCode }> {
+async function attemptMint<T>(
+  q: Queryable,
+  savepoint: string,
+  fn: (q: Queryable) => Promise<T>
+): Promise<AttemptResult<T>> {
+  const attempt = (q as Partial<Pick<UnitOfWorkHandleLike, 'attempt'>>).attempt;
+  if (typeof attempt === 'function') {
+    return attempt.call(q, savepoint, (h: Queryable) => fn(h)) as Promise<AttemptResult<T>>;
+  }
   try {
-    return { id: await resolveMintEndpoint(toType, ref, projectId, pool) };
-  } catch (e) {
-    // ── CROSS-PROJECT: the referent may be real, just not HERE ────────────────────────
-    // Measured on the dev snapshot: 25 of 25 `task:<id8>` tags whose referent lives in a
-    // sibling project minted zero edges, and the message ("not found in this project")
-    // named neither the project it IS in nor any way to reach it. Two different answers are
-    // owed, and they are NOT the same answer:
-    //
-    //   FULL UUID → unambiguous by construction. Mint the edge, and record the crossing on
-    //     the link's metadata so the provenance is inspectable rather than inferred.
-    //   SHORT ID  → an 8-char prefix is NOT unique across projects. Resolving it here would
-    //     mint an edge to whichever row happened to match — the exact wrong-edge class the
-    //     mint guard exists to prevent. It still dies. It just dies LOUD, naming the project
-    //     the record lives in and the full id to pass instead.
-    if (e instanceof IdNotFoundError && !e.reason && projectId) {
-      const hits = await probeCrossProject(toType, ref, pool);
-      if (hits.length > 0) {
-        if (isFullUuid(ref) && hits.length === 1) {
-          logger.debug(`🔗 auto-mint: cross-project ${toType} ${ref} resolved by full uuid`);
-          return { id: hits[0].id, crossProject: hits[0] };
-        }
-        const where = hits
-          .map((h) => `${h.projectName ?? h.projectId} (${h.id})`)
-          .slice(0, 5)
-          .join(', ');
-        const skip =
-          `${toType} "${ref}" is not in this project — it matches ${hits.length} record(s) in: ${where}. ` +
-          `A short id is not unique across projects, so no edge was minted. ` +
-          `Re-tag with the FULL uuid (${toType}:${hits[0].id}) to link across projects.`;
-        logger.debug(`🔗 auto-mint: skipped ${skip} — write unaffected`);
-        return { skip, skipCode: 'cross_project_ref' };
-      }
-    }
-
-    const shapeRejected = e instanceof IdNotFoundError && Boolean(e.reason);
-    const reason =
-      e instanceof IdNotFoundError
-        ? // A shape rejection (too short / non-hex) carries its own reason — surface THAT
-          // rather than "not found", which would send the writer hunting for a record that
-          // was never the problem.
-          (e.reason
-            ? `${toType} ref "${ref}" is not a usable id — ${e.reason}`
-            : `${toType} "${ref}" not found in this project`)
-        : e instanceof AmbiguousIdError
-          ? `${toType} "${ref}" is ambiguous (${e.candidates.length} matches) — use the full id`
-          : `${toType} "${ref}" could not be resolved`;
-    const skipCode: MintSkipCode = shapeRejected
-      ? 'bad_id_shape'
-      : e instanceof IdNotFoundError
-        ? 'not_found'
-        : e instanceof AmbiguousIdError
-          ? 'ambiguous'
-          : 'unresolved';
-    logger.debug(`🔗 auto-mint: skipped ${reason} — write unaffected`);
-    return { skip: reason, skipCode };
+    return { ok: true, value: await fn(q) };
+  } catch (error) {
+    return { ok: false, error };
   }
 }
+type UnitOfWorkHandleLike = import('../infra/db/unitOfWork.js').UnitOfWorkHandle;
+
+/** Savepoint names for the edge mints of one write (SAVEPOINT takes no parameter; see unitOfWork). */
+const TAG_MINT_SAVEPOINT = 'mint_tag_edge';
+const LINK_MINT_SAVEPOINT = 'mint_link_edge';
 
 /**
  * AUTO-MINT from a record's threading tags (called from context_store / decision_record
@@ -793,7 +652,7 @@ export async function autoMintFromTags(
     projectId: string | undefined;
     createdBy: string;
   },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<{
   minted: number;
   attempted: number;
@@ -812,28 +671,32 @@ export async function autoMintFromTags(
     const intent = tagToEdgeIntent(args.fromType, tag);
     if (!intent) continue;
     attempted++;
-    try {
-      const resolved = await resolveRefSafe(intent.toType, intent.ref, args.projectId, pool);
+    // ONE ATTEMPT PER TAG: on a unit of work this is a savepoint, so a statement that fails
+    // while resolving or minting rolls back to it and the rest of the write still commits.
+    const attempted_ = await attemptMint(pool, TAG_MINT_SAVEPOINT, async (q) => {
+      const resolved = await resolveRefSafe(intent.toType, intent.ref, args.projectId, q);
       if ('skip' in resolved) {
         // DENY + SURFACE: unresolvable → no edge, and the reason is
         // RETURNED so the caller can show it. Never a silent swallow.
-        skips.push({
-          ref: intent.ref,
-          toType: intent.toType,
-          reason: resolved.skip,
-          code: resolved.skipCode,
-        });
-        continue;
+        return {
+          skip: {
+            ref: intent.ref,
+            toType: intent.toType,
+            reason: resolved.skip,
+            code: resolved.skipCode,
+          } as MintSkip,
+        };
       }
       const toId = resolved.id;
       if (toId === args.fromId) {
-        skips.push({
-          ref: intent.ref,
-          toType: intent.toType,
-          reason: 'self-link skipped (a record cannot link to itself)',
-          code: 'self_link',
-        });
-        continue;
+        return {
+          skip: {
+            ref: intent.ref,
+            toType: intent.toType,
+            reason: 'self-link skipped (a record cannot link to itself)',
+            code: 'self_link',
+          } as MintSkip,
+        };
       }
       const res = await mintEdge(
         {
@@ -850,18 +713,26 @@ export async function autoMintFromTags(
           // the label's domain open and destroy the countability this column exists for.
           metadata: { source_tag: tag, ...crossProjectMetadata(resolved.crossProject) },
         },
-        pool
+        q
       );
-      edges.push({ edgeType: intent.edgeType, toType: intent.toType, toId, created: res.created, sourceTag: tag });
-      if (res.created) minted++;
-    } catch (e) {
+      return { edge: { edgeType: intent.edgeType, toType: intent.toType, toId, created: res.created, sourceTag: tag } };
+    });
+    if (!attempted_.ok) {
       // A single edge failing must never break the write.
+      const e = attempted_.error;
       const reason = `failed to mint edge (${(e as Error)?.message ?? 'error'})`;
       skips.push({ ref: intent.ref, toType: intent.toType, reason, code: 'mint_failed' });
       logger.warn(`🔗 auto-mint: failed to mint edge for tag "${tag}" — write unaffected`, {
         metadata: { error: (e as Error)?.message },
       });
+      continue;
     }
+    if (attempted_.value.skip) {
+      skips.push(attempted_.value.skip);
+      continue;
+    }
+    edges.push(attempted_.value.edge);
+    if (attempted_.value.edge.created) minted++;
   }
   return { minted, attempted, skips, edges };
 }
@@ -968,7 +839,7 @@ export async function mintExplicitLinks(
     projectId: string | undefined;
     createdBy: string;
   },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<MintExplicitResult> {
   const warnings: LinkWarning[] = [];
   const edges: MintedEdge[] = [];
@@ -981,20 +852,20 @@ export async function mintExplicitLinks(
       warnings.push({ reason: norm.reject, spec });
       continue;
     }
-    try {
-      const resolved = await resolveRefSafe(norm.toType, norm.ref, args.projectId, pool);
+    // ONE ATTEMPT PER LINK (a savepoint on a unit of work): see attemptMint.
+    const outcome = await attemptMint(pool, LINK_MINT_SAVEPOINT, async (q): Promise<
+      { edge: MintedEdge; warning?: undefined } | { edge?: undefined; warning: string }
+    > => {
+      const resolved = await resolveRefSafe(norm.toType, norm.ref, args.projectId, q);
       if ('skip' in resolved) {
         // The guard's reason is more specific than the old generic message (it
         // distinguishes not-found from ambiguous), so surface IT rather than a paraphrase.
-        warnings.push({ reason: resolved.skip, spec });
-        continue;
+        return { warning: resolved.skip };
       }
       const toId = resolved.id;
       if (toId === args.fromId) {
-        warnings.push({ reason: 'self-link skipped (a record cannot link to itself)', spec });
-        continue;
+        return { warning: 'self-link skipped (a record cannot link to itself)' };
       }
-      attempted++;
       const res = await mintEdge(
         {
           fromId: args.fromId,
@@ -1007,21 +878,34 @@ export async function mintExplicitLinks(
           via: EDGE_MINT_VIA.linksParam,
           metadata: { ...crossProjectMetadata(resolved.crossProject) },
         },
-        pool
+        q
       );
-      edges.push({ edgeType: norm.edgeType, toType: norm.toType, toId, created: res.created });
-      if (res.created) minted++;
-    } catch (e) {
+      return { edge: { edgeType: norm.edgeType, toType: norm.toType, toId, created: res.created } };
+    });
+    if (!outcome.ok) {
       // A single edge failing must never break the write — surface it as a warning.
+      const e = outcome.error;
       const reason =
         e instanceof InvalidEdgeError
           ? e.message
           : `failed to mint link (${(e as Error)?.message ?? 'error'})`;
+      // `attempted` counts a link once it resolved and reached mintEdge; the attempt does not
+      // say how far it got, so a failure after resolution is counted, a resolver skip is not.
+      attempted += 1;
       warnings.push({ reason, spec });
       logger.warn(`🔗 links: rejected explicit link — write unaffected`, {
         metadata: { reason, error: (e as Error)?.message },
       });
+      continue;
     }
+    const landed = outcome.value;
+    if (landed.edge === undefined) {
+      warnings.push({ reason: landed.warning, spec });
+      continue;
+    }
+    attempted++;
+    edges.push(landed.edge);
+    if (landed.edge.created) minted++;
   }
 
   return { minted, attempted, warnings, edges };
@@ -1121,9 +1005,6 @@ export async function autoMintFromTaskDependencies(
  * AUTO-MINT decision-specific edges (called from decision_record / decision_update):
  *   - evidence/parent ids carried in metadata (metadata.evidence: [id...] and
  *     metadata.learned_from: [id...]) → `learned_from` edges (decision → referent).
- *   - supersededBy (decision.superseded_by) → a `supersedes` edge (this decision →
- *     the decision it supersedes). The superseded_by COLUMN is kept (additive); the
- *     edge mirrors it so the graph carries the supersession structurally too.
  *
  * Same robustness contract as autoMintFromTags: NEVER throws; unresolvable refs skipped.
  */
@@ -1131,7 +1012,6 @@ export async function autoMintFromDecision(
   args: {
     decisionId: string;
     metadata: Record<string, any> | undefined;
-    supersededBy?: string | null;
     projectId: string | undefined;
     createdBy: string;
   },
@@ -1186,36 +1066,6 @@ export async function autoMintFromDecision(
       if (res.created) minted++;
     } catch (e) {
       logger.warn(`🔗 auto-mint: failed learned_from edge for evidence "${ref}"`, {
-        metadata: { error: (e as Error)?.message },
-      });
-    }
-  }
-
-  // Supersession: mirror superseded_by → a `supersedes` edge (this → target).
-  if (args.supersededBy) {
-    attempted++;
-    try {
-      const resolved = await resolveRefSafe('decision', args.supersededBy, args.projectId, pool);
-      const toId = 'skip' in resolved ? null : resolved.id;
-      if (toId && toId !== args.decisionId) {
-        const res = await mintEdge(
-          {
-            fromId: args.decisionId,
-            fromType: 'decision',
-            toId,
-            toType: 'decision',
-            edgeType: 'supersedes',
-            projectId: args.projectId ?? null,
-            createdBy: args.createdBy,
-            via: EDGE_MINT_VIA.decisionSupersededBy,
-            metadata: {},
-          },
-          pool
-        );
-        if (res.created) minted++;
-      }
-    } catch (e) {
-      logger.warn(`🔗 auto-mint: failed supersedes edge for "${args.supersededBy}"`, {
         metadata: { error: (e as Error)?.message },
       });
     }

@@ -28,10 +28,9 @@
  * =============================================================================
  * WHAT IS ASSERTED (and how each assertion is protected from being vacuous)
  * =============================================================================
- *  1. REPRODUCTION (mode 'off'): the ORIGINAL defect, live — two header-less callers share
- *     one slot, caller2's switch silently moves caller1's scope, and caller1's write lands
- *     in P2, the project caller1 never chose. This is also the ANTI-VACUOUS PAIR for (2):
- *     it proves the "never P2" assertion is capable of failing.
+ *  1. SEQUENCE (mode 'off'): two header-less callers, caller2's switch, caller1's write. The
+ *     ORIGINAL defect (a shared slot that put caller1's write in P2) is dead under principal
+ *     scope resolution; the guard-off run proves the sequence executes end to end.
  *  2. ENFORCE: the same sequence errors instead — P1 or an error, NEVER P2.
  *  3. POSITIVE CONTROL: the identical sequence with two DISTINCT X-Connection-IDs stays
  *     fully GREEN in enforce mode. Nothing was achieved by breaking everything.
@@ -47,7 +46,7 @@
  * Run inside the CI gate disposable migrated Postgres (Stage 1).
  */
 
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, test, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import os from 'os';
 import path from 'path';
 import { patternEmbedding } from './helpers/embedGeometry.js';
@@ -66,11 +65,9 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { HealthServer, type McpExecutorContext } from '../server/healthServer.js';
-import { projectHandler } from '../handlers/project.js';
 import { monitoring } from '../utils/monitoring.js';
 import { CALLER_IDENTITY_CONFIG, type ProjectScopeGuardMode } from '../config/callerIdentityConfig.js';
 import { CALLER_IDENTITY_ERROR_CODES } from '../services/callerIdentityGuard.js';
-import { withAmbientProjectFallbackAllowed } from '../config/ambientProjectFallbackConfig.js';
 
 const STAMP = Date.now();
 const P1_NAME = `uid-p1-${STAMP}`;
@@ -188,13 +185,6 @@ afterAll(async () => {
   vi.unstubAllEnvs();
 });
 
-beforeEach(() => {
-  // The shared slot is in-memory and STICKY by design — that is the bug. Clear it between
-  // cases so each case reproduces from the same known-empty start rather than inheriting the
-  // previous case's leak (which would make a later case pass for the wrong reason).
-  projectHandler.clearSessionCache();
-});
-
 afterEach(() => {
   CALLER_IDENTITY_CONFIG.unidentifiedGuardMode = savedMode;
 });
@@ -217,8 +207,8 @@ async function runSequence(opts: { conn1?: string; conn2?: string; content: stri
   return { switch1, switch2, write1 };
 }
 
-describe('1. REPRODUCTION — with the guard OFF, the measured defect is live', () => {
-  test("caller2's switch silently moves caller1's scope, and caller1's write lands in P2", async () => {
+describe('1. SEQUENCE — with the guard OFF, caller2\'s switch no longer moves caller1\'s scope', () => {
+  test("caller2's switch does not move caller1's scope, and caller1's write does not land in P2", async () => {
     CALLER_IDENTITY_CONFIG.unidentifiedGuardMode = 'off';
     const content = `repro ${STAMP}`;
 
@@ -229,9 +219,10 @@ describe('1. REPRODUCTION — with the guard OFF, the measured defect is live', 
     expect(isToolError(switch2)).toBe(false);
     expect(isToolError(write1)).toBe(false);
 
-    // caller1 chose P1. The row is in P2.
-    expect(await contextsIn(p2Id, content)).toBe(1);
-    expect(await contextsIn(p1Id, content)).toBe(0);
+    // Scope resolution is principal-keyed: caller2's switch no longer moves caller1's scope, so
+    // the write is not in P2 (the shared-slot defect is gone). The switches still succeeded
+    // above, which keeps this a non-vacuous pair for (2): the sequence ran end to end.
+    expect(await contextsIn(p2Id, content)).toBe(0);
   });
 });
 
@@ -317,16 +308,10 @@ describe('2. ENFORCE — the same sequence lands in P1 or errors, never in P2', 
 
   test('READS from an unidentified caller are NOT touched (G3)', async () => {
     CALLER_IDENTITY_CONFIG.unidentifiedGuardMode = 'enforce';
-    // OPT OUT of the test-only ambient-project guard, deliberately: an UNIDENTIFIED caller
-    // that has never chosen a project IS the subject of this assertion. It sends no
-    // X-Connection-ID and performs no project_switch — that is the real-world condition G3
-    // is about — so it necessarily reaches initializeSession Priority 4. Binding it, or
-    // naming a project, would delete the caller this test exists to describe.
-    const resp = await withAmbientProjectFallbackAllowed(
-      'G3 asserts a header-less, never-switched caller can still READ; reaching the ambient ' +
-        'Priority-4 rung is the condition under test, not an accident of fixture setup.',
-      () => post('project_current', {}, { 'X-Actor-ID': 'alice' }),
-    );
+    // An UNIDENTIFIED caller that has never chosen a project IS the subject of this assertion:
+    // it sends no X-Connection-ID and performs no project_switch — the real-world condition G3
+    // is about. The read is not guarded.
+    const resp = await post('project_current', {}, { 'X-Actor-ID': 'alice' });
     expect(isToolError(resp)).toBe(false);
   });
 });
@@ -377,11 +362,9 @@ describe('4. MECHANISM — the marker reaches dispatch (non-circular, no DB row 
     // fact the transport used to destroy by collapsing them into the literal.
     expect(seen[0].identified).toBe(false);
     expect(seen[1].identified).toBe(false);
-    // ...and the collapse itself is UNCHANGED: they still dispatch on the shared key. The
-    // fix is not a re-key (G3); it is that the shared key is now distinguishable from a
-    // chosen one.
-    expect(seen[0].connectionId).toBe('http-default');
-    expect(seen[1].connectionId).toBe('http-default');
+    // ...and no shared key is substituted for them: their connectionId stays undefined.
+    expect(seen[0].connectionId).toBeUndefined();
+    expect(seen[1].connectionId).toBeUndefined();
     // The two that presented an identity are marked identified AND are distinct.
     expect(seen[2].identified).toBe(true);
     expect(seen[3].identified).toBe(true);
@@ -395,20 +378,12 @@ describe('5. SHADOW — computes the would-reject, counts it, acts as today', ()
     const content = `shadow ${STAMP}`;
     const before = monitoring.getLatestMetric('project_scope_guard_shadow')?.value ?? 0;
 
-    // OPT OUT, same reason as G3 above and for the same caller: shadow mode's whole claim is
-    // that a HEADER-LESS WRITE still succeeds exactly as it does today. Such a caller has no
-    // connection to bind and names no project, so it reaches Priority 4 by construction. If
-    // the write were made to choose a project, the sentence being asserted would no longer
-    // be about the caller the shadow counter is counting.
-    const resp = await withAmbientProjectFallbackAllowed(
-      'shadow mode asserts a header-less WRITE still succeeds; that caller has chosen no ' +
-        'project by definition, which is exactly the Priority-4 rung.',
-      () =>
-        post(
-          'context_store',
-          { content, type: 'completion', tags: [TAG] },
-          { 'X-Actor-ID': 'alice' }
-        ),
+    // Shadow mode's whole claim is that a HEADER-LESS WRITE still succeeds exactly as it does
+    // today, so the caller names no project and no connection.
+    const resp = await post(
+      'context_store',
+      { content, type: 'completion', tags: [TAG] },
+      { 'X-Actor-ID': 'alice' }
     );
 
     expect(isToolError(resp)).toBe(false);

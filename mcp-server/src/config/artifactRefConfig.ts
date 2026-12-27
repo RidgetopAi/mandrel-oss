@@ -47,7 +47,7 @@
  * FAIL-CLOSED BY CONSTRUCTION (a past incident — "unrecognized ⇒ loud RED, never a silent pass")
  * ═══════════════════════════════════════════════════════════════════════════════════
  * A config'd allow-list is only a guard if the UNRECOGNIZED case is a stop. Two rules make
- * that structural here, and both are enforced in services/artifactRef.ts:
+ * that structural here, and both are enforced in config/artifactRef.ts:
  *   1. An `artifactType` is usable only if it is BOTH in `allowedArtifactTypes` AND has a
  *      REQUIRED-FIELD PROFILE below. Env-adding a type without a profile does not silently
  *      admit an unverifiable artifact — it is a loud rejection naming the missing profile.
@@ -265,7 +265,7 @@ export interface ArtifactRefConfig {
    * could plant it.
    *
    * DEFENCE IN DEPTH — these patterns are defence 1 of 2. Defence 2 (shell-quoting every
-   * record-derived value at emission, services/artifactRef.ts) is INDEPENDENT on purpose:
+   * record-derived value at emission, config/artifactRef.ts) is INDEPENDENT on purpose:
    * these patterns are env-overridable, so widening one by config must not be able to re-open
    * the hole on its own.
    *

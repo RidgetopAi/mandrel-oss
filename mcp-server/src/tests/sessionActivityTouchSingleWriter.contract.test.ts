@@ -46,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
+import { principalCtx } from './helpers/principalCtx.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { SessionTracker } from '../services/session/SessionTracker.js';
@@ -180,7 +181,7 @@ describe('an earlier change: session liveness has ONE writer and ONE throttle', 
   test(`${BURST} context_store WRITES through the shipped surface cost ONE UPDATE, not ${BURST + 1}`, async () => {
     const c = conn('ctx-burst');
     const sessionId = await plantSession(c, 'active', SESSION_CONFIG.activityTouchMinIntervalSec + 300);
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: c, actor: 'builder' } as any);
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(c, 'toucher'));
     resetActivityTouchState();
     ActiveSessionStore.set(sessionId, c);
 
@@ -193,7 +194,7 @@ describe('an earlier change: session liveness has ONE writer and ONE throttle', 
           const r = await routeExecutor(
             'context_store',
             { content: `an earlier change write burst ${i}`, type: 'completion', tags: ['atsw'] },
-            { connectionId: c, actor: 'builder' } as any
+            principalCtx(c, 'toucher')
           );
           expect(r.isError, 'the write itself must succeed — a failed write proves nothing').not.toBe(true);
         }
@@ -496,39 +497,38 @@ describe('an earlier change guard: SessionRepo.touchActivity has exactly ONE cal
     ).toEqual([REPO_FILE]);
   });
 
-  test('inside SessionRepo.ts every SQL writer of last_activity_at is one of the FOUR named, intended ones', () => {
+  test('inside SessionRepo.ts every SQL writer of last_activity_at is one of the THREE named, intended ones', () => {
     const sql = readCode(path.join(SRC_ROOT, REPO_FILE));
     const occurrences = (sql.match(/last_activity_at\s*=/g) ?? []).length;
 
-    // The four, each named with the fact it writes and why it is not the heartbeat:
+    // The three, each named with the fact it writes and why it is not the heartbeat:
     //   1. touchActivity()      — THE LIVENESS HEARTBEAT. The one this task governs:
     //                             throttled via activityTouch, `WHERE status='active'`.
-    //   2. reactivate()         — the resolver's RE-ATTACH. Flips status AND refreshes
-    //                             the timestamp under the re-attach-window policy;
-    //                             deliberately outside the throttle, a different fact.
-    //   3. updateActivityCount()— recomputes activity_count from session_activities
+    //   (reactivate() — the resolver's RE-ATTACH — USED to be a writer here
+    //    removed it: a re-attach is triggered by reads and must not make a session Live.)
+    //   2. updateActivityCount()— recomputes activity_count from session_activities
     //                             (REST analytics path).                    ← see FINDING
-    //   4. applyCounterDelta()  — the 30s counter flush / endSession finalize.
+    //   3. applyCounterDelta()  — the 30s counter flush / endSession finalize.
     //                                                                        ← see FINDING
     // FINDING (an earlier task report, raised to the coordinator, NOT fixed here): 3 and 4 also
     // advance last_activity_at, unthrottled and with NO `status = 'active'` predicate,
     // so they can freshen a dormant/ended row. They are counter-persistence statements,
     // not heartbeats; splitting the liveness bump out of them changes REST analytics and
     // finalize semantics and belongs in its own scoped change. This guard pins them so
-    // the population stays four and a FIFTH writer cannot appear unnoticed.
+    // the population stays three and a FIFTH writer cannot appear unnoticed.
     expect(
       occurrences,
       'a fifth SQL writer of sessions.last_activity_at is a fifth policy for one fact — ' +
         'route it through activityTouch.noteSessionActivity or name it here with a reason'
-    ).toBe(4);
+    ).toBe(3);
 
     // Anchor each of the two policy-bearing ones by its actual statement, so the count
-    // above cannot be satisfied by four copies of something else.
+    // above cannot be satisfied by three copies of something else.
     expect(sql, '1. the throttled heartbeat, status-guarded').toMatch(
       /UPDATE sessions SET last_activity_at = CURRENT_TIMESTAMP WHERE id = \$1 AND status = 'active'/
     );
-    expect(sql, '2. the re-attach, which alone may change status').toMatch(
-      /SET status = 'active', last_activity_at = CURRENT_TIMESTAMP/
+    expect(sql, '2. the re-attach flips status ONLY — it must not advance liveness').toMatch(
+      /SET status = 'active'\s+WHERE id = \$1 AND ended_at IS NULL/
     );
   });
 });

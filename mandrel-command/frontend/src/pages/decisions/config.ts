@@ -8,6 +8,7 @@
  * `config/graphEdges` module (not re-copied) and re-exported for the ThreadBox.
  */
 import type { BadgeVariant } from '../../components/ui';
+import type { OutcomeStatus } from '@mandrel/contracts';
 
 export { edgeLabel, kindDotVar, EDGE_LABELS, KIND_DOT_VAR } from '../../config/graphEdges';
 
@@ -90,7 +91,7 @@ export function impactDotVar(impact: string | undefined | null): string {
  * outcomeStatus → { label, dot CSS var }. The learning-loop verdict shown as the list's
  * outcome chip + the reader's outcome pill. Humanized labels (never a raw slug).
  */
-export const OUTCOME_META: Record<string, { label: string; dotVar: string }> = {
+export const OUTCOME_META: Record<OutcomeStatus, { label: string; dotVar: string }> = {
   successful: { label: 'successful', dotVar: '--green' },
   too_early: { label: 'too early', dotVar: '--blue' },
   mixed: { label: 'mixed', dotVar: '--amber' },
@@ -100,11 +101,11 @@ export const OUTCOME_META: Record<string, { label: string; dotVar: string }> = {
 
 export function outcomeLabel(outcome: string | undefined | null): string {
   if (!outcome) return 'unknown';
-  return OUTCOME_META[outcome]?.label ?? outcome.replace(/_/g, ' ');
+  return (OUTCOME_META as Record<string, { label: string; dotVar: string }>)[outcome]?.label ?? outcome.replace(/_/g, ' ');
 }
 export function outcomeDotVar(outcome: string | undefined | null): string {
   if (!outcome) return '--tx-3';
-  return OUTCOME_META[outcome]?.dotVar ?? '--tx-3';
+  return (OUTCOME_META as Record<string, { label: string; dotVar: string }>)[outcome]?.dotVar ?? '--tx-3';
 }
 
 /**
@@ -120,14 +121,16 @@ export const TYPE_FACETS = [
   { value: 'pattern', label: 'pattern' },
 ] as const;
 
-/** The outcome-filter dropdown options (the mock's "Outcome" select). */
-export const OUTCOME_FILTER_OPTIONS = [
+/**
+ * The outcome-filter dropdown options (the mock's "Outcome" select): 'all', then one option
+ * per outcome in the chip map's key order, labelled with the chip's label capitalised.
+ */
+export const OUTCOME_FILTER_OPTIONS: ReadonlyArray<{ value: 'all' | OutcomeStatus; label: string }> = [
   { value: 'all', label: 'All outcomes' },
-  { value: 'successful', label: 'Successful' },
-  { value: 'too_early', label: 'Too early' },
-  { value: 'mixed', label: 'Mixed' },
-  { value: 'failed', label: 'Failed' },
-  { value: 'unknown', label: 'Unknown' },
-] as const;
+  ...(Object.keys(OUTCOME_META) as OutcomeStatus[]).map((value) => ({
+    value,
+    label: OUTCOME_META[value].label.charAt(0).toUpperCase() + OUTCOME_META[value].label.slice(1),
+  })),
+];
 
 export type OutcomeFilterValue = (typeof OUTCOME_FILTER_OPTIONS)[number]['value'];

@@ -1,8 +1,17 @@
 /**
  * Decision OpenAPI Schemas
  */
+import { DECISION_STATUSES, OUTCOME_STATUSES } from '@mandrel/contracts';
 
 export const decisionSchemas = {
+  // The lifecycle status list, declared once in @mandrel/contracts. Routes that take it as
+  // a parameter $ref this component rather than listing the values.
+  DecisionStatus: {
+    type: 'string',
+    enum: [...DECISION_STATUSES],
+    description: 'Decision lifecycle status'
+  },
+
   DecisionEntity: {
     allOf: [
       { $ref: '#/components/schemas/BaseEntity' },
@@ -19,11 +28,11 @@ export const decisionSchemas = {
           },
           status: {
             type: 'string',
-            enum: ['active', 'under_review', 'superseded', 'deprecated']
+            enum: [...DECISION_STATUSES]
           },
           outcomeStatus: {
             type: 'string',
-            enum: ['unknown', 'successful', 'failed', 'mixed', 'too_early'],
+            enum: [...OUTCOME_STATUSES],
             description: 'Lifecycle outcome assessment'
           },
           outcomeNotes: { type: 'string' },
@@ -93,7 +102,7 @@ export const decisionSchemas = {
       },
       status: {
         type: 'string',
-        enum: ['active', 'under_review', 'superseded', 'deprecated'],
+        enum: [...DECISION_STATUSES],
         default: 'active'
       },
       tags: {
@@ -117,11 +126,11 @@ export const decisionSchemas = {
       },
       status: {
         type: 'string',
-        enum: ['active', 'under_review', 'superseded', 'deprecated']
+        enum: [...DECISION_STATUSES]
       },
       outcomeStatus: {
         type: 'string',
-        enum: ['unknown', 'successful', 'failed', 'mixed', 'too_early']
+        enum: [...OUTCOME_STATUSES]
       },
       outcomeNotes: { type: 'string' },
       lessonsLearned: { type: 'string' },

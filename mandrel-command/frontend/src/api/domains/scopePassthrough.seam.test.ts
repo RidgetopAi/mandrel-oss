@@ -162,16 +162,11 @@ const CASES: ReadonlyArray<readonly [string, (cfg: AxiosRequestConfig) => Promis
   ['sessions.contextsByActor', (c) => api.sessions.contextsByActor({ days: 30 }, c)],
   ['sessions.get', (c) => api.sessions.get('sess-1', c)],
   ['sessions.current', (c) => api.sessions.current(c)],
-  ['sessions.update', (c) => api.sessions.update('sess-1', {} as never, c)],
-  ['sessions.start', (c) => api.sessions.start({}, c)],
-  ['sessions.end', (c) => api.sessions.end('sess-1', c)],
   ['sessions.active', (c) => api.sessions.active(c)],
   ['sessions.files', (c) => api.sessions.files('sess-1', c)],
-  ['sessions.syncFiles', (c) => api.sessions.syncFiles('sess-1', c)],
 
   // ── projects ──
   ['projects.list', (c) => api.projects.list(c)],
-  ['projects.watchable', (c) => api.projects.watchable(c)],
   ['projects.get', (c) => api.projects.get('proj-1', c)],
   ['projects.create', (c) => api.projects.create({ name: 'n' } as never, c)],
   ['projects.update', (c) => api.projects.update('proj-1', {}, c)],
@@ -180,8 +175,7 @@ const CASES: ReadonlyArray<readonly [string, (cfg: AxiosRequestConfig) => Promis
   ['projects.insights', (c) => api.projects.insights('proj-1', c)],
   ['projects.sessions', (c) => api.projects.sessions('proj-1', c)],
   ['projects.allSessions', (c) => api.projects.allSessions({}, c)],
-  ['projects.setPrimary', (c) => api.projects.setPrimary('proj-1', c)],
-  ['projects.clearPrimary', (c) => api.projects.clearPrimary(c)],
+  ['projects.latestSession', (c) => api.projects.latestSession(c)],
 
   // ── dashboard ──
   ['dashboard.stats', (c) => api.dashboard.stats(c)],
@@ -199,6 +193,8 @@ const CASES: ReadonlyArray<readonly [string, (cfg: AxiosRequestConfig) => Promis
   // hazard as getResumeThread.
   ['treewalker.getTrunk', (c) => api.treewalker.getTrunk(c)],
   ['treewalker.getBranches', (c) => api.treewalker.getBranches(c)],
+  ['treewalker.pin', (c) => api.treewalker.pin('spine-1', c)],
+  ['treewalker.unpin', (c) => api.treewalker.unpin('spine-1', c)],
   // Why: header-scoped like the rest; a foreign record is a 404, not a leak.
   ['treewalker.getWhy', (c) => api.treewalker.getWhy('record-1', c)],
 ];
@@ -285,6 +281,7 @@ describe('guards its own population', () => {
    *                    (api/domains/embedding.ts `scoped()`); a second channel would be
    *                    two sources of truth for one request.
    *  - feedback/meta/monitoring — instance-wide surfaces with no project axis.
+   *  - mcpTools      — the availability ping through the MCP relay; no project axis.
    *  - resolve.*     — NOT "no project axis": this is the `/r/<id8>` short-link surface and
    *                    it is emphatically project-relevant. It is excluded because it is a
    *                    DELIBERATE GLOBAL read — it must resolve an id belonging to ANY
@@ -299,7 +296,7 @@ describe('guards its own population', () => {
    *                    tokens act across every project the user may see, so a page project
    *                    has nothing to say about them — same axis as users.*.
    */
-  const UNSCOPED_DOMAINS = ['auth', 'users', 'apiTokens', 'embedding', 'feedback', 'meta', 'monitoring', 'resolve'];
+  const UNSCOPED_DOMAINS = ['auth', 'users', 'apiTokens', 'embedding', 'feedback', 'meta', 'monitoring', 'resolve', 'mcpTools'];
 
   /**
    * Covered by ANOTHER stream's guard, named here so this file's silence is deliberate

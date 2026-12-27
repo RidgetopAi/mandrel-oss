@@ -18,19 +18,10 @@
  *
  * RESOLVABILITY (grounded, not assumed): this set must be a SUBSET of what the Command UI
  * resolver can actually resolve, or we emit links that 404 — worse than no link.
- * The resolver's own enumeration is `RESOLVABLE_TYPES` in
- * mandrel-command/backend/src/utils/idResolver.ts. As of an earlier task that is
- * context / task / decision / session / project, and the list below matches it exactly.
- * `isResolvableRecordType()` gates the mixed-type surfaces (e.g. smart_search).
- *
- * ⚠️ THIS LIST CANNOT IMPORT THE RESOLVER'S LIST — the two live on opposite sides of a
- * tsconfig rootDir boundary (the same boundary documented at length in idResolver.ts and
- * searchPredicates.ts), so this is a deliberate mirror, not an accident. It is a genuine
- * second copy and it can drift silently: this file used to say "session/project would 404"
- * for the two weeks between the resolver shipping three types and this task adding two more.
- * The guard against that drift is the cross-boundary parity test in
- * mcp-server/src/tests/commandUrlConfig.unit.test.ts, which READS the backend file and fails
- * if the two enumerations diverge. If you change either list, that test is what catches you.
+ * The set is declared ONCE, in @mandrel/contracts (RESOLVABLE_RECORD_TYPES); the Command
+ * backend resolver and frontend client import the same declaration, so the two sides cannot
+ * drift. This module re-exports it. `isResolvableRecordType()` gates the mixed-type surfaces
+ * (e.g. smart_search).
  */
 
 /**
@@ -121,19 +112,8 @@ export const COMMAND_BASE_URL = resolveCommandBaseUrl();
  * only types we may safely linkify). Kept as one named set so the mixed-type surfaces read
  * the SAME truth as the resolver — no drifting copies.
  */
-export const RESOLVABLE_RECORD_TYPES = [
-  'context',
-  'task',
-  'decision',
-  'session',
-  'project',
-] as const;
-export type ResolvableRecordType = (typeof RESOLVABLE_RECORD_TYPES)[number];
-
-/** True if `type` is a record type the `/r/:id` resolver can resolve (safe to linkify). */
-export function isResolvableRecordType(type: string | undefined | null): boolean {
-  return typeof type === 'string' && (RESOLVABLE_RECORD_TYPES as readonly string[]).includes(type);
-}
+export { RESOLVABLE_RECORD_TYPES, isResolvableRecordType } from '@mandrel/contracts';
+export type { ResolvableRecordType } from '@mandrel/contracts';
 
 /**
  * The id8 form used in a permalink: the first 8 chars of a record UUID. The `/r/:id` resolver

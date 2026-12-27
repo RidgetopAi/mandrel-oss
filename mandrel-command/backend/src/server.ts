@@ -5,7 +5,7 @@ import morgan from 'morgan';
 
 import config from './config/environment';
 import { logger, morganLogStream } from './config/logger';
-import { initializeDatabase } from './database/connection';
+import { initializeDatabase, db } from './database/connection';
 // import { backendPool } from './database/poolManager'; // Temporarily commented out
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { correlationMiddleware } from './middleware/correlationId';
@@ -14,6 +14,7 @@ import { projectContextMiddleware } from './middleware/project';
 import { requestMonitoringMiddleware } from './middleware/requestMonitoring';
 import { dbEvents } from './services/dbEvents';
 import { sseService } from './services/sse';
+import { OpEventFeed } from './services/opEventFeed';
 import apiRoutes from './routes';
 import resolveRoutes from './routes/resolve';
 import resolveJsonRoutes from './routes/resolveJson';
@@ -21,11 +22,15 @@ import { ensureFeatureFlags } from './utils/featureFlags';
 import { declareIntentionallyUnauthenticated } from './middleware/authz';
 import { bodyParsingAfterAuth } from './middleware/bodyParsing';
 import { portManager } from './utils/portManager';
+import { assertContractsLinked } from './config/contractsLink';
 
 /**
  * AIDIS Command Backend Server
  * REST API server for AIDIS database administration
  */
+
+// Fail the boot (silently otherwise) if the shared-contracts workspace link is broken.
+assertContractsLinked();
 
 const app = express();
 
@@ -153,6 +158,8 @@ async function startServer(): Promise<void> {
     logger.info('Database initialized successfully');
 
     // Start DB Events Listener for SSE
+    sseService.attachReplaySource(db);
+    dbEvents.attachFeed(new OpEventFeed(db, (frame) => sseService.broadcastOpEvent(frame)));
     await dbEvents.start();
     logger.info('DB Events Listener started for SSE');
 
@@ -169,8 +176,6 @@ async function startServer(): Promise<void> {
     const server = app.listen(assignedPort, async () => {
       const actualPort = (server.address() as any)?.port || assignedPort;
 
-      // Register the service with its actual port
-      await portManager.registerService(serviceName, actualPort, '/api/health');
       await portManager.logPortConfiguration(serviceName, actualPort);
 
       logger.info('AIDIS Command Backend started successfully', {
@@ -207,9 +212,6 @@ async function startServer(): Promise<void> {
       // Stop DB Events Listener
       await dbEvents.stop();
       logger.info('DB Events Listener stopped');
-
-      // Unregister from port registry
-      await portManager.unregisterService(serviceName);
 
       server.close(() => {
         logger.info('HTTP server closed successfully');

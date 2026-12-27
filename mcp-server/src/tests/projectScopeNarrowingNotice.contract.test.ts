@@ -55,7 +55,7 @@ vi.unmock('crypto');
 vi.unmock('node:crypto');
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -218,6 +218,9 @@ describe('ACCEPTANCE — a bound client is TOLD its allProjects request was narr
 describe('NON-REGRESSION — nothing else grows a notice', () => {
   test('UNBOUND + allProjects:true ⇒ spans projects, key ABSENT', async () => {
     const conn = `narrow-unbound-${STAMP}`;
+    // A caller with a principal needs a current project of its own before it can read; allProjects
+    // then spans past it. (A call with no principal read with no project at all.)
+    await routeExecutor('project_switch', { project: BOUND_PROJECT }, { connectionId: conn });
     const resp: any = await routeExecutor(
       'session_list',
       { allProjects: true },

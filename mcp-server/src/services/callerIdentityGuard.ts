@@ -4,19 +4,10 @@
  * =============================================================================
  * THE DEFECT
  * =============================================================================
- * "Current project" lives in a process-global `Map<connectionId, SessionState>`
- * (handlers/project.ts). Scope is correctly ISOLATED for any caller that presents a
- * connection identity. The defect is what happens to a caller that presents NONE: the
- * transport collapses every one of them onto ONE shared literal (`http-default`,
- * server/healthServer.ts), and a second literal (`'default-session'`, 16 downstream
- * sites) catches anything that arrives with the id absent. So every header-less caller —
- * ours and every customer's — shares ONE sticky, last-writer-wins project slot, and a
- * `project_switch` from any of them silently moves scope for all of them, with no error,
- * no warning, and nothing in the record afterwards that says it happened.
- *
- * Measured on prod (2026-07-27/28): ~13 header-less manual switches between 21:06 and
- * 01:58 cycled the shared slot riverbend→personal→acme. Two real captures landed in a
- * project their author had not chosen. This is a continuous flip-flop, not two incidents.
+ * A caller that presents NO connection identity must not move scope for the callers that do.
+ * Measured on prod (2026-07-27/28): ~13 header-less manual switches cycled one shared project
+ * slot riverbend→personal→acme and two real captures landed in a project their author had not
+ * chosen. Each header-less call is now keyed by its own principal.
  *
  * =============================================================================
  * WHAT THESE GUARDS DO — AND WHAT THEY DELIBERATELY DO NOT
@@ -29,70 +20,25 @@
  *       a project for it — i.e. unless rung 1 (an explicit project argument) or rung 2
  *       (an `X-Mandrel-Project` / `MANDREL_PROJECT_ID` binding) answered. Without one of
  *       those the call would land wherever the shared slot happens to point.
- *   G3  READS ARE NOT TOUCHED, on purpose. Re-keying reads creates a fresh empty slot per
- *       caller, and `initializeSession` then auto-selects primary → cached → bootstrap →
- *       `projects[0] ORDER BY updated_at DESC`. 5 of 7 tenants have NO primary project, so
- *       for them that last rung is a non-deterministic, drifting choice. "Fix" the reads
- *       and you break five tenants to close a write leak. Out of scope, deliberately.
- *       KNOWN AND ACCEPTED, not overlooked: five read-classified ops do persist something
- *       via a SHARED server side effect — context_search / decision_search / smart_search /
- *       get_recommendations write a best-effort `analytics_events` telemetry row attributed
- *       to the ambient project, and session_status re-attaches its own session row. Neither
- *       is the op's product; the reasoning and the enumeration are in config/opRegistry.ts
- *       (E1/E2) and pinned in tests/opEffectClassification.contract.test.ts. Calling them
- *       'write' would make G2 reject a header-less `context_search` — that is a READ
- *       behaviour change, i.e. exactly what G3 refuses to make here.
+ *   G3  READS ARE NOT TOUCHED, on purpose: re-keying reads hands the 5 of 7 tenants with no
+ *       primary project a non-deterministic `projects[0]` auto-select. Five read-classified ops
+ *       do write a best-effort telemetry or session row; the enumeration is in
+ *       config/opRegistry.ts (E1/E2), pinned by tests/opEffectClassification.contract.test.ts.
  *
  * =============================================================================
- * WHO G2 ACTUALLY REJECTS — the population, measured op by op, not inferred
+ * WHO G2 ACTUALLY REJECTS
  * =============================================================================
- * Enumerated across every `effect:'write'` op by asking `projectScopeParam` and
- * `explicitProjectTargetParams` (the product's own resolvers), not by reading them.
- * Re-derived 2026-07-28 after a scan-poll op was corrected read→write (Reviewer B1);
- * it landed in the first bucket, so the guard's shape did not change, only its size:
+ * An unidentified caller complies per call by passing a scoped `projectId`/`project`
+ * (or an exempt target for project_update / project_delete), or by sending a header
+ * (`X-Connection-ID` or `X-Mandrel-Project`). Four ops declare no project param
+ * (`session_end`, `session_pin`, `project_create`, `thread_clear`); `project_create` is
+ * EXEMPT (G2_EXEMPT_OPS below) because it consults no ambient scope — its creator grant's
+ * grantee is derived from the call (services/projectCreateGrant.ts). The executed form of
+ * the population is projectBindingRouteGate.contract.test.ts, derived from `projectScopeParam`.
  *
- *   25 ops declare a scoped `projectId`/`project` param  → an unidentified caller complies
- *      by passing it. context_*, decision_*, task_*, link/unlink, thread_set,
- *      session_start, branch_assign, branch_unassign.
- *      (23 → 25 with P3. This number is prose and prose cannot be gated; the
- *      EXECUTED form of the same population is projectBindingRouteGate.contract.test.ts's
- *      SWEPT_SCOPE_TOOL_COUNT, which is derived from `projectScopeParam` and goes RED when it
- *      moves — that guard is what caught this line being stale, and it counts a wider set,
- *      reads AND writes, so the two numbers are not meant to match.)
- *    2 ops declare an EXEMPT `project` param (project_update, project_delete) → the target
- *      is named by handle; `binding.projectId` stays unset for them by design, so the guard
- *      ALSO accepts an explicit exempt target. Without that second derivation this guard
- *      would have broken the Command UI's Delete Project with no per-call remedy.
- *    4 ops declare NO project param at all — `session_end`, `session_pin`, `project_create`,
- *      `thread_clear`. An unidentified caller CANNOT satisfy G2 per-call on these; the only
- *      remedy is a header (`X-Connection-ID` or `X-Mandrel-Project`). That is CORRECT for
- *      `thread_clear` (it clears the anchor of whatever project the shared slot points at)
- *      and for `session_end`/`session_pin` (they stamp the ambient project onto a record),
- *      and it is OVER-BROAD for `project_create`, which creates a NEW project and consults
- *      no ambient scope. `project_create` is knowingly over-covered rather than exempted:
- *      the cost is one header on a call no first-party caller makes header-less today
- *      (the Command backend does not proxy it — its whole callTool set was enumerated), and
- *      the failure is LOUD with the remedy in the message.
- *
- * NOT A RE-KEY. Both guards leave `connectionId` exactly as it is (`http-default` still
- * arrives as `http-default`) and leave the Map untouched. The permanent fix — actor-keyed
- * current-project, DB-persisted, and the deletion of the Map and both literals — is Mandrel
- * which explicitly says "do NOT patch the fallback
- * string." Nothing here patches it: these guards do not change WHERE an unidentified call
- * resolves, they refuse the two operations for which resolving there is wrong.
- *
- * =============================================================================
- * WHY THE MARKER AND NOT A STRING COMPARISON
- * =============================================================================
- * The obvious implementation — `if (connectionId === 'http-default')` — is wrong twice
- * over. It is a literal that a second transport can miss, and it CANNOT distinguish "the
- * caller sent no identity" from "the caller explicitly named itself http-default", because
- * healthServer collapses absent into the literal BEFORE dispatch. Passing `undefined`
- * instead does not help either: 16 downstream sites substitute the SECOND shared literal
- * `'default-session'`, so the information is destroyed a second time. So the transport
- * carries an explicit `identified` marker on RouteContext, and both guards key off THAT.
- * A guard that string-matches either literal would have to be written twice and would be
- * wrong the day a third literal appears.
+ * WHY A MARKER, NOT A STRING COMPARISON: a string cannot tell "the caller sent no identity"
+ * from "the caller chose that name", and another transport can substitute another string. The
+ * transport carries an explicit `identified` marker on RouteContext and both guards key off it.
  *
  * =============================================================================
  * POSTURE
@@ -193,6 +139,14 @@ export class AmbientWriteUnidentifiedError extends CallerIdentityError {
   }
 }
 
+/**
+ * Write ops G2 does not cover: they consult no ambient project scope (`project_create` derives its
+ * grantee from the call; `mandrel_feedback` writes a row owned by the call's principal and names no
+ * project at all). G1 and every other
+ * guard still apply to them.
+ */
+export const G2_EXEMPT_OPS: ReadonlySet<string> = new Set(['project_create', 'mandrel_feedback']);
+
 /** What the guards need to know about the call. Deliberately tiny and DB-free. */
 export interface CallerIdentityGuardInput {
   toolName: string;
@@ -237,7 +191,7 @@ export function callerIdentityRejection(input: CallerIdentityGuardInput): Caller
 
   // G2 — ambient writes. An explicit project (rung 1) or a binding (rung 2) makes the call
   // self-describing, so the shared slot is never consulted and there is nothing to defend.
-  if (effect === 'write' && !input.hasExplicitProject) {
+  if (effect === 'write' && !input.hasExplicitProject && !G2_EXEMPT_OPS.has(input.toolName)) {
     return new AmbientWriteUnidentifiedError(input.toolName);
   }
 

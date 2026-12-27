@@ -50,6 +50,7 @@ import { validateToolArguments } from '../middleware/validation.js';
 import { COVERAGE_CONFIG } from '../config/coverageConfig.js';
 import { CURRENT_STATE_CONFIG } from '../config/currentStateConfig.js';
 import type { CoverageRatios } from '../services/projectCoverageCore.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `graph-insights-conn-${STAMP}`;
@@ -77,7 +78,7 @@ function responseText(resp: any): string {
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function createProject(name: string): Promise<string> {

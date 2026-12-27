@@ -43,6 +43,11 @@ ALLOWED_HOSTS_DEFAULT="${MANDREL_ALLOWED_HOSTS_DEFAULT:-localhost,127.0.0.1}"
 MCP_URL="${MANDREL_MCP_URL:-}"
 DASHBOARD_URL="${MANDREL_DASHBOARD_URL:-}"
 ENV_FILE="$ROOT/.env"
+# Unauthenticated served guidance block. MUST equal GUIDANCE_PATH in
+# mcp-server/src/services/guidanceBlock.ts (guidanceWiring.contract.test.ts holds them equal).
+GUIDANCE_PATH='/api/v2/meta/guidance'
+# Hook budget: seconds before curl gives up so a dead server never stalls session start.
+GUIDANCE_HOOK_MAX_TIME="${MANDREL_GUIDANCE_HOOK_MAX_TIME:-3}"
 ADMIN_USERNAME_DEFAULT="${DASHBOARD_ADMIN_USERNAME:-admin}"
 DOCKER_INSTALL_URL="https://docs.docker.com/engine/install/"
 DOCKER_MAC_INSTALL_URL="https://docs.docker.com/desktop/setup/install/mac-install/"
@@ -148,14 +153,14 @@ create_admin() {
 
 # --- 2b. host ports ----------------------------------------------------------------------------
 # The .env name that moves each service's host port (docker-compose.yml "Host ports" header).
-PORT_KNOBS="postgres=MANDREL_POSTGRES_HOST_PORT redis=MANDREL_REDIS_HOST_PORT mcp-server=MANDREL_MCP_HOST_PORT mandrel-command-backend=MANDREL_DASHBOARD_API_HOST_PORT mandrel-command-frontend=MANDREL_DASHBOARD_HOST_PORT"
+PORT_KNOBS="postgres=MANDREL_POSTGRES_HOST_PORT mcp-server=MANDREL_MCP_HOST_PORT mandrel-command-backend=MANDREL_DASHBOARD_API_HOST_PORT mandrel-command-frontend=MANDREL_DASHBOARD_HOST_PORT"
 RENDERED_PORTS=""   # "<service> <host_ip> <host port> <container port>" per fixed host port
 
 port_knob() { local kv; for kv in $PORT_KNOBS; do [[ "${kv%%=*}" == "$1" ]] && { printf '%s' "${kv#*=}"; return 0; }; done; return 1; }
 
 # published_ports — reads `compose config` output on stdin and prints one row per port with a
-# FIXED host port. A port with no published value gets a random free one from Docker (PostgreSQL
-# and Redis, by default) and cannot collide, so it is not a row.
+# FIXED host port. A port with no published value gets a random free one from Docker (PostgreSQL,
+# by default) and cannot collide, so it is not a row.
 published_ports() {
   awk '
     function parse(kv,   i, k, v) {
@@ -359,6 +364,7 @@ report_supersession_mode() {
 print_connect() {
   local token actor admin_user admin_pass
   token="$(env_get MCP_AUTH_TOKEN)"; actor="$(actor_id)"
+  local guidance_url="${MCP_URL%/mcp}${GUIDANCE_PATH}?format=text"
   admin_user="$(env_get DASHBOARD_ADMIN_USERNAME)"; admin_pass="$(env_get DASHBOARD_ADMIN_PASSWORD)"
   cat <<OUT
 
@@ -386,6 +392,19 @@ or paste this into your MCP client config (.mcp.json):
     }
   }
 }
+
+Orient your agent every session (Claude Code) — add this SessionStart hook to .claude/settings.json.
+It prints Mandrel's guidance block into the session, carries no token, and fails silently if the server is down:
+
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "curl -fsS --max-time $GUIDANCE_HOOK_MAX_TIME '$guidance_url' || true" } ] }
+    ]
+  }
+}
+
+For other agents, paste the same block into AGENTS.md:  curl -fsS '$guidance_url'
 
 X-Actor-ID attributes what you store to "$actor" (change it with MANDREL_ACTOR_ID in .env).
 The token is stored in $ENV_FILE (mode 600). Stop the stack: $RUNTIME compose down

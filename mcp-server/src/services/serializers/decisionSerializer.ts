@@ -12,7 +12,7 @@
  * `alternativesConsidered` (objects) and is emitted everywhere; `alternativesAs` selects the
  * legacy form of the alias.
  */
-import type { TechnicalDecision } from '../../handlers/decisions.js';
+import type { TechnicalDecision } from '../../types/decision.js';
 import { recordUrl } from '../../config/commandUrlConfig.js';
 import { markSerialized, toIso } from './recordSerializer.js';
 

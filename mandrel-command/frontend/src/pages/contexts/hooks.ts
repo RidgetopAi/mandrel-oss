@@ -5,6 +5,7 @@
  * the typed-edge links feed the thread box (the moat) from REAL graph edges. NO
  * axios/generated clients here.
  */
+import { queryKeys } from '../../lib/queryKeys';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import type { UsePageProject } from '../../hooks/usePageProject';
@@ -71,7 +72,7 @@ export function useContextList(params: ContextListParams) {
   const sort = SORT_OPTIONS.find((s) => s.value === params.sort) ?? SORT_OPTIONS[0];
   const query = params.query.trim();
   return useQuery<ContextSearchResult>({
-    queryKey: ['contexts', 'list', params.projectId, query, params.type, params.sort],
+    queryKey: queryKeys.contexts.list(params.projectId, query, params.type, params.sort),
     queryFn: () =>
       api.contexts.search(
         {
@@ -103,7 +104,7 @@ export function useContextStats(
   enabled = true
 ) {
   return useQuery<ContextStats>({
-    queryKey: ['contexts', 'stats', projectId],
+    queryKey: queryKeys.contexts.stats(projectId),
     queryFn: () => api.contexts.stats(scope()),
     enabled,
     staleTime: CONTEXTS_CONFIG.staleTimeMs,
@@ -121,7 +122,7 @@ export function useContextStats(
  */
 export function useContext(id: string | null) {
   return useQuery<Context>({
-    queryKey: ['contexts', 'detail', id],
+    queryKey: queryKeys.contexts.detail(id),
     queryFn: () => api.contexts.get(id as string),
     enabled: Boolean(id),
     staleTime: CONTEXTS_CONFIG.staleTimeMs,
@@ -134,7 +135,7 @@ export function useContext(id: string | null) {
  */
 export function useContextLinks(id: string | null) {
   return useQuery<ContextLink[]>({
-    queryKey: ['contexts', 'links', id],
+    queryKey: queryKeys.contexts.links(id),
     queryFn: () => api.contexts.links(id as string),
     enabled: Boolean(id),
     staleTime: CONTEXTS_CONFIG.staleTimeMs,
@@ -160,8 +161,8 @@ export function useUpdateContext() {
     mutationFn: ({ id, updates }: { id: string; updates: { content?: string; tags?: string[] } }) =>
       api.contexts.update(id, updates),
     onSuccess: (_data, { id }) => {
-      qc.invalidateQueries({ queryKey: ['contexts', 'list'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'detail', id] });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.detail(id) });
     },
   });
 }
@@ -179,8 +180,8 @@ export function useDeleteContext() {
   return useMutation({
     mutationFn: (id: string) => api.contexts.remove(id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['contexts', 'list'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'stats'] });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.statsAll() });
     },
   });
 }
@@ -198,9 +199,9 @@ export function useRestoreContext() {
   return useMutation({
     mutationFn: (id: string) => api.contexts.restore(id),
     onSuccess: (_data, id) => {
-      qc.invalidateQueries({ queryKey: ['contexts', 'list'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'stats'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'detail', id] });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.statsAll() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.detail(id) });
     },
   });
 }
@@ -214,7 +215,7 @@ export function useRestoreContext() {
  */
 export function useRelatedContexts(id: string | null, enabled: boolean) {
   return useQuery<Context[]>({
-    queryKey: ['contexts', 'related', id],
+    queryKey: queryKeys.contexts.related(id),
     queryFn: () => api.contexts.related(id as string),
     enabled: Boolean(id) && enabled,
     staleTime: CONTEXTS_CONFIG.staleTimeMs,
@@ -237,9 +238,9 @@ export function useBulkDeleteContexts(scope: RequestScope) {
   return useMutation({
     mutationFn: (ids: string[]) => api.contexts.bulkDelete(ids, scope()),
     onSuccess: (_data, ids) => {
-      qc.invalidateQueries({ queryKey: ['contexts', 'list'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'stats'] });
-      for (const id of ids) qc.invalidateQueries({ queryKey: ['contexts', 'detail', id] });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.statsAll() });
+      for (const id of ids) qc.invalidateQueries({ queryKey: queryKeys.contexts.detail(id) });
     },
   });
 }
@@ -272,10 +273,10 @@ export function useBulkUpdateContexts() {
       return { updated };
     },
     onSuccess: (_data, batches) => {
-      qc.invalidateQueries({ queryKey: ['contexts', 'list'] });
-      qc.invalidateQueries({ queryKey: ['contexts', 'stats'] });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.lists() });
+      qc.invalidateQueries({ queryKey: queryKeys.contexts.statsAll() });
       for (const b of batches)
-        for (const id of b.ids) qc.invalidateQueries({ queryKey: ['contexts', 'detail', id] });
+        for (const id of b.ids) qc.invalidateQueries({ queryKey: queryKeys.contexts.detail(id) });
     },
   });
 }

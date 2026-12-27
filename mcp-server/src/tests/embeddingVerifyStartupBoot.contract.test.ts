@@ -16,10 +16,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { nodeModulesBin } from './helpers/nodeModulesPath.js';
 import { reserveEphemeralPort } from './helpers/ephemeralPort.js';
 
 const MCP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const TSX = path.join(MCP_DIR, 'node_modules', '.bin', 'tsx');
+const TSX = nodeModulesBin('tsx');
 /** Generous: a cold tsx compile of the whole server graph on a loaded box. */
 const BOOT_DEADLINE_MS = 90_000;
 const WARN_LINE = 'EMBEDDER UNUSABLE AT STARTUP';

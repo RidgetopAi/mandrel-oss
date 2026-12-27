@@ -23,10 +23,11 @@ describe('config defaults', () => {
     expect(c.lanes).toBe(1);
     expect(c.tickSeconds).toBe(300);
     expect(c.merge.mode).toBe('pr');
-    expect(c.worker).toEqual({ timeoutMinutes: 45, maxAttempts: 2, permissionMode: 'bypassPermissions', allowRoot: false });
-    expect(c.critic).toEqual({ maxAttempts: 2, permissionMode: 'bypassPermissions', allowSameModel: false });
+    expect(c.worker).toEqual({ enabled: true, agent: 'claude', timeoutMinutes: 45, maxAttempts: 2, permissionMode: 'bypassPermissions', allowRoot: false });
+    expect(c.critic).toEqual({ agent: 'claude', maxAttempts: 2, permissionMode: 'bypassPermissions', allowSameModel: false });
     expect(c.critic.permissionMode).toBe(c.worker.permissionMode);
     expect(c.workdir).toBe(`${HOME}/.mandrel-loop`);
+    expect(c.plan).toEqual({ agent: 'claude' });
     expect(c.notify).toEqual({});
   });
 

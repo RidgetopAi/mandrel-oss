@@ -31,7 +31,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { TASK_TERMINAL_STATUSES } from '../config/taskLifecycleConfig.js';
 
 const STAMP = Date.now();

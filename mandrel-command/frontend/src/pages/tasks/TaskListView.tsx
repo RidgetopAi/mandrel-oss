@@ -4,7 +4,7 @@
  * (opens the thread detail). Owns its loading / empty / error state.
  */
 import React from 'react';
-import { Badge, Spinner, Empty, Alert, cx } from '../../components/ui';
+import { Badge, Spinner, Empty, Alert, Button, cx } from '../../components/ui';
 import { typeTint, statusTone, priorityDotVar, priorityLabel, STATUS_LABEL } from './config';
 import { formatRelative, taskTitle, id8, actorDotVar } from './parts';
 import type { Task } from '../../types/task';
@@ -18,6 +18,10 @@ export interface TaskListViewProps {
   isLoading: boolean;
   isError: boolean;
   error: unknown;
+  /** The server's REAL count for the active read; with `onLoadMore` it drives the
+   *  `X of Y` line and the Load-more control. */
+  total?: number;
+  onLoadMore?: () => void;
 }
 
 const TaskRow: React.FC<{ task: Task; active: boolean; onSelect: (id: string) => void }> = ({
@@ -72,6 +76,8 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   isLoading,
   isError,
   error,
+  total,
+  onLoadMore,
 }) => {
   if (isLoading) {
     return (
@@ -98,11 +104,23 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   }
 
   return (
-    <div className={styles.list} role="listbox" aria-label="Tasks">
-      {tasks.map((t) => (
-        <TaskRow key={t.id} task={t} active={t.id === selectedId} onSelect={onSelect} />
-      ))}
-    </div>
+    <>
+      <div className={styles.list} role="listbox" aria-label="Tasks">
+        {tasks.map((t) => (
+          <TaskRow key={t.id} task={t} active={t.id === selectedId} onSelect={onSelect} />
+        ))}
+      </div>
+      {total !== undefined && (
+        <div className={styles.listFoot}>
+          <span data-testid="list-count">{`${tasks.length.toLocaleString()} of ${total.toLocaleString()}`}</span>
+          {onLoadMore && tasks.length < total && (
+            <Button variant="ghost" size="sm" onClick={onLoadMore}>
+              Load more
+            </Button>
+          )}
+        </div>
+      )}
+    </>
   );
 };
 

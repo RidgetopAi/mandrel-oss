@@ -5,27 +5,31 @@
 
 import { db } from '../../../../config/database.js';
 import { randomUUID } from 'crypto';
-import { projectHandler } from '../../../../handlers/project.js';
+import { effectiveProjectRecord } from '../../../projectLookup.js';
 import { logger } from '../../../../utils/logger.js';
 import { DEFAULT_PERSONAL_PROJECT_NAME } from '../../../../config/defaultProjectConfig.js';
+import { createSessionFallbackProject, type SessionFallbackProjectValues } from '../../../sessionFallbackProjectUow.js';
+import {
+  readBootstrapProject,
+  readNewestProjectId,
+} from '../../../../repos/projectsRepo.js';
 
 /**
  * Resolve project for a new session using TS010 hierarchy:
  * 1. Current project (from project handler context)
- * 2. User's primary project
- * 3. System default project (aidis-bootstrap)
- * 4. Create personal project
+ * 2. System default project (aidis-bootstrap)
+ * 3. Create personal project
  */
-export async function resolveProjectForSession(sessionId: string = 'default-session'): Promise<string | null> {
+export async function resolveProjectForSession(sessionId: string): Promise<string | null> {
   try {
     logger.info(`🔍 Resolving project for session ${sessionId} using TS010 hierarchy...`);
 
     // 1. Check current project from project handler context
     try {
       // PROJECT-SCOPE: effective — step 1 of the TS010 hierarchy is "the project this caller
-      // is scoped to", which under a binding is the binding (it must beat the is_primary
-      // fallback below — that fallback is exactly how the eval's orb landed in `daily log`).
-      const currentProject = await projectHandler.getCurrentProject(sessionId);
+      // is scoped to", which under a binding is the binding (it must beat the
+      // fallbacks below; the retired metadata.is_primary flag is no longer read).
+      const currentProject = await effectiveProjectRecord();
       if (currentProject && currentProject.id && currentProject.id !== '00000000-0000-0000-0000-000000000000') {
         logger.info(`✅ Using current project: ${currentProject.name} (${currentProject.id})`);
         return currentProject.id;
@@ -35,48 +39,17 @@ export async function resolveProjectForSession(sessionId: string = 'default-sess
       logger.info('⚠️  Could not access current project context', { metadata: { message: err.message } });
     }
 
-    // 2. Check for user's primary project
-    const primaryProjectSql = `
-      SELECT id, name
-      FROM projects 
-      WHERE metadata->>'is_primary' = 'true'
-      ORDER BY created_at DESC
-      LIMIT 1
-    `;
-
-    const primaryResult = await db.query(primaryProjectSql);
-    if (primaryResult.rows.length > 0) {
-      const project = primaryResult.rows[0];
-      logger.info(`✅ Using primary project: ${project.name} (${project.id})`);
-      return project.id;
-    }
-
-    // 3. Check for system default project (aidis-bootstrap)
-    const systemDefaultSql = `
-      SELECT id, name
-      FROM projects 
-      WHERE name = 'aidis-bootstrap'
-      ORDER BY created_at DESC
-      LIMIT 1
-    `;
-
-    const systemDefaultResult = await db.query(systemDefaultSql);
+    // 2. Check for system default project (aidis-bootstrap)
+    const systemDefaultResult = await readBootstrapProject(db);
     if (systemDefaultResult.rows.length > 0) {
       const project = systemDefaultResult.rows[0];
       logger.info(`✅ Using system default project: ${project.name} (${project.id})`);
       return project.id;
     }
 
-    // 4. Create personal project as fallback
+    // 3. Create personal project as fallback
     logger.info('🔧 Creating personal project as fallback...');
     const newProjectId = randomUUID();
-    const createProjectSql = `
-      INSERT INTO projects (
-        id, name, description, metadata, created_at
-      ) VALUES ($1, $2, $3, $4, $5)
-      RETURNING id
-    `;
-
     const projectParams = [
       newProjectId,
       DEFAULT_PERSONAL_PROJECT_NAME,
@@ -91,7 +64,7 @@ export async function resolveProjectForSession(sessionId: string = 'default-sess
       new Date()
     ];
 
-    await db.query(createProjectSql, projectParams);
+    await createSessionFallbackProject(projectParams as SessionFallbackProjectValues);
     logger.info(`✅ Created personal project: ${newProjectId}`);
     return newProjectId;
 
@@ -100,8 +73,7 @@ export async function resolveProjectForSession(sessionId: string = 'default-sess
 
     // Emergency fallback - try to find ANY project
     try {
-      const anyProjectSql = `SELECT id FROM projects ORDER BY created_at DESC LIMIT 1`;
-      const anyResult = await db.query(anyProjectSql);
+      const anyResult = await readNewestProjectId(db);
       if (anyResult.rows.length > 0) {
         const projectId = anyResult.rows[0].id;
         logger.info(`⚠️  Emergency fallback to any project: ${projectId}`);

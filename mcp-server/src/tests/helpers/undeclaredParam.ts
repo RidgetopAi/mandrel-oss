@@ -16,15 +16,16 @@
  * Shared by both suites on purpose — a second copy of this rule is the drift it prevents.
  */
 import { validationSchemas } from '../../middleware/validation.js';
+import { unwrapToObject } from '../../utils/zodIntrospect.js';
 
 /** Candidates, in order. Each is a plausible-but-unclaimed name on the task write surface. */
 const CANDIDATES = ['statusNote', 'annotation', 'commentary', 'sidecar', 'scratch'] as const;
 
 export function undeclaredTaskUpdateParam(): string {
   let schema: any = (validationSchemas as any).task_update;
-  // The schema is wrapped by .refine(), so `.shape` is not on the outer object — same
+  // A transform/preprocess pipe wraps the object, so `.shape` is not on the outer schema — same
   // unwrap the shipped declaredParamKeys/requiredKeys use.
-  while (schema?._def?.typeName === 'ZodEffects') schema = schema._def.schema;
+  schema = unwrapToObject(schema) ?? schema;
   const declared = new Set(Object.keys(schema.shape));
   const found = CANDIDATES.find((c) => !declared.has(c));
   if (!found) {

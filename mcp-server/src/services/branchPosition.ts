@@ -26,8 +26,8 @@
  * All SQL fully parameterized. Row shape mirrors the table 1:1.
  */
 
-import type { Pool } from 'pg';
 import { db } from '../config/database.js';
+import type { Queryable } from '../infra/db/unitOfWork.js';
 
 /** The kinds a branch spine may be (matches branch_positions.spine_type CHECK). */
 export const SPINE_TYPES = ['context', 'decision', 'task'] as const;
@@ -129,7 +129,7 @@ export async function openPosition(
     /** Defaults to 'declared' — a caller that does not say is a declared act (R0). */
     origin?: PositionOrigin;
   },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition> {
   // R0/R5, both enforced by this one statement: opening RESETS tip and member_writes and
   // STAMPS the origin. So a declared act always lands a virgin, tipless, declared row —
@@ -162,7 +162,7 @@ export async function openPosition(
 export async function revertToTrunk(
   projectId: string,
   sessionKey: string,
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   const result = await pool.query(
     `UPDATE branch_positions
@@ -184,7 +184,7 @@ export async function noteMemberWrite(
   projectId: string,
   sessionKey: string,
   tip: { id: string; type: SpineType } | null,
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   const result = await pool.query(
     `UPDATE branch_positions
@@ -206,7 +206,7 @@ export async function noteMemberWrite(
 export async function readPosition(
   projectId: string,
   sessionKey: string,
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   const result = await pool.query(
     `SELECT ${POSITION_COLUMNS}
@@ -224,7 +224,7 @@ export async function readPosition(
 export async function closePosition(
   projectId: string,
   sessionKey: string,
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   const result = await pool.query(
     `DELETE FROM branch_positions
@@ -248,7 +248,7 @@ export async function closePosition(
 export async function readPositionAny(
   projectId: string,
   keys: readonly string[],
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   for (const key of keys) {
     const p = await readPosition(projectId, key, pool);
@@ -269,7 +269,7 @@ export async function openPositionAny(
     spineType: SpineType;
     origin?: PositionOrigin;
   },
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition> {
   const position = await openPosition(
     {
@@ -291,7 +291,7 @@ export async function openPositionAny(
 export async function closePositionAny(
   projectId: string,
   keys: readonly string[],
-  pool: Pool = db
+  pool: Queryable = db
 ): Promise<BranchPosition | null> {
   let closed: BranchPosition | null = null;
   for (const key of keys) {

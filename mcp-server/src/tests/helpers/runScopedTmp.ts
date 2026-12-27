@@ -4,7 +4,7 @@
  * WHY THIS FILE EXISTS (measured, 2026-08-01/02)
  *   Two overlapping clean-gate runs fabricated a RED on a healthy ref,
  *   repeatedly. One of the reasons was tests naming FIXED absolute paths in the shared
- *   temp namespace — six suites pinned `/tmp/mandrel-<name>-port-registry.json` — so two
+ *   temp namespace — six suites pinned fixed `/tmp/mandrel-<name>-*.json` files — so two
  *   concurrent runs read and wrote each other's file. `/tmp` on the gate box is a single
  *   12G tmpfs shared by everything on it; a hardcoded path there is a global variable
  *   with no owner.
@@ -33,7 +33,7 @@ import * as path from 'node:path';
 /**
  * A path in THIS RUN's temp directory.
  *
- * @param name  the basename, e.g. 'mandrel-ba1-port-registry.json'
+ * @param name  the basename, e.g. 'mandrel-ba1-itest.json'
  * @param opts.unique  also mix in the pid, for a path no other process can collide with
  */
 export function runScopedTmpPath(name: string, opts: { unique?: boolean } = {}): string {

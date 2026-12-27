@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE — do not edit. Regenerate with `npm run docs:config` (in mcp-server/). -->
 
-This page lists all 337 `MANDREL_*` settings the Mandrel server reads.
+This page lists all 405 `MANDREL_*` settings the Mandrel server reads.
 
 ## How to set a setting
 
@@ -30,16 +30,16 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_BELIEF_TIER2_API_KEY_ENV` | string | `ANTHROPIC_API_KEY` | Tiered mode: name of the variable holding the confirming key (default `ANTHROPIC_API_KEY`). |
 | `MANDREL_BELIEF_COST_ALERT_USD_PER_DAY` | number | `5` | Daily spend (USD) above which the cost report raises a loud alert. |
 | `MANDREL_BELIEF_DAILY_SPEND_CAP_USD` | string | `2` | Hard daily spend cap (USD, UTC day) on paid supersession calls; default `2`, `0` = no cap. Writes never fail; capped pairs are skipped. |
-| `MANDREL_EMBEDDER` | one of minilm \| gemma | `minilm` | Which embedding model builds the search index. |
+| `MANDREL_EMBEDDER` | one of minilm \| gemma | `gemma` | Which embedding model builds the search index. |
 | `MANDREL_OLLAMA_ENDPOINT` | string | `http://127.0.0.1:11434` | Where your Ollama server listens, if you use Ollama for embeddings or supersession. |
-| `MANDREL_SESSION_RESOLVER_MODE` | one of legacy \| shadow \| actor | `legacy` | How sessions are matched to callers. Move from `legacy` to `shadow` to `actor` once clients send an actor id. |
+| `MANDREL_SESSION_RESOLVER_MODE` | one of legacy \| shadow \| actor \| connection | `legacy` | How sessions are matched to callers. Move from `legacy` to `shadow` to `actor` once clients send an actor id; `connection` is `actor` with one session per actor and connection. |
 | `MANDREL_SESSION_REQUIRE_ACTOR` | boolean | `false` | Reject writes that do not say who is writing, instead of recording them as anonymous. |
 | `MANDREL_OAUTH_ENABLED` | boolean | `false` | Turns on the built-in OAuth server so web clients can connect without the static bearer token. |
 | `MANDREL_TASK_CLAIM_ENABLED` | boolean | `false` | Lets workers claim a task with a lease so two workers do not take the same one. |
 
 ## All settings
 
-[Supersession (belief)](#supersession-belief) · [Recall & search](#recall--search) · [Trust & project health](#trust--project-health) · [Briefing & handoff](#briefing--handoff) · [Sessions & identity](#sessions--identity) · [Server & auth](#server--auth) · [Embeddings](#embeddings) · [Threads, links & graph](#threads-links--graph) · [Tasks](#tasks)
+[Supersession (belief)](#supersession-belief) · [Recall & search](#recall--search) · [Trust & project health](#trust--project-health) · [Briefing & handoff](#briefing--handoff) · [Sessions & identity](#sessions--identity) · [Server & auth](#server--auth) · [Input checks](#input-checks) · [Embeddings](#embeddings) · [Threads, links & graph](#threads-links--graph) · [Tasks](#tasks) · [Test runners](#test-runners)
 
 ### Supersession (belief)
 
@@ -80,6 +80,7 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_BELIEF_ATTEMPT_ROLLUP_WINDOW_DAYS` | integer | `7` | Default look-back window, in days, for the adjudication attempt summary. |
 | `MANDREL_BELIEF_CONTEST_MIN_CONFIDENCE` | number | `0.5` | Minimum confidence for a contest verdict. Reserved: contest verdicts do not create links yet, so changing it has no effect today. |
 | `MANDREL_BELIEF_COST_ALERT_USD_PER_DAY` | number | `5` | Daily spend threshold in USD (UTC day). Above it the cost notifier sends a loud alert instead of a quiet digest. |
+| `MANDREL_BELIEF_COST_RATES_JSON` | JSON object | (empty) | Per-model prices for the supersession cost report, as a JSON object that maps a model name to its prices in USD per million tokens (`input`, `output`, `cacheRead`, `cacheWrite`; any may be left out). They override the built-in prices for those models. Text that is not a JSON object is ignored. |
 | `MANDREL_BELIEF_COST_ROLLUP_WINDOW_DAYS` | integer | `7` | Default look-back window, in days, for the belief cost report when no window is given. |
 | `MANDREL_BELIEF_DAILY_SPEND_CAP_USD` | string | `2` | Hard daily spend cap in USD (UTC day) on paid supersession calls. Once today's recorded cost reaches it, no paid call is made and the pair is skipped and logged; writes never fail. Resumes the next UTC day. 0 means no cap. |
 | `MANDREL_BELIEF_ENABLED` | boolean | (built-in text) | Master switch for supersession (belief) detection. When true, each stored context or decision is checked in the background against its nearest neighbours and outdated records are linked as superseded. When false nothing is adjudicated, no model is called and no cost is incurred. |
@@ -117,8 +118,11 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `MANDREL_LEXICAL_IDENTIFIER_MAX_LENGTH` | integer | `128` | Longest identifier token, in characters, that keyword search will index. Longer ones are skipped to keep the index small. |
+| `MANDREL_LEXICAL_IDENTIFIER_PATTERN` | regular expression | (built-in pattern) | Regular expression (Postgres syntax) that picks out identifiers to index as whole tokens in lexical search. The default matches `file.ext` with an optional line number, SCREAMING_SNAKE names and hex ids of 7 to 40 characters. It must match the pattern the search index was built with. |
 | `MANDREL_LEXICAL_INDEX_MAX_CHARS` | integer | `65536` | How many characters of a record's text are indexed for keyword search. Values above the safe ceiling make the server refuse to start. |
 | `MANDREL_LEXICAL_SEARCH_ENABLED` | boolean | `true` | Turn on keyword (lexical) matching alongside semantic search, so exact identifiers and rare terms are found reliably. |
+| `MANDREL_LEXICAL_TS_CONFIG` | string | `english` | Postgres text-search configuration (the language) used for the prose half of lexical search. It must match the configuration the search index was built with, or searches stop matching. |
+| `MANDREL_LEXICAL_WORDLIST_PATH` | string | (bundled word list) | Path to the word list lexical search uses to tell ordinary English words from identifiers. The default is the American and British English list that ships with the server. |
 | `MANDREL_RANK_BAL_HALFLIFE_DAYS` | number | `30` | Recency half-life in days for the balanced ranking profile, the default for search. |
 | `MANDREL_RANK_BAL_IMP` | number | `0.1` | Weight of record importance in the balanced ranking profile. |
 | `MANDREL_RANK_BAL_REC` | number | `0.05` | Weight of recency in the balanced ranking profile. |
@@ -130,8 +134,9 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_RANK_REC_SIM` | number | `0.05` | Weight of semantic similarity in the recency-focused ranking profile. |
 | `MANDREL_RANK_REC_TYPE` | number | `0.025` | Weight of record type in the recency-focused ranking profile. |
 | `MANDREL_RECALL_CONCISE_MAXLEN` | integer | `500` | Characters of each record's content returned when a caller asks for the concise response format. |
+| `MANDREL_RECALL_DEFAULT_ALTITUDE` | one of headline \| summary \| full | (derived from other settings) | How much of each record the recall tools return when the caller does not say: `headline`, `summary` or `full`. Unset, it follows `MANDREL_RECALL_DEFAULT_FORMAT`. Any other value is ignored. |
 | `MANDREL_RECALL_DEFAULT_FORMAT` | one of concise \| detailed | `detailed` | Response format used when the caller does not choose one: detailed returns full records, concise returns truncated content. |
-| `MANDREL_RECORD_HEADLINE_MAX_CHARS` | integer | `180` | Maximum length of the one-line headline shown for a record, including prefix and ellipsis. |
+| `MANDREL_RECORD_HEADLINE_MAX_CHARS` | integer | (derived from other settings) | Maximum length of the one-line headline shown for a record, including prefix and ellipsis. |
 | `MANDREL_SEARCH_ABSENT_TERM_ORDINALS_ORDINARY` | boolean | `true` | Treat ordinals such as 7th or 22nd as ordinary words, so a date ordinal the corpus never contains does not empty a search. |
 | `MANDREL_SEARCH_ABSENT_TERM_TOLERATED_ABSENT` | integer | `1` | How many unfamiliar names (absent from every record and not ordinary English) a search may contain and still return results, provided enough of its other words match (MANDREL_SEARCH_ABSENT_TERM_TOLERATED_MIN_MATCHED). More than this and the search returns empty; 0 means no tolerance (any unfamiliar name empties the search). |
 | `MANDREL_SEARCH_ABSENT_TERM_TOLERATED_MIN_MATCHED` | integer | `3` | How many of a question's other content terms must occur in the corpus before one absent term is tolerated. |
@@ -240,6 +245,7 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_BRIEFING_WAITING_FALLBACK_CAVEAT` | string | (built-in text) | Warning shown above the briefing's waiting-on-a-person list when it was built from blocked tasks rather than an explicit blocked-on field, noting that the list is low precision. |
 | `MANDREL_BRIEFING_WAITING_MAX_RECORDS` | integer | `25` | Most rows fetched for the waiting-on-a-person section. |
 | `MANDREL_BRIEFING_WAITING_RESERVED_CHARS` | integer | `2500` | Characters reserved for the waiting-on-a-person section, taken out of the briefing size cap. |
+| `MANDREL_GUIDANCE_FLOOR_MAX_TOKENS` | integer | `80` | Token budget for the short block of guidance shown before an action, counted as one token per four characters. Must be a positive whole number; anything else uses 80. |
 | `MANDREL_HANDOFF_DEFAULT_LANE` | string | `coordinator` | Lane assigned to a handoff that carries no lane tag. |
 | `MANDREL_HANDOFF_HEAD_CANDIDATE_HEADLINE_CHARS` | integer | `240` | Characters of each candidate handoff's first line shown when the server refuses to pick between competing handoffs. |
 | `MANDREL_HANDOFF_HEAD_MAX_HOPS` | integer | `256` | Most supersession links followed when finding the current handoff in a chain. |
@@ -255,44 +261,75 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
+| `MANDREL_ACTOR_COMPOSITE_ENABLED` | boolean | `false` | When on, a verified login identity is combined with the actor name the caller declares into one scoped actor (the login identity, a slash, then the declared name), and the actor kind comes from the declared part. When off, the verified identity replaces the declared name. |
+| `MANDREL_ACTOR_DEFAULT_KIND` | one of human \| agent \| automation | `agent` | Kind given to an actor that matches neither the actor registry nor a name-prefix rule: `human`, `agent` or `automation`. Any other value is ignored and `agent` is used. Automation actors have their sessions split at midnight UTC. |
+| `MANDREL_ACTOR_REGISTRY_EXTRA` | list | (empty list) | Extra actor names and their kinds, as comma-separated `name:kind` pairs such as `scout:agent,payroll-bot:automation`. They are added to the built-in registry and win over a built-in entry for the same name. |
+| `MANDREL_AGENT_ACTORS` | list | (empty list) | Comma-separated names of the actors that count as agents for the rule that stops an agent filing a task for something it could fix or report instead. Names are matched ignoring case. Empty means no actor is treated as an agent. |
 | `MANDREL_ATTRIBUTION_NOTICE_DEADLINE` | string | (unset) | A date or phrase announcing when unattributed writes will start being rejected. Unset leaves the deadline sentence out of the notice entirely. |
 | `MANDREL_ATTRIBUTION_NOTICE_ENABLED` | boolean | `true` | Attach a one-time notice to writes that carry no actor identity, telling the client how to identify itself. Turn it off to leave responses unchanged. |
 | `MANDREL_ATTRIBUTION_NOTICE_MAX_KEYS` | integer | `5000` | Upper bound on how many callers the server remembers having shown the notice to. At the bound the oldest entry is forgotten, so that caller may see the notice again. |
 | `MANDREL_ATTRIBUTION_NOTICE_SETUP_URL` | string | (empty) | Page with per-client setup instructions, linked from the attribution notice. Empty leaves the setup line out of the notice. |
 | `MANDREL_ATTRIBUTION_NOTICE_TTL_MS` | integer | `21600000` | How often the same caller is shown the attribution notice again, in milliseconds. The default is once per six hours. |
 | `MANDREL_ATTRIBUTION_SUGGESTED_ACTOR` | string | (unset) | The actor name the attribution notice suggests. Unset shows the placeholder <your-name>; a single-user deployment can set the one correct name to make the notice copy-and-paste. |
+| `MANDREL_DEPLOYMENT_VOCABULARY` | preset name or JSON object | (empty) | Names used in tool descriptions for the human, the coordinating agent and the tag that asks for a human decision. Unset gives neutral wording; a JSON object with `humanName`, `coordinatorName`, `needsHumanTag`, `listComponentValues`, `listGuardClassValues` and `actorNames` sets your own, and the built-in preset's name selects the original deployment's. Anything else stops the server. |
 | `MANDREL_PROJECT_ECHO_ENABLED` | boolean | `true` | Add a line to write responses that says which project the write went to. |
+| `MANDREL_PROJECT_ID` | string | (none) | Project every call to this server is bound to, as a project name or id. A project named in the `X-Mandrel-Project` request header takes precedence. Unset, no binding applies. |
+| `MANDREL_PROJECT_ID8_LEN` | integer | `8` | How many leading characters of a project id are shown as its short id. Must be a whole number from 1 to 36; anything else uses 8. |
 | `MANDREL_PROJECT_INSTRUCTIONS_ENABLED` | boolean | `true` | Send project instructions to a client when it connects. |
+| `MANDREL_PROJECT_SCOPE_GUARD` | one of off \| shadow \| enforce | `enforce` | What happens to a caller that sends no connection identity and tries to switch project or write without naming one: `enforce` rejects it, `shadow` allows it but logs and counts what would have been rejected, `off` does not check. Unset or unrecognised means `enforce`. |
 | `MANDREL_SESSION_ABSOLUTE_CAP_SEC` | integer | `604800` | Any open session older than this many seconds, counted from its start, is ended by the closer however recently it was active. |
+| `MANDREL_SESSION_ACTIVITY_DETAIL_MAX` | integer | `500` | Longest detail (characters) a session activity write may carry. Longer is refused, nothing is stored. |
 | `MANDREL_SESSION_ACTIVITY_TOUCH_MAX_ENTRIES` | integer | `10000` | Soft cap on the in-memory table that throttles session-activity updates. Older entries are swept when it is exceeded. |
 | `MANDREL_SESSION_ACTIVITY_TOUCH_MIN_INTERVAL_SEC` | integer | `60` | At most one last-activity update per session every this many seconds, however many calls arrive. |
-| `MANDREL_SESSION_ACTIVITY_TOUCH_ON_READ` | boolean | `true` | Count read calls as session activity, not only writes. |
+| `MANDREL_SESSION_ACTIVITY_TOUCH_ON_READ` | boolean | `false` | Count read calls as session activity, not only writes. |
+| `MANDREL_SESSION_CADENCE_GRACE_SEC` | integer | `300` | Extra seconds added to a heartbeat-declared next-beat time before a scheduled session is shown LOST. |
 | `MANDREL_SESSION_CLOSER_SWEEP_SEC` | integer | `3600` | In actor mode, how often the closer ends dormant sessions past MANDREL_SESSION_HARD_CAP_SEC, in seconds. |
+| `MANDREL_SESSION_CONNECT_PRESENCE` | boolean | `true` | Kill switch for connection presence: when true, an MCP initialize carrying X-Actor-ID opens (or reattaches) the actor's session and requests on that connection heartbeat it. |
+| `MANDREL_SESSION_CONNECTED_IDLE_END_SEC` | integer | `1800` | A session opened by a connect that has had no writes and no heartbeat or activity for this many seconds is ended automatically. |
+| `MANDREL_SESSION_CONNECTED_IDLE_SWEEP_SEC` | integer | `300` | How often, in seconds, the sweep that ends idle connected-only sessions runs. |
 | `MANDREL_SESSION_DORMANTER_SWEEP_SEC` | integer | `300` | In actor mode, how often idle sessions are marked dormant, in seconds. |
+| `MANDREL_SESSION_EXPECT_NEXT_MAX_SEC` | integer | `86400` | Largest next-beat interval (seconds) a heartbeat may declare with expectNextWithinSec; larger values are refused. |
 | `MANDREL_SESSION_FLUSH_SEC` | integer | `30` | How often in-memory session counters are saved to the database, in seconds. A crash loses at most this window. |
 | `MANDREL_SESSION_HARD_CAP_SEC` | integer | `18000` | A dormant session idle for longer than this many seconds is ended by the closer. |
+| `MANDREL_SESSION_HEARTBEAT_FRESH_SEC` | integer | `180` | A session heartbeat younger than this many seconds counts as fresh: the owner is proven alive and the session shows Live. |
+| `MANDREL_SESSION_HEARTBEAT_MIN_INTERVAL_SEC` | integer | `30` | Throttle for connection heartbeats: at most one last_heartbeat_at write per session per this many seconds, however many requests arrive. |
 | `MANDREL_SESSION_IDLE_DORMANT_SEC` | integer | `3600` | An active session with no activity for this many seconds is marked dormant. A dormant session is not ended and resumes on the next action. |
 | `MANDREL_SESSION_IDLE_TIMEOUT_SEC` | integer | `3600` | Legacy mode: a session idle for this many seconds is closed by the idle reaper. |
 | `MANDREL_SESSION_LIST_DEFAULT_LIMIT` | integer | `20` | How many sessions session_list returns when no limit is given. |
 | `MANDREL_SESSION_LIST_MAX_LIMIT` | integer | `100` | Largest limit session_list honours. Larger requests are clamped and the response says so. |
+| `MANDREL_SESSION_LIVE_ACTIVITY_WITHIN_SEC` | integer | `1800` | For sessions that never heartbeat: open and active within this many seconds is Live, older is Dormant. |
+| `MANDREL_SESSION_LOST_AFTER_SEC` | integer | `600` | An open session that has heartbeated before and has not for this many seconds is shown LOST. |
+| `MANDREL_SESSION_QUIET_AFTER_SEC` | integer | `600` | A session with a fresh heartbeat but no writes for this many seconds is shown Quiet (alive, not writing). |
 | `MANDREL_SESSION_RAMSTORE_CLEANUP_SEC` | integer | `600` | How often stale per-connection entries are cleared from the in-memory session store, in seconds. |
 | `MANDREL_SESSION_RAMSTORE_MAX_IDLE_SEC` | integer | `86400` | Seconds after which an unused per-connection entry is evicted from the in-memory session store. |
 | `MANDREL_SESSION_REAPER_FAILURE_ALERT_AFTER` | integer | `3` | Consecutive failed reaper sweeps before a single critical log line is written. |
 | `MANDREL_SESSION_REAPER_SWEEP_SEC` | integer | `300` | In legacy and shadow modes, how often the idle reaper runs, in seconds. |
 | `MANDREL_SESSION_REATTACH_WINDOW_SEC` | integer | (derived from other settings) | Seconds within which a connection with no live session re-attaches to its most recent open session instead of starting a new one. Defaults to MANDREL_SESSION_IDLE_TIMEOUT_SEC. |
 | `MANDREL_SESSION_REQUIRE_ACTOR` | boolean | `false` | Reject writes that carry no actor identity (X-Actor-ID header) instead of recording them against an anonymous session. Off by default. |
-| `MANDREL_SESSION_RESOLVER_MODE` | one of legacy \| shadow \| actor | `legacy` | How sessions are matched to callers. legacy keeps per-connection sessions; shadow also computes the actor-based answer and logs whether they agree; actor uses the actor-based answer and starts the idle and closing sweeps. |
+| `MANDREL_SESSION_RESOLVER_MODE` | one of legacy \| shadow \| actor \| connection | `legacy` | How sessions are matched to callers. legacy keeps per-connection sessions; shadow also logs whether the actor-based answer agrees; actor uses the actor-based answer; connection is actor plus one session per X-Connection-ID, so a second connection never picks up or ends another's (no connection id behaves as actor). |
+| `MANDREL_SESSION_START_PROJECT_MISMATCH_MAX_ENDS` | integer | `20` | In actor mode, session_start with an explicit project ends the caller's open sessions that belong to other projects. This caps how many it ends in one call. |
 
 ### Server & auth
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `MANDREL_ADVERTISE_OUTPUT_SCHEMAS` | boolean | `true` | Include each tool's output schema in the tool list. Turn off to shrink the list by about 45%; results are unaffected. |
+| `MANDREL_AI_MODELS_EXTRA` | list | (empty list) | Extra model choices for the model pickers, as comma-separated `value:label:provider` entries; the label and provider are optional and the provider defaults to `other`. An entry whose value matches a built-in model is ignored. |
+| `MANDREL_API_TOKEN_LAST_USED_THROTTLE_SECONDS` | integer | `60` | Shortest time, in seconds, between updates of an API token's last-used time. Requests inside that window do not write, so a client that polls every few seconds does not cause a database write on every call. |
+| `MANDREL_DASHBOARD_SESSION_SWEEP_ENABLED` | boolean | `true` | Turns on the scheduled sweep that deletes expired dashboard sign-in sessions (better-auth session rows). On unless set to false, 0, no or off. |
 | `MANDREL_DASHBOARD_SESSION_SWEEP_INTERVAL_MINUTES` | number | `60` | Minutes between sweeps that delete expired dashboard sign-in sessions (the sweep itself is on unless MANDREL_DASHBOARD_SESSION_SWEEP_ENABLED is false). |
 | `MANDREL_DASHBOARD_SIGNIN_RATE_MAX` | number | `10` | Failed dashboard sign-in attempts allowed per email and client address within MANDREL_DASHBOARD_SIGNIN_RATE_WINDOW_MS before further attempts get 429. Successful sign-ins never count. |
 | `MANDREL_DASHBOARD_SIGNIN_RATE_WINDOW_MS` | number | (built-in text) | Length of the window, in milliseconds, over which failed dashboard sign-ins are counted against MANDREL_DASHBOARD_SIGNIN_RATE_MAX. |
+| `MANDREL_DASHBOARD_TOKEN_SWEEP_ENABLED` | boolean | `true` | Turns on the scheduled sweep that deletes expired dashboard sign-in tokens (auth_tokens rows). On unless set to false; it does not need OAuth. |
+| `MANDREL_DASHBOARD_TOKEN_SWEEP_GRACE_HOURS` | number | `24` | Hours a dashboard sign-in token is kept after it expires before the sweep deletes it. |
+| `MANDREL_DASHBOARD_TOKEN_SWEEP_INTERVAL_MINUTES` | number | `60` | Minutes between sweeps that delete expired dashboard sign-in tokens. |
+| `MANDREL_DB_SELFTEST` | boolean | `false` | Set to `true` to run the database start-up self-test (it creates the vector extension and a scratch table) when `NODE_ENV` is `production`. Outside production the self-test always runs. |
 | `MANDREL_FLAT_TOOLS` | one of accept \| reject | `accept` | With the gateway tool surface, whether the individual (non-gateway) tool names are still accepted. Three flat tools (recall_thread, smart_search, get_recommendations) are always accepted. |
-| `MANDREL_LAZY_CORE_ENUM_MAX` | integer | `12` | Largest closed set of values (an enum) that the lazy tool list spells out in a tool's schema. Longer sets are listed by name only; ask discover.explain for the values. |
+| `MANDREL_JWT_SECRET` | string | (none) | Secret used to verify login tokens issued by the Command web UI, so that a login token is accepted as a credential. Unset, login tokens are not accepted. The older name `AIDIS_JWT_SECRET` is still read when this one is not set. |
+| `MANDREL_LAZY_CORE_ENUM_MAX` | integer | `13` | Largest closed set of values (an enum) that the lazy tool list spells out in a tool's schema. Longer sets are listed by name only; ask discover.explain for the values. |
+| `MANDREL_LOG_FORMAT` | one of text \| json | `text` | Console log line format: `text` (timestamp, level, short correlation id) or `json` (one JSON object per line with timestamp, level, message and correlationId). The log file is always JSON. |
+| `MANDREL_LOG_RETENTION_DAYS` | integer | `7` | Days of rotated log files to keep; rotated files older than this are deleted at the next rotation. |
+| `MANDREL_LOG_RETENTION_MAX_MB` | integer | `1024` | Ceiling, in megabytes, on the total size of rotated log files; the oldest go first once it is exceeded. |
 | `MANDREL_OAUTH_ALLOW_SIGNUP` | boolean | `false` | Let anyone create an account on the OAuth server's email-and-password endpoint. Off by default, so only existing accounts can sign in. |
 | `MANDREL_OAUTH_BASE_PATH` | string | `/api/oauth` | Path prefix the OAuth server mounts its endpoints under. |
 | `MANDREL_OAUTH_CORS_ORIGINS` | list | `https://claude.ai` | Browser origins allowed to call the OAuth and discovery routes. Claude.ai's web connector needs https://claude.ai. |
@@ -314,7 +351,21 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_TEXT_ANTI_ABUSE_CEILING` | integer | `5000000` | Largest size, in characters, accepted for any unbounded text field such as record content. |
 | `MANDREL_TOOL_SURFACE` | one of legacy \| gateway | `legacy` | Which tool surface the server advertises: legacy lists every tool individually; gateway groups them into a small set of gateway tools. |
 | `MANDREL_TOOLLIST_MODE` | one of lazy \| full | `lazy` | With the gateway surface, how tools are advertised: lazy sends a minimal action list per gateway and full sends complete schemas. |
-| `MANDREL_TOOLLIST_TOKEN_BUDGET` | integer | `1550` | Ceiling, in tokens, for the lazy gateway tool list. The size check fails if the list grows past it. |
+| `MANDREL_TOOLLIST_TOKEN_BUDGET` | integer | `1710` | Ceiling, in tokens, for the lazy gateway tool list. The size check fails if the list grows past it. |
+| `MANDREL_UOW_POOL_GUARD` | one of count \| throw | `count` | What happens when the process pool is used (a query, or a connection checked out) inside a unit of work. count (default) counts and logs the use and lets it run; throw refuses it, so the self-deadlock cannot happen. |
+
+### Input checks
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `MANDREL_CREDENTIAL_PLACEHOLDER_PATTERN` | regular expression | `/^[A-Z0-9_]+$/` | Regular expression (JavaScript source, without delimiters or flags) for a secret value that is only a placeholder or a variable name, so it is not reported as a credential. The default matches values made only of capital letters, digits and underscores. An invalid expression falls back to the default. |
+| `MANDREL_CREDENTIAL_SCAN_MAX_REPORTED` | integer | `5` | Most field paths named in one credential rejection message. Must be a positive whole number; anything else uses 5. |
+| `MANDREL_ENV_ASSIGNMENT_PLACEHOLDER_PATTERN` | regular expression | (built-in text) | Regular expression (JavaScript source, without delimiters or flags) for the value in a `NAME=value` or `PASSWORD 'value'` line that is only a placeholder, so the line is not reported as a credential. The default matches values starting with your, my, replace, change, example, sample or placeholder plus `-`, `_` or `.`, and `changeme`, ignoring case. |
+| `MANDREL_METADATA_SCAN_MAX_DEPTH` | integer | `12` | Deepest level of nesting examined when a record's metadata is scanned for leaked tool-call markup. Must be a positive whole number; anything else uses 12. A scan cut short by this limit is reported as not fully checked, not as clean. |
+| `MANDREL_METADATA_SCAN_MAX_NODES` | integer | `5000` | Most values examined in one record's metadata when it is scanned for leaked tool-call markup. Must be a positive whole number; anything else uses 5000. A scan cut short by this limit is reported as not fully checked, not as clean. |
+| `MANDREL_METADATA_SCAN_MAX_REPORTED` | integer | `5` | Most field paths named in one rejection of a record's metadata. Must be a positive whole number; anything else uses 5. |
+| `MANDREL_RESERVED_IDENTITY_STRINGS` | list | `null, undefined, nan, [object object]` | Comma-separated words that are never accepted as a person or agent name in fields such as assignee and creator, matched ignoring case. The default is `null`, `undefined`, `nan` and `[object object]`; unset or empty uses it. |
+| `MANDREL_TOOL_CALL_ARTIFACT_SIGNATURES` | list | (built-in list of 7) | Comma-separated pieces of text that mark a value as leaked tool-call markup, such as `<invoke name=`. A value that contains one outside a code span is rejected. Unset or empty uses the built-in list of seven. |
 
 ### Embeddings
 
@@ -323,7 +374,7 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_EMBED_ALERT_DEDUPE_MINUTES` | integer | `15` | Minimum minutes between repeated alerts about the same embedding failure. |
 | `MANDREL_EMBED_ALERT_ENABLED` | boolean | `true when NODE_ENV=production, otherwise false` | Send an alert when embedding keeps failing. On by default only when NODE_ENV=production; failures are still logged and recorded either way. |
 | `MANDREL_EMBED_ALERT_NOTIFY_SCRIPT` | string | (empty) | Path of a script run to deliver the embedding-failure alert. Empty means alerts are logged only. |
-| `MANDREL_EMBEDDER` | one of minilm \| gemma | `minilm` | Which embedding model builds the search index: minilm is built in and runs offline, gemma runs through an Ollama server. |
+| `MANDREL_EMBEDDER` | one of minilm \| gemma | `gemma` | Which embedding model builds the search index. Default gemma: embeddinggemma through an Ollama server (pull it with `ollama pull embeddinggemma`). minilm is the opt-in that is built in, runs offline and needs no service; an existing install that sets minilm keeps it. |
 | `MANDREL_EMBEDDING_VERIFY_STARTUP` | one of warn \| strict | `strict` | What the server does when the embedding model cannot load or be reached at startup: strict (the default) refuses to start; warn logs one loud error line and starts anyway. Mock embeddings are used only with MANDREL_EMBEDDINGS_ALLOW_MOCK. |
 | `MANDREL_EMBEDDINGS_ALLOW_MOCK` | boolean | `false` | Mock embeddings are allowed only on an explicit opt-in: MANDREL_EMBEDDINGS_ALLOW_MOCK=true, or running under the test runner (vitest / node env=test). |
 | `MANDREL_GEMMA_COLUMN` | string | `embedding_gemma` | Gemma embedder (MANDREL_EMBEDDER=gemma): database column that stores its vectors. |
@@ -341,9 +392,14 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_MINILM_SIM_FLOOR` | number | `0.1` | Minimum cosine similarity for a minilm-embedded result to count as a match at all. |
 | `MANDREL_MINILM_SIM_STRONG` | number | `0.5` | Cosine similarity at or above which a minilm-embedded result counts as a strong match. |
 | `MANDREL_OLLAMA_ENDPOINT` | string | `http://127.0.0.1:11434` | Address of the Ollama server used by the gemma embedder. |
+| `MANDREL_OLLAMA_KEEP_ALIVE` | string | `30m` | How long Ollama keeps the embedding model loaded after each embed request (an Ollama duration such as 30m, or seconds). Sent on every request so the model is not reloaded between stores. |
+| `MANDREL_OLLAMA_MAX_CONCURRENT` | integer | `4` | Max Ollama embed requests this process keeps in flight at once; a burst beyond it queues. |
+| `MANDREL_OLLAMA_REQUEST_TIMEOUT_MS` | integer | `15000` | Per-request timeout (ms) for an Ollama embed; on expiry the embed fails with a timeout EmbeddingError. |
+| `MANDREL_REEMBED_BACKOFF_MAX_SKIPPED_SWEEPS` | integer | `96` | Most sweeps the re-embedding worker skips a record that keeps failing to embed; the skip doubles per consecutive failure up to this cap. 0 retries every sweep. |
 | `MANDREL_REEMBED_WORKER_BATCH_SIZE` | integer | `100` | Records re-embedded per run of the background re-embedding worker. |
 | `MANDREL_REEMBED_WORKER_ENABLED` | boolean | `true` | Run the background worker that re-embeds records whose embedding failed or is missing. |
 | `MANDREL_REEMBED_WORKER_INTERVAL_MINUTES` | integer | `15` | Minutes between runs of the background re-embedding worker. |
+| `MANDREL_REEMBED_WORKER_MAX_ROWS_PER_SWEEP` | integer | `500` | Most rows one re-embedding worker sweep re-embeds across all tables (oldest first), so the stale and unknown-hash backlog drains gradually instead of all at once. Records in retry backoff do not count. |
 | `MANDREL_XENOVA_ALLOW_REMOTE` | boolean | `false` | Allow the local minilm embedder to download its model from the network at run time. Off by default; the model is expected to be in the local cache. |
 | `MANDREL_XENOVA_CACHE_DIR` | string | (empty) | Directory holding the local minilm model files. Empty uses the library default. |
 
@@ -373,6 +429,7 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_BRANCH_HISTORY_LIMIT` | integer | `200` | Members returned by one branch_history call when the caller gives no limit. |
 | `MANDREL_BRANCH_HISTORY_MAX_LIMIT` | integer | `1000` | Largest limit branch_history honours. Larger requests are clamped and the response says so. |
 | `MANDREL_BRANCH_HISTORY_TAGONLY_IDS` | integer | `50` | Ids of tag-only records (with no position on the branch) returned alongside their count. |
+| `MANDREL_DANGLING_SPINE_REFUSED` | boolean | `true` | When on, a branch position whose record no longer exists does not link new records to it, and the write says so. Set to `false` to restore the earlier behaviour of treating that position as valid. |
 | `MANDREL_GRAPH_BACKFILL_ENABLED` | boolean | `true` | Run the scheduled job that links orphaned records and repairs earlier guessed links. When off the job exits without doing anything. |
 | `MANDREL_GRAPH_BACKFILL_MAX_ORPHANS` | integer | `2000` | Most orphaned records linked in one scheduled run. |
 | `MANDREL_GRAPH_BACKFILL_MAX_REPAIRS` | integer | `2000` | Most existing guessed links examined in one scheduled run. 0 means no cap. |
@@ -386,6 +443,10 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_LIMBS_WRITE_TIME_ENABLED` | boolean | `true` | Derive declared limbs on every context, decision and task write. |
 | `MANDREL_MEMBERSHIP_MOVE_MAX_REASON` | integer | `1000` | Longest reason text, in bytes, stored with a branch-membership move. Longer text is truncated. |
 | `MANDREL_MEMBERSHIP_MOVE_READ_LIMIT` | integer | `200` | Most membership moves returned when reading a record's move history. |
+| `MANDREL_MEMBERSHIP_MOVE_UNKNOWN_ACTOR` | string | `unidentified-caller` | Name recorded as the actor on a branch membership move when the caller did not say who it was. The default is deliberately unlike a person's name, so it cannot be mistaken for one. |
+| `MANDREL_POSITION_AGE_NOTICE_HOURS` | number | `24` | Age, in hours, after which a write made from a branch position shows a notice that the position is old. `0` shows the notice on every positioned write; a missing, negative or non-numeric value uses 24. |
+| `MANDREL_POSITION_CONTENTION_TRUNKS` | boolean | `true` | When on, a second work-start claim on a slot that already holds a position for different work moves the slot back to the trunk instead of silently taking over, and the caller is told. Set to `false` to restore the earlier behaviour of the latest claim winning. |
+| `MANDREL_POSITION_KEY_ACTOR_SCOPED` | boolean | `true` | When on, a caller's branch position is keyed by its actor as well as its connection, so two actors never share a position. Set to `false` to key by connection alone, as before. |
 | `MANDREL_RELIABLE_THREADING_ENABLED` | boolean | `true` | Master switch for the layer that checks anchor similarity and links unanchored writes by similarity. Off reverts writes to explicit links and a set anchor only. |
 | `MANDREL_TASK_EDGE_MINT_ENABLED` | boolean | `true` | Create links from tasks to the records named by their tags and dependencies. |
 | `MANDREL_THREAD_DEFAULT_DEPTH` | integer | `2` | Hops from the anchor walked when the caller gives no depth. |
@@ -402,23 +463,48 @@ Booleans take `true` or `false` (most also accept `1`/`0`, `yes`/`no`, `on`/`off
 | `MANDREL_THREAD_RECORD_KIND_MAX_CHARS` | integer | `40` | The length cap on a record's metadata.kind for it to be shown as the node's kind. |
 | `MANDREL_THREAD_SUMMARY_CLIP_AFFORDANCE` | string | (built-in text) | Suffix appended to a snippet clipped at summary detail. {omitted} is replaced by the number of characters dropped. |
 | `MANDREL_THREAD_SUMMARY_SNIPPET_MAXLEN` | integer | `280` | Characters of each node's content returned at summary detail. |
+| `MANDREL_THREAD_TERMINALITY` | one of on \| off | `off` | Turns on the rule that stops `recall_thread` from expanding past a record that belongs to many lines of work, such as a day's handoff: it is shown but not walked through. Accepts `on`/`off` as well as `true`/`false`, `1`/`0` and `yes`/`no`. Unset or unrecognised means off. |
 | `MANDREL_THREAD_TERMINALITY_NOT_DERIVED_TERMINAL` | boolean | `false` | Whether a record whose limbs were never derived counts as the end of a thread walk. Off means the walk keeps going through such records. |
+| `MANDREL_THREAD_TERMINALITY_TRANSIT_THETA` | number | `0.01` | Fraction between 0 and 1 of a record's limbs that must lie inside the anchor's cone before the thread walk may pass through it. The default of 0.01 means any overlap at all. A missing or out-of-range value uses the default. |
 | `MANDREL_THREAD_TERMINALITY_UNASSIGNABLE_TERMINAL` | boolean | `true` | Whether a record that was analysed and names nothing ends a thread walk. On by default. |
 | `MANDREL_THREAD_TRUST_LEGEND_LINE` | string | (built-in list of 2) | The ONE header line saying what the trust band means: whether to rely on a record now, not whether it was right. |
 | `MANDREL_THREAD_WEAK_EDGE_TYPES` | list | `related_to` | Edge types the An explicit edge types argument bypasses this. |
 | `MANDREL_THREAD_WEAK_HOP_LIMIT` | integer | `1` | How many hops from the anchor a weak edge may be followed in the 1 = weak edges are followed out of the anchor only; a node reached through a weak edge is never expanded, and no weak edge is followed out of any non-anchor node. |
+| `MANDREL_TW_PINS_MAX` | integer | `20` | Most branches one user may have pinned per project. |
+| `MANDREL_WORKED_ON_MAX_CHANGES` | integer | `50` | Most entries kept in a worked on edge's metadata changes list. |
+| `MANDREL_WORKED_ON_SYSTEM_ACTORS` | list | `picker, merge-actor, tick` | System actors that never mint a worked on edge: the picker, the merge actor, and the tick. |
 
 ### Tasks
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
+| `MANDREL_PUNCH_LOOP` | one of on \| off | `on` | Whether this instance may run the punch loop: on keeps behaviour as before; off refuses claiming a punch and any stage move past ready (claimed, verifying, evidence, merged, deployed) with an error naming this setting, while filing, reading and editing punches still work. Status reports the value. An unknown value stops startup. |
+| `MANDREL_PUNCH_RULES` | one of off \| observe \| enforce | `observe` | How the server treats an illegal punch stage move (for example ready straight to merged): off does not check, observe applies the move and reports it, enforce refuses it. An unknown value stops startup. |
 | `MANDREL_TASK_CLAIM_ALLOWED_STATUSES` | list | `todo` | Task statuses from which a task can be claimed by default. Comma-separated. |
 | `MANDREL_TASK_CLAIM_CLAIMABLE_STATUSES` | list | `todo, in_progress, blocked` | Task statuses in which a claim is allowed at all. Comma-separated. |
 | `MANDREL_TASK_CLAIM_CLEARING_STATUSES` | list | `completed, cancelled` | Task statuses that release any claim on the task. Comma-separated. |
 | `MANDREL_TASK_CLAIM_DEFAULT_LEASE_SECONDS` | integer | `2700` | How long a task claim lasts, in seconds, when the claimer names no duration. |
 | `MANDREL_TASK_CLAIM_ENABLED` | boolean | `false` | Turn on task claiming, which lets a worker take a lease on a task so two workers do not pick the same one. |
+| `MANDREL_TASK_CLAIM_ENFORCE_FORCE_FULL_TOKEN_ONLY` | boolean | `true` | Under MANDREL_PUNCH_RULES=enforce, only a full non-scoped caller may force past the claim fence; a worker/critic token's force is ignored. false honours force for everyone. |
 | `MANDREL_TASK_CLAIM_EVENT_RETENTION_DAYS` | integer | `90` | Days the claim history is kept. |
 | `MANDREL_TASK_CLAIM_MAX_LEASE_SECONDS` | integer | `86400` | Longest lease, in seconds, a claimer may request. |
 | `MANDREL_TASK_CLAIM_MIN_LEASE_SECONDS` | integer | `60` | Shortest lease, in seconds, a claimer may request. |
 | `MANDREL_TASK_CLAIM_REENTRY_STATUSES` | list | `in_progress` | Task statuses in which the current claimant can claim again. Comma-separated. |
+| `MANDREL_TASK_CLAIM_RELEASE_RESET_FROM_STAGE` | string | `claimed` | Stage a punch must be at for task_release to reset it. Releasing a punch at this stage returns it to the reset-to stage; any other stage is left alone. |
+| `MANDREL_TASK_CLAIM_RELEASE_RESET_TO_STAGE` | string | `ready` | Stage a released punch returns to when it was at the reset-from stage. |
+| `MANDREL_TASK_CLAIM_RELEASE_STAGES` | list | `ready, merged` | Punch stages that release any live claim on the task when it moves there. Comma-separated. |
 | `MANDREL_TASK_CLOSED_AT_PROBE_TTL_MS` | integer | `60000` | How long, in milliseconds, the result of checking for the tasks closed_at column is reused. 0 checks on every call. |
+
+### Test runners
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `MANDREL_TEST_MAX_WORKERS` | number | (derived from other settings) | Caps the test workers one test run may use (a positive whole number, such as 2), so several jobs can share the machine's cores. Read by the test runners, not the server. Unset leaves each runner's default; an invalid value stops the run at start-up. |
+
+### Command (web UI) backend
+
+Read by the Command backend (`mandrel-command/backend`), not the Mandrel server, so they are not counted above.
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ACTOR_LINK_RULES` | JSON list | (empty) | Per-deployment rules that turn an actor on the Sessions page into a link: a JSON list of {"match": regex, "url": "https://…/{actor}"}. Served at run time on the Command backend's /ui-config, so one frontend build can show different links per instance. Empty shows plain actors; invalid JSON or an invalid regex is logged once and treated as no rules. |

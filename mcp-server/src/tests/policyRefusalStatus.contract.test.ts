@@ -64,7 +64,9 @@ import { formatMcpError } from '../utils/mcpFormatter.js';
 import * as projectBinding from '../services/projectBinding.js';
 import * as callerIdentity from '../services/callerIdentityGuard.js';
 import * as agentFoldIn from '../services/agentFoldInGuard.js';
+import * as projectScopeRefusal from '../services/projectScopeRefusal.js';
 import { ActorRequirementError } from '../routes/index.js';
+import * as readOnlyScope from '../middleware/readOnlyTokenScope.js';
 
 const STAMP = Date.now();
 const CONN = `policy-conn-${STAMP}`;
@@ -249,7 +251,9 @@ describe('policy refusals are 4xx; real faults are 5xx; ordinary tool errors are
       ScopeSwitchUnidentifiedError: () => new callerIdentity.ScopeSwitchUnidentifiedError('t'),
       AmbientWriteUnidentifiedError: () => new callerIdentity.AmbientWriteUnidentifiedError('t'),
       ActorRequirementError: () => new ActorRequirementError('t'),
+      ProjectScopeUnresolvedError: () => new projectScopeRefusal.ProjectScopeUnresolvedError('t'),
       AgentFoldInError: () => new agentFoldIn.AgentFoldInError('builder'),
+      ReadOnlyTokenScopeError: () => new readOnlyScope.ReadOnlyTokenScopeError('t'),
     };
 
     /** Every exported class in a module whose prototype chain reaches MandrelClassifiedError. */
@@ -272,6 +276,8 @@ describe('policy refusals are 4xx; real faults are 5xx; ordinary tool errors are
         ...discover(projectBinding as unknown as Record<string, unknown>),
         ...discover(callerIdentity as unknown as Record<string, unknown>),
         ...discover(agentFoldIn as unknown as Record<string, unknown>),
+        ...discover(projectScopeRefusal as unknown as Record<string, unknown>),
+        ...discover(readOnlyScope as unknown as Record<string, unknown>),
         ...discover(routes as unknown as Record<string, unknown>),
       ].sort();
       expect(discovered).toEqual(Object.keys(factories).sort());
@@ -355,7 +361,7 @@ describe('policy refusals are 4xx; real faults are 5xx; ordinary tool errors are
     }, 30000);
 
     test('an ordinary in-band tool error (not found) stays 200', async () => {
-      const res = await post('context_delete', { contextId: 'deadbeef' }, { 'X-Connection-ID': `${CONN}-nf` });
+      const res = await post('context_delete', { contextId: 'deadbeef', projectId }, { 'X-Connection-ID': `${CONN}-nf` });
       expect(res.status).toBe(200);
       expect(res.body.result?.isError).toBe(true);
       expect(res.body.result?.transportStatus).toBeUndefined();

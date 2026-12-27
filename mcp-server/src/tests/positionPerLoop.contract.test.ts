@@ -34,13 +34,14 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const projectIds: string[] = [];
 
 async function viaTool(toolName: string, rawArgs: any, conn: string, actor?: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn, actor });
+  return routeExecutor(toolName, validated, principalCtx(conn, actor));
 }
 
 async function freshProject(label: string): Promise<string> {
@@ -93,8 +94,8 @@ describe('position is per-loop: concurrent connections of ONE actor never share 
     const projectId = await freshProject('incident');
     const connA = `ppl-connA-${STAMP}`;
     const connB = `ppl-connB-${STAMP}`;
-    await viaTool('project_switch', { project: projectId }, connA);
-    await viaTool('project_switch', { project: projectId }, connB);
+    await viaTool('project_switch', { project: projectId }, connA, actor);
+    await viaTool('project_switch', { project: projectId }, connB, actor);
 
     // Agent A: create a task and start work on it — the byproduct opens A's position on T
     // (exactly how the prod builders acquired theirs: task claim / in_progress).
@@ -141,8 +142,8 @@ describe('position is per-loop: concurrent connections of ONE actor never share 
     const projectId = await freshProject('freshconn');
     const connC = `ppl-connC-${STAMP}`;
     const connFresh = `ppl-conn-fresh-${STAMP}`;
-    await viaTool('project_switch', { project: projectId }, connC);
-    await viaTool('project_switch', { project: projectId }, connFresh);
+    await viaTool('project_switch', { project: projectId }, connC, actor);
+    await viaTool('project_switch', { project: projectId }, connFresh, actor);
 
     const t = await viaTool('task_create', { title: 'C-owned task', type: 'feature' }, connC, actor);
     const taskId: string = t.structuredContent.task.id;
@@ -164,7 +165,7 @@ describe('position is per-loop: concurrent connections of ONE actor never share 
     const actor = `qa-ppl-solo-${STAMP}`;
     const projectId = await freshProject('solo');
     const conn = `ppl-conn-solo-${STAMP}`;
-    await viaTool('project_switch', { project: projectId }, conn);
+    await viaTool('project_switch', { project: projectId }, conn, actor);
 
     const t = await viaTool('task_create', { title: 'solo task', type: 'feature' }, conn, actor);
     const taskId: string = t.structuredContent.task.id;

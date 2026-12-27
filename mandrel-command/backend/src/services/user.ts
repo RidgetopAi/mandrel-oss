@@ -1,6 +1,8 @@
 import { db as pool } from '../database/connection';
 import { AuthService } from './auth';
+import { DASHBOARD_AUTH_CONFIG } from '../config/dashboardAuth';
 import { User } from '../types/auth';
+import { DASHBOARD_USERNAME_RULES } from '@mandrel/contracts';
 
 export interface UserUpdateData {
   username?: string;
@@ -29,16 +31,13 @@ export interface PasswordUpdateData {
  * The rules are a NAMED config rather than literals inside the route, so the route, the
  * tests and any future caller read the same numbers (configs-not-hardcoded).
  */
-export const USERNAME_RULES = {
-  minLength: 3,
-  maxLength: 32,
-  /**
-   * ASCII letters, digits, dot, underscore, hyphen. Deliberately a strict ALLOW-list: a
-   * deny-list of confusables is unbounded and would need maintaining forever, and this is
-   * an admin handle, not a display name.
-   */
-  pattern: /^[A-Za-z0-9._-]+$/,
-} as const;
+/**
+ * Bounds and alphabet are declared once in @mandrel/contracts (the mcp-server builds a new
+ * owner's handle from the same rule). The alphabet is deliberately a strict ALLOW-list of
+ * ASCII letters, digits, dot, underscore and hyphen: a deny-list of confusables is unbounded
+ * and would need maintaining forever, and this is an admin handle, not a display name.
+ */
+export const USERNAME_RULES = DASHBOARD_USERNAME_RULES;
 
 export const EMAIL_RULES = {
   /** RFC 5321 limit on the whole address. */
@@ -91,21 +90,12 @@ export function validateEmail(raw: unknown): FieldValidation {
 }
 
 export class UserService {
-  static async getAllUsers(): Promise<Omit<User, 'password_hash'>[]> {
-    const result = await pool.query(`
-      SELECT id, username, email, role, theme, default_project_id, is_active, must_change_password, created_at, updated_at, last_login
-      FROM admin_users
-      ORDER BY created_at DESC
-    `);
-    return result.rows;
-  }
-
   static async getUserById(id: string): Promise<Omit<User, 'password_hash'> | null> {
     const result = await pool.query(`
       SELECT id, username, email, role, theme, default_project_id, is_active, must_change_password, auth_user_id, created_at, updated_at, last_login
-      FROM admin_users
-      WHERE id = $1
-    `, [id]);
+      FROM principals
+      WHERE id = $1 AND role IS DISTINCT FROM $2
+    `, [id, DASHBOARD_AUTH_CONFIG.serviceRole]);
 
     return result.rows[0] || null;
   }
@@ -147,7 +137,7 @@ export class UserService {
     values.push(id);
 
     const query = `
-      UPDATE admin_users
+      UPDATE principals
       SET ${fields.join(', ')}
       WHERE id = $${paramIndex}
       RETURNING id, username, email, role, theme, default_project_id, is_active, must_change_password, created_at, updated_at, last_login
@@ -173,7 +163,7 @@ export class UserService {
       return false;
     }
 
-    const result = await pool.query('SELECT password_hash FROM admin_users WHERE id = $1', [userId]);
+    const result = await pool.query('SELECT password_hash FROM principals WHERE id = $1', [userId]);
     const hash = result.rows[0]?.password_hash;
     if (!hash) {
       return false;
@@ -189,7 +179,7 @@ export class UserService {
    */
   static async isUsernameTaken(username: string, excludeUserId: string): Promise<boolean> {
     const result = await pool.query(
-      'SELECT id FROM admin_users WHERE LOWER(username) = LOWER($1) AND id != $2',
+      'SELECT id FROM principals WHERE LOWER(username) = LOWER($1) AND id != $2',
       [username, excludeUserId]
     );
     return result.rows.length > 0;
@@ -198,7 +188,7 @@ export class UserService {
   /** Same case-insensitive rule for email — addresses are case-insensitive in practice. */
   static async isEmailTaken(email: string, excludeUserId: string): Promise<boolean> {
     const result = await pool.query(
-      'SELECT id FROM admin_users WHERE LOWER(email) = LOWER($1) AND id != $2',
+      'SELECT id FROM principals WHERE LOWER(email) = LOWER($1) AND id != $2',
       [email, excludeUserId]
     );
     return result.rows.length > 0;
@@ -219,7 +209,7 @@ export class UserService {
   ): Promise<'changed' | 'wrong-current-password' | 'managed-by-sign-in'> {
     // Get current user with password hash
     const userResult = await pool.query(
-      'SELECT password_hash FROM admin_users WHERE id = $1',
+      'SELECT password_hash FROM principals WHERE id = $1',
       [userId]
     );
 
@@ -248,7 +238,7 @@ export class UserService {
     // Update password and clear the force-change flag (a successful, policy-compliant
     // change satisfies the first-login requirement, so normal access resumes).
     await pool.query(
-      'UPDATE admin_users SET password_hash = $1, must_change_password = false, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+      'UPDATE principals SET password_hash = $1, must_change_password = false, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
       [newHash, userId]
     );
 
@@ -260,7 +250,7 @@ export class UserService {
 
   static async deleteUser(id: string): Promise<boolean> {
     const result = await pool.query(
-      'DELETE FROM admin_users WHERE id = $1',
+      'DELETE FROM principals WHERE id = $1',
       [id]
     );
     
@@ -269,7 +259,7 @@ export class UserService {
 
   static async deactivateUser(id: string): Promise<boolean> {
     const result = await pool.query(
-      'UPDATE admin_users SET is_active = false, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
+      'UPDATE principals SET is_active = false, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
       [id]
     );
 
@@ -284,7 +274,7 @@ export class UserService {
 
   static async activateUser(id: string): Promise<boolean> {
     const result = await pool.query(
-      'UPDATE admin_users SET is_active = true, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
+      'UPDATE principals SET is_active = true, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
       [id]
     );
     

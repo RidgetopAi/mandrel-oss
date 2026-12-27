@@ -36,7 +36,9 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import {
   renderBriefing,
   type BriefingData,
@@ -50,6 +52,7 @@ import {
   READ_HANDOFF_HEAD_CANDIDATE_HEADLINE_CHARS,
   READ_HANDOFF_HEAD_REFUSAL_REMEDY,
 } from '../config/handoffHeadConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 /**
  * The fabricated corpus's ONE handoff id. Named so `handoffHead` can be DERIVED from it
@@ -73,7 +76,7 @@ function responseText(resp: any): string {
   return resp?.content?.map((c: any) => c.text).join('\n') ?? '';
 }
 async function viaTool(tool: string, args: any): Promise<any> {
-  return routeExecutor(tool, args, { connectionId: CONN });
+  return routeExecutor(tool, args, principalCtx(CONN));
 }
 
 // ── Seeded fixtures (unique markers so containment assertions cannot alias) ──
@@ -113,7 +116,7 @@ describe('project_briefing — PART A: behavioral', () => {
         [EMPTY_PROJ_NAME],
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
 
     // Two handoffs THROUGH THE REAL WRITE PATH — storing #2 mints the declared
     // supersedes edge onto #1 (handoffSupersession), so "latest non-superseded" is real.
@@ -311,7 +314,7 @@ describe('project_briefing — PART A: behavioral', () => {
   });
 
   test('reachable on BOTH surfaces: the project gateway action resolves to the same renderer', async () => {
-    const gw = await dispatchGateway('project', { action: 'briefing' }, { connectionId: CONN });
+    const gw = await dispatchGateway('project', { action: 'briefing' }, principalCtx(CONN));
     const text = responseText(gw);
     expect(text).toContain(HANDOFF2_TAIL);
     expect((gw.structuredContent as any).briefing.projectId).toBe(projectId);

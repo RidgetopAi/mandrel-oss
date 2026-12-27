@@ -15,6 +15,8 @@ import {
     HEALTH_HIGH_COMPLEXITY_ISSUE_THRESHOLD,
     HEALTH_LEVEL_NO_DATA,
 } from '../config/insightsConfig.js';
+import { readTaskWindowActivity, readContextInsightRows } from '../repos/smartSearchReadsRepo.js';
+import { countDecisionsByTypeAndImpact, countTasksByStatusAndPriority } from '../repos/insightRollupsRepo.js';
 import { buildProjectCoverage } from '../services/projectCoverage.js';
 import { RANK_WEIGHTS, unifiedScore } from '../config/rankingConfig.js';
 import {
@@ -626,24 +628,10 @@ export class SmartSearchHandler {
     ): Promise<Map<string, { inWindow: boolean; activity: number }>> {
         const out = new Map<string, { inWindow: boolean; activity: number }>();
         if (taskIds.length === 0) return out;
-        const r = await this.pool.query(
-            `SELECT t.id,
-                    (t.created_at >= $3 AND t.created_at < $4) AS created_in,
-                    (SELECT count(*)::int
-                       FROM jsonb_array_elements(
-                              CASE WHEN jsonb_typeof(t.metadata->$5::text) = 'array' THEN t.metadata->$5::text ELSE '[]'::jsonb END) n
-                      WHERE (n->>'at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-                        AND (n->>'at')::timestamptz >= $3 AND (n->>'at')::timestamptz < $4) AS notes_in,
-                    (SELECT count(DISTINCT c.id)::int
-                       FROM links l JOIN contexts c ON c.id = l.from_id
-                      WHERE l.to_id = t.id AND l.to_type = 'task' AND l.from_type = 'context'
-                        AND l.edge_type = 'informs' AND c.archived_at IS NULL
-                        AND c.created_at >= $3 AND c.created_at < $4) AS contexts_in
-               FROM tasks t
-              WHERE t.project_id = $1 AND t.id = ANY($2::uuid[])`,
-            [projectId, taskIds, window.start, window.end, TASK_NOTE_LOG_KEY],
+        const rows = await readTaskWindowActivity(
+            this.pool, projectId, taskIds, window.start, window.end, TASK_NOTE_LOG_KEY,
         );
-        for (const row of r.rows) {
+        for (const row of rows) {
             const activity = Number(row.notes_in) + Number(row.contexts_in);
             out.set(row.id, { inWindow: row.created_in === true || activity > 0, activity });
         }
@@ -1011,21 +999,11 @@ export class SmartSearchHandler {
     private async getContextInsights(projectId: string, includeArchived: boolean = false): Promise<any> {
         const client = await this.pool.connect();
         try {
-            // SOFT-DELETE — see getProjectInsights. Built once per method
-            // because each has exactly one query; the DEFAULT is the safe one (exclude), so
+            // SOFT-DELETE — see getProjectInsights. The DEFAULT is the safe one (exclude), so
             // a caller that forgets the argument gets the reconciling behaviour, not the bug.
-            const archivedFilter = includeArchived ? '' : ' AND archived_at IS NULL';
-            const result = await client.query(`
-                SELECT
-                    context_type as type,
-                    COUNT(*) as count,
-                    AVG(relevance_score) as avg_relevance
-                FROM contexts
-                WHERE project_id = $1${archivedFilter}
-                GROUP BY context_type
-            `, [projectId]);
-            
-            return result.rows.reduce((acc, row) => {
+            const rows = await readContextInsightRows(client, projectId, includeArchived);
+
+            return rows.reduce((acc, row) => {
                 acc[row.type] = {
                     count: parseInt(row.count),
                     avgRelevance: parseFloat(row.avg_relevance)
@@ -1039,22 +1017,13 @@ export class SmartSearchHandler {
 
     private async getDecisionInsights(projectId: string, includeArchived: boolean = false): Promise<any> {
         // SOFT-DELETE — see getProjectInsights.
-        const archivedFilter = includeArchived ? '' : ' AND archived_at IS NULL';
         const client = await this.pool.connect();
         try {
-            const result = await client.query(`
-                SELECT
-                    decision_type,
-                    impact_level,
-                    COUNT(*) as count
-                FROM technical_decisions
-                WHERE project_id = $1${archivedFilter}
-                GROUP BY decision_type, impact_level
-            `, [projectId]);
-            
+            const rows = await countDecisionsByTypeAndImpact(client, projectId, includeArchived);
+
             return {
-                total: result.rows.reduce((sum, row) => sum + parseInt(row.count), 0),
-                byType: result.rows.reduce((acc, row) => {
+                total: rows.reduce((sum, row) => sum + parseInt(row.count), 0),
+                byType: rows.reduce<Record<string, Record<string, number>>>((acc, row) => {
                     if (!acc[row.decision_type]) acc[row.decision_type] = {};
                     acc[row.decision_type][row.impact_level] = parseInt(row.count);
                     return acc;
@@ -1070,7 +1039,6 @@ export class SmartSearchHandler {
         // existence check: it narrows WHICH rows are counted and cannot turn an unreadable
         // table into a plausible zero. The fail-loud rule documented below is unchanged —
         // a query error still propagates.
-        const archivedFilter = includeArchived ? '' : ' AND archived_at IS NULL';
         const client = await this.pool.connect();
         try {
             // ─────────────────────────────────────────────────────────────────────
@@ -1113,19 +1081,11 @@ export class SmartSearchHandler {
             // try/catch returning defaults, or a `|| 0` fallback here.
             // Guarded by src/tests/projectInsights.contract.test.ts (fail-loud probe).
             // ─────────────────────────────────────────────────────────────────────
-            const result = await client.query(`
-                SELECT
-                    status,
-                    priority,
-                    COUNT(*) as count
-                FROM tasks
-                WHERE project_id = $1${archivedFilter}
-                GROUP BY status, priority
-            `, [projectId]);
-            
+            const rows = await countTasksByStatusAndPriority(client, projectId, includeArchived);
+
             return {
-                total: result.rows.reduce((sum, row) => sum + parseInt(row.count), 0),
-                byStatus: result.rows.reduce((acc, row) => {
+                total: rows.reduce((sum, row) => sum + parseInt(row.count), 0),
+                byStatus: rows.reduce<Record<string, Record<string, number>>>((acc, row) => {
                     if (!acc[row.status]) acc[row.status] = {};
                     acc[row.status][row.priority] = parseInt(row.count);
                     return acc;

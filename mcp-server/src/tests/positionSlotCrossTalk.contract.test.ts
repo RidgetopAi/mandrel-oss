@@ -47,6 +47,7 @@ vi.mock('../services/embedding.js', () => ({
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
+import { principalCtx } from './helpers/principalCtx.js';
 import { validateToolArguments } from '../middleware/validation.js';
 
 const STAMP = Date.now();
@@ -60,8 +61,7 @@ async function viaTool(
 ): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
   return routeExecutor(toolName, validated, {
-    connectionId: who.conn,
-    actor: who.actor,
+    ...principalCtx(who.conn, who.actor),
     loopId: who.loopId,
   });
 }
@@ -132,7 +132,7 @@ async function threeAgentsOnOneTransport(
   identify: (n: 1 | 2 | 3) => { conn: string; actor?: string; loopId?: string }
 ) {
   const projectId = await freshProject(conn);
-  await viaTool('project_switch', { project: projectId }, identify(1));
+  for (const n of [1, 2, 3] as const) await viaTool('project_switch', { project: projectId }, identify(n));
 
   const tasks = {
     1: await freshTask(projectId, 'agent1-own-task'),
@@ -226,6 +226,7 @@ describe('one transport, many agents: a position belongs to ONE loop', () => {
     const coordinator = { conn, actor: `pxt-coordinator-${STAMP}` };
     const subagent = { conn, actor: `pxt-builder-${STAMP}` };
     await viaTool('project_switch', { project: projectId }, coordinator);
+    await viaTool('project_switch', { project: projectId }, subagent);
 
     // The coordinator DECLARES its position, then dispatches.
     const spine = await freshTask(projectId, 'batch-spine');
@@ -270,6 +271,7 @@ describe('one transport, many agents: a position belongs to ONE loop', () => {
     const projectId = await freshProject('peers-loops');
     const who = (n: 1 | 2) => ({ conn, actor, loopId: `pxt-peer-loop-${n}-${STAMP}` });
     await viaTool('project_switch', { project: projectId }, who(1));
+    await viaTool('project_switch', { project: projectId }, who(2));
 
     const tasks = { 1: await freshTask(projectId, 'peer1'), 2: await freshTask(projectId, 'peer2') } as const;
     for (const n of [1, 2] as const) {
@@ -385,6 +387,7 @@ describe('one transport, many agents: a position belongs to ONE loop', () => {
 
     // A neighbour on the SAME transport is standing somewhere; this agent is not.
     const neighbour = { conn: who.conn, actor: `pxt-unpos-neighbour-${STAMP}` };
+    await viaTool('project_switch', { project: projectId }, neighbour);
     const neighbourTask = await freshTask(projectId, 'neighbour-task');
     await viaTool('task_update', { taskId: neighbourTask, status: 'in_progress' }, neighbour);
 

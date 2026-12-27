@@ -37,6 +37,7 @@ import { artifactRoutes } from '../routes/artifact.routes.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { buildOutputSchema } from '../config/outputSchemas.js';
 import { ARTIFACT_REF_CONFIG } from '../config/artifactRefConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 const STAMP = Date.now();
@@ -67,7 +68,7 @@ let handoffId: string;
 /** Run a tool through the FULL public path (validate THEN routeExecutor). */
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 /** Assert structuredContent validates against the tool's ADVERTISED outputSchema (ajv). */
@@ -391,7 +392,7 @@ describe('context_artifact — deterministic locate + fail-closed verify', () =>
           structuredContent: { ok: true, recordId: handoffId, count: 1 },
         });
       try {
-        const resp = await artifactRoutes.handleResolve({ id: handoffId, observedSha256: SHA256 }, { connectionId: CONN });
+        const resp = await artifactRoutes.handleResolve({ id: handoffId, observedSha256: SHA256 }, principalCtx(CONN));
         expect(resp.isError, 'the post-condition must convert a verdict-less success into an error').toBe(true);
         expect(resp.structuredContent?.ok).toBe(false);
         expect(resp.structuredContent?.accepted).toBe(false);
@@ -412,7 +413,7 @@ describe('context_artifact — deterministic locate + fail-closed verify', () =>
           structuredContent: { ok: true, recordId: handoffId, count: 0 },
         });
       try {
-        const resp = await artifactRoutes.handleResolve({ id: handoffId }, { connectionId: CONN });
+        const resp = await artifactRoutes.handleResolve({ id: handoffId }, principalCtx(CONN));
         expect(resp.isError).toBeFalsy();
         expect(resp.structuredContent?.ok).toBe(true);
       } finally {

@@ -23,7 +23,7 @@
 import { describe, test, expect, afterAll, afterEach } from 'vitest';
 
 import { db } from '../config/database.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { ANCHOR_SESSION_KEY_ERROR_CODE } from '../handlers/project.js';
@@ -119,7 +119,7 @@ describe('branch_current honesty under strict anchor keying with no resolved ses
     expect(opened.isError).toBeFalsy();
 
     const before = await db.query(
-      `SELECT spine_id FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
+      `SELECT spine_id FROM branch_positions WHERE project_id = $1 AND session_key LIKE '%' || $2`,
       [projectId, conn]
     );
     expect(before.rows.length).toBe(1);
@@ -138,7 +138,7 @@ describe('branch_current honesty under strict anchor keying with no resolved ses
     // No position change was minted by the refused write — the row opened above is untouched,
     // proving closePositionAny was never reached.
     const after = await db.query(
-      `SELECT spine_id FROM branch_positions WHERE project_id = $1 AND session_key = $2`,
+      `SELECT spine_id FROM branch_positions WHERE project_id = $1 AND session_key LIKE '%' || $2`,
       [projectId, conn]
     );
     expect(after.rows.length).toBe(1);

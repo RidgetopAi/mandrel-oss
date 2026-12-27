@@ -30,7 +30,9 @@ import { db } from '../config/database.js';
 import { SessionLifecycleService } from '../services/session/domain/lifecycle/SessionLifecycleService.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 import { sessionRoutes } from '../routes/session.routes.js';
-import { dispatchGateway } from '../routes/gateway.js';
+import { dispatchGateway as dispatchGatewayBare } from '../routes/gateway.js';
+import { bindTestCall } from './helpers/gatewayDispatch.js';
+const dispatchGateway = bindTestCall(dispatchGatewayBare);
 import { tasksHandler } from '../handlers/tasks.js';
 import { SESSION_CONFIG } from '../config/sessionConfig.js';
 import { ACTOR_ANONYMOUS } from '../config/actorRegistry.js';
@@ -197,6 +199,8 @@ describe('(f) gateway session{action:start} converges identically (one fix, both
     const working = track(await SessionLifecycleService.ensureSessionForActor({ actor, connectionId: `f-work-${STAMP}`, projectId, creationReason: 'automatic-write' }));
     ActiveSessionStore.clearAll();
 
+    // a call with a CallContext resolves its project from the principal's own state rows, so name it first.
+    await dispatchGateway('project', { action: 'switch', project: projectId }, { connectionId: `f-start-${STAMP}`, actor });
     const resp = await dispatchGateway('session', { action: 'start' }, { connectionId: `f-start-${STAMP}`, actor });
     expect(resp.isError).not.toBe(true);
     expect(sidOf(resp)).toBe(working); // gateway → routeExecutor → same handleStart → same resolver

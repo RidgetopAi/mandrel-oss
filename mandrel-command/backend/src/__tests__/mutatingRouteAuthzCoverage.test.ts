@@ -245,10 +245,9 @@ describe('authz coverage over the REAL served app', () => {
       .filter((r) => r.classification?.kind === 'unauthenticated')
       .map((r) => `${r.method} ${r.path}`)
       .sort();
-    // WAS ['POST /api/auth/login', 'POST /api/git/push-stats']. an earlier Task put
-    // push-stats behind `authenticateAgentOrUser` (the MANDREL_AGENT_TOKEN service
-    // credential or a user JWT), so the set of state-changing routes anyone on the
-    // internet can call is down to the one that MUST be open: login itself.
+    // Was ['POST /api/auth/login', 'POST /api/git/push-stats'] until that route was closed
+    // and then retired. The set of state-changing routes anyone on the internet can call is
+    // the one that MUST be open: login itself.
     expect(open).toEqual(['POST /api/auth/login']);
   });
 });

@@ -230,6 +230,66 @@ describeDb('TreeWalker Why', () => {
     expect(res.body.data.series).toEqual([]);
   });
 
+  describe('walk', () => {
+    // A branch of 5 members created in order A..E. A is the spine task itself (a thread member).
+    // Ids are drawn in DESCENDING order so ordering by id instead of createdAt fails.
+    const ids = [uuidv4(), uuidv4(), uuidv4(), uuidv4(), uuidv4()].sort().reverse();
+    const [A, B, C, D, E] = ids;
+    beforeAll(async () => {
+      await pool.query(
+        `INSERT INTO tasks (id, project_id, title, status, type, tags, created_at)
+         VALUES ($1,$2,'walk A (spine)','todo','feature','{}',$3)`,
+        [A, P, daysAgo(40)],
+      );
+      for (const [i, rid] of [B, C, D, E].entries()) {
+        await pool.query(
+          `INSERT INTO contexts (id, project_id, context_type, content, tags, created_at)
+           VALUES ($1,$2,'note',$3,'{}',$4)`,
+          [rid, P, `walk member ${i}`, daysAgo(39 - i)],
+        );
+        await pool.query(
+          `INSERT INTO branch_memberships
+             (record_id, record_type, spine_id, spine_type, attached_to_id, attached_to_type, source, project_id, created_at)
+           VALUES ($1,'context',$2,'task',$2,'task','recorded',$3,NOW())`,
+          [rid, A, P],
+        );
+      }
+    });
+    afterAll(async () => {
+      await pool.query(`DELETE FROM branch_memberships WHERE spine_id = $1`, [A]);
+      await pool.query(`DELETE FROM contexts WHERE id = ANY($1::uuid[])`, [ids]);
+      await pool.query(`DELETE FROM tasks WHERE id = $1`, [A]);
+    });
+
+    it('why(C).walk = {prev: B, next: D, position: 3, total: 5}', async () => {
+      const res = await why(C);
+      expect(res.status).toBe(200);
+      const w = res.body.data.walk;
+      expect(w.prev.id).toBe(B);
+      expect(w.next.id).toBe(D);
+      expect(w.position).toBe(3);
+      expect(w.total).toBe(5);
+    });
+
+    it('why(A).walk.prev is null at position 1', async () => {
+      const w = (await why(A)).body.data.walk;
+      expect(w.prev).toBeNull();
+      expect(w.position).toBe(1);
+      expect(w.next.id).toBe(B);
+    });
+
+    it('why(E).walk.next is null at position 5', async () => {
+      const w = (await why(E)).body.data.walk;
+      expect(w.next).toBeNull();
+      expect(w.position).toBe(5);
+      expect(w.prev.id).toBe(D);
+    });
+
+    it('a record on no branch has walk null', async () => {
+      expect((await why(id.O)).body.data.walk).toBeNull();
+    });
+  });
+
   describe('scope + auth', () => {
     it('requires authentication', async () => {
       const res = await why(id.M, P, false);

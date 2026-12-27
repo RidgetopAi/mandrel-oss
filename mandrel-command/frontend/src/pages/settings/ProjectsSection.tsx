@@ -4,14 +4,14 @@
  * ── WHAT THIS WRITES NOW ─────────────────────────────────────────────────────────────
  *   PATCH /api/users/preferences { defaultProjectId: "<uuid>" | null }
  *
- * It used to write `POST /api/projects/:id/set-primary` and `POST
- * /api/projects/clear-primary`. Those set an INSTANCE-WIDE flag on the shared `projects`
+ * It used to write two instance-level project endpoints (since deleted). They set an INSTANCE-WIDE flag on the shared `projects`
  * table: one user clearing "their" default cleared it for every user on the instance,
  * and the value was carried as a project NAME, so a rename broke it. This control is now
  * per-user and stores the id.
  *
- * The set-primary / clear-primary endpoints are NOT deleted — they have non-UI consumers
- * (mcp-server bootstrap). This screen simply no longer calls them.
+ * ONE DEFAULT: the PATCH writes principals only (the retired
+ * `projects.metadata.is_primary` flag is no longer read or written). The indicator
+ * (data-testid="default-agent-sessions-indicator") is shown as before.
  *
  * The Select here is the shared ProjectSelect primitive with a "No default" entry
  * layered on: unlike a page selector, "none" is a legitimate saved state here.
@@ -58,12 +58,12 @@ export const ProjectsSection: React.FC = () => {
   // The stored value is an id; the label is derived. A default whose project is gone
   // (deleted / access revoked) still has an id, so say so rather than rendering blank.
   const help = !defaultProjectId
-    ? 'No default set — Command picks the most recently active project.'
+    ? 'No default set — Command picks the most recently active project, and unbound agent sessions fall back to the system default.'
     : defaultProjectName
       ? (
           <>
             Currently <Text variant="data">{defaultProjectName}</Text>. Saved to your
-            account, not the whole instance.
+            account.
           </>
         )
       : 'Your saved default project is no longer available — choose another.';
@@ -71,7 +71,7 @@ export const ProjectsSection: React.FC = () => {
   return (
     <Group
       title="Default project"
-      description="Where every project-scoped page starts. This is YOUR preference — it does not affect other users."
+      description="Where every project-scoped page starts — and where agent sessions with no project binding land."
     >
       {error != null && (
         <div className={styles.rowInset}>
@@ -90,6 +90,14 @@ export const ProjectsSection: React.FC = () => {
           searchPlaceholder="Search projects…"
           aria-label="Default project"
         />
+      </Row>
+      <Row
+        label="Agent sessions"
+        help="Sessions that arrive without an X-Mandrel-Project binding or project_switch start in this project."
+      >
+        <Text variant="data" data-testid="default-agent-sessions-indicator">
+          {defaultProjectId && defaultProjectName ? defaultProjectName : 'System default'}
+        </Text>
       </Row>
     </Group>
   );

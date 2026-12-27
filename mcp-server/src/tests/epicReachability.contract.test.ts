@@ -32,6 +32,7 @@ vi.mock('../services/embedding.js', () => ({
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 /** The PROD epic's real id — seeded here as the prod copy (acceptance 6's subject). */
 const EPIC_ID = '886df00d-c6e3-4584-888a-1ecfffe35b74';
@@ -41,7 +42,7 @@ let projectId: string;
 
 async function viaTool(toolName: string, rawArgs: any, conn: string): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: conn });
+  return routeExecutor(toolName, validated, principalCtx(conn));
 }
 
 afterAll(async () => {
@@ -72,7 +73,7 @@ describe('PHASE 2 acceptance 6 — the epic is reachable via the STRUCTURAL pare
     );
 
     const conn = `p2epic-conn-${STAMP}`;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: conn });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(conn));
 
     // Stand on the epic (the P1 positional model) AND declare it as the parent — the
     // exact flow an agent runs. Position carries membership; the `parentTaskId` param is

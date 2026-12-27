@@ -63,7 +63,7 @@ vi.mock('../hooks/useProjects', () => ({
     error: null,
     refetch: vi.fn().mockResolvedValue({ data: { projects: projectList.value } }),
   }),
-  useAllSessions: () => ({ data: { data: { sessions: [] } }, isLoading: false, error: null }),
+  useLatestSession: () => ({ data: { session: null }, isLoading: false, error: null }),
 }));
 
 vi.mock('../hooks/useSettings', () => ({
@@ -261,7 +261,7 @@ describe('ProjectContext — pinned to the user default', () => {
       expect(resolveProjectHeader()).toBe(BETA.id);
 
       // …and it HEALED rather than limping on memory: the storage rungs are seated again
-      // for every other reader (SSE, embeddingsClient).
+      // for every other reader (SSE).
       expect(JSON.parse(localStorage.getItem('aidis_selected_project')!).id).toBe(BETA.id);
       expect(JSON.parse(localStorage.getItem('aidis_current_project')!).id).toBe(BETA.id);
     });

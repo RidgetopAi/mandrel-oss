@@ -1,3 +1,4 @@
+import { queryKeys } from '../lib/queryKeys';
 import React from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { Empty, Spin, Button, Card, List, Tag, Typography } from 'antd';
@@ -26,7 +27,7 @@ const ResolveRedirectPage: React.FC = () => {
   const navigate = useNavigate();
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['resolveNav', id],
+    queryKey: queryKeys.resolveNav.target(id),
     queryFn: () => resolveNavRecord(id as string),
     enabled: !!id,
     retry: false,

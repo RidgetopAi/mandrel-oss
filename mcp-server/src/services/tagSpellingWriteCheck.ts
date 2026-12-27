@@ -53,6 +53,7 @@
  */
 
 import type { Pool } from 'pg';
+import { countProjectTagSpellings, readTaskProjectId } from '../repos/tagSpellingRepo.js';
 import {
   READ_TAG_COLLISION_WRITE_WARNING_ENABLED,
   READ_TAG_COLLISION_WRITE_MAX_WARNINGS,
@@ -180,18 +181,7 @@ async function existingProjectTags(
   projectId: string,
   pool: Pool,
 ): Promise<{ tag: string; count: number }[]> {
-  const { rows } = await pool.query(
-    `SELECT tag, count(*)::int AS count FROM (
-        SELECT unnest(tags) AS tag FROM tasks
-         WHERE project_id = $1 AND archived_at IS NULL
-        UNION ALL
-        SELECT unnest(tags) AS tag FROM technical_decisions
-         WHERE project_id = $1 AND archived_at IS NULL
-     ) t
-     GROUP BY tag`,
-    [projectId],
-  );
-  return rows.map((r: { tag: string; count: number }) => ({ tag: r.tag, count: r.count }));
+  return countProjectTagSpellings(pool, projectId);
 }
 
 /**
@@ -248,12 +238,9 @@ export async function tagSpellingWriteWarningsForTask(
   if (!READ_TAG_COLLISION_WRITE_WARNING_ENABLED()) return [];
   if (!tags || tags.length === 0) return [];
   try {
-    const { rows } = await pool.query(
-      'SELECT project_id::text AS project_id FROM tasks WHERE id = $1',
-      [taskId],
-    );
-    if (rows.length === 0) return [];
-    return await tagSpellingWriteWarnings(tags, rows[0].project_id, pool);
+    const projectId = await readTaskProjectId(pool, taskId);
+    if (projectId === undefined) return [];
+    return await tagSpellingWriteWarnings(tags, projectId, pool);
   } catch {
     return [];
   }

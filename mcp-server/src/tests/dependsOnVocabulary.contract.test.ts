@@ -58,6 +58,7 @@ describe('depends_on vocabulary wiring', () => {
       'produced_outcome',
       'depends_on',
       'subtask_of',
+      'worked_on',
       'related_to',
     ]);
   });

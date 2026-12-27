@@ -1,5 +1,5 @@
 import { projectHandler } from '../handlers/project.js';
-import { formatMcpError } from '../utils/mcpFormatter.js';
+import { formatMcpError } from '../utils/mcpFormatter.js'; import { opCall } from '../services/callerOpCall.js';
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import { recordUrl, isResolvableRecordType } from '../config/commandUrlConfig.js';
 import type { RouteContext } from './index.js';
@@ -41,15 +41,11 @@ import type { CurrentStateNode, CurrentStateSection } from '../services/currentS
  */
 class RecallRoutes {
   private async resolveProjectId(
-    argsProjectId: string | undefined,
-    context?: RouteContext
-  ): Promise<string | undefined> {
+    argsProjectId: string | undefined): Promise<string | undefined> {
     if (argsProjectId) return argsProjectId;
-    const sessionId = context?.connectionId || 'default-session';
-    await projectHandler.initializeSession(sessionId);
     // PROJECT-SCOPE: effective — a route's own project resolution. Under a binding this is
-    // the bound project; unbound it is rung 3, exactly as before.
-    const projectId = await projectHandler.getCurrentProjectId(sessionId);
+    // the bound project; unbound it is the principal's ladder.
+    const projectId = await projectHandler.getCurrentProjectId();
     return projectId || undefined;
   }
 
@@ -58,9 +54,9 @@ class RecallRoutes {
    * traverse-then-fetch dance. An unresolvable/ambiguous anchor is an ACTIONABLE error
    * (mutates nothing); an anchor with NO edges returns just the anchor node (not an error).
    */
-  async handleRecallThread(args: any, context?: RouteContext): Promise<McpResponse> {
+  async handleRecallThread(args: any, _context?: RouteContext): Promise<McpResponse> {
     try {
-      const projectId = await this.resolveProjectId(args.projectId, context);
+      const projectId = await this.resolveProjectId(args.projectId);
       const altitude: ThreadAltitude = args.altitude ?? THREAD_DEFAULT_ALTITUDE;
       const gatherArgs = {
         anchor: args.anchor,
@@ -560,7 +556,7 @@ export function renderCurrentStateText(s: CurrentStateResult): string {
     if (a.writerObservedClaim) {
       lines.push(
         `  carries a WRITER observation claim (sha256:${a.writerObservedClaim.sha256 ?? '—'}, ` +
-          `head:${a.writerObservedClaim.head ?? '—'}) — NOT a verification; verify with context_artifact`
+          `head:${a.writerObservedClaim.head ?? '—'}) — NOT a verification; verify with ${opCall('context_artifact')}`
       );
     }
     lines.push('');

@@ -9,7 +9,7 @@
  * Design an earlier change §3/§4. Runs ASYNC, off any write critical path, SERIAL (concurrency from
  * beliefConfig, locked at 1 — the embedder shares the box, capacity recon). This
  * module is the exercised-end-to-end surface the belief-eval drives; the live post-store
- * BullMQ hook + gated backfill scan are the Inc-2 activation seam (not wired into the live
+ * queue hook + gated backfill scan are the Inc-2 activation seam (not wired into the live
  * write path here, to keep embedder priority + zero prod blast radius this increment).
  *
  * SCOPE FENCE (Increment 1): the ONLY edge minted is `supersedes` (already honoured by

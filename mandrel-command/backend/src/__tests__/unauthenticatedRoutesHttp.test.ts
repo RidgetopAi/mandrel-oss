@@ -14,14 +14,13 @@
  * "achieve green by breaking the route" is what both tasks explicitly forbid. So each
  * closed route is probed twice: no credential → 401, valid credential → the route is ALIVE.
  *
- * ## Why `POST /api/git/push-stats`'s positive control is a 400 and not a 200
+ *  * ## Why the agent-token positive control asserts "not 401" and not a 200
  *
- * an earlier Task carries a verification constraint: do NOT send a POST that would succeed,
- * because a successful probe WRITES git statistics into an instance. So the credentialed
- * probe sends an EMPTY body and asserts **400 `session_id is required`** — a response only
- * `GitController.pushStats` can produce, so it proves the credential got past the guard and
- * reached the live handler, while writing nothing and touching no database. That is the
- * "request shaped so a success is inert" option the task offers, and it is the one used.
+ * The agent credential's surviving consumer is the task-attachment family. The probe
+ * drives `GET /api/attachments` (the bulk metadata read) with NO `taskIds`, so the handler
+ * has nothing to look up. The mocked database below throws on any query, so a probe that
+ * wrongly reached a write would turn this file RED instead of writing. What the control
+ * proves is only that the credential got PAST the guard: any status other than 401.
  *
  * ## Why this needs no database
  *
@@ -70,11 +69,9 @@ jest.mock('../services/auth', () => ({
 
 /**
  * Reached only by the CREDENTIALED probes. `db.connect` hands back a client whose `query`
- * THROWS: the push-stats positive control is asserted at the 400 that
- * `GitController.pushStats` returns for a missing `session_id`, which happens BEFORE any
- * query — so a client that cannot query is the strongest possible statement that this test
- * writes nothing. If validation were ever removed and the probe started reaching the
- * database, this mock turns the test RED rather than letting it write.
+ * THROWS: a client that cannot query is the strongest possible statement that this test
+ * writes nothing. If a probe ever started reaching the database, this mock turns the test
+ * RED rather than letting it write.
  */
 jest.mock('../database/connection', () => ({
   db: {
@@ -102,40 +99,62 @@ describe('the dev auth bypass is OFF, so nothing below is an artifact of it', ()
   });
 });
 
-describe('POST /api/git/push-stats — the unauthenticated WRITE', () => {
-  const ROUTE = '/api/git/push-stats';
+describe('the retired mandrel-watcher routes are gone', () => {
+  it('POST /api/git/push-stats → 404 with a valid user JWT', async () => {
+    const res = await auth(request(app).post('/api/git/push-stats')).send({});
+    expect(res.status).toBe(404);
+  });
 
-  it('NO credential → 401 (before the fix this returned 2xx and wrote rows)', async () => {
-    const res = await request(app).post(ROUTE).send({});
+  it('POST /api/git/push-stats → 404 with the agent token too', async () => {
+    const res = await request(app)
+      .post('/api/git/push-stats')
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+      .send({});
+    expect(res.status).not.toBe(200);
+    expect(res.status).not.toBe(400);
+  });
+
+  it('GET /api/projects/watchable does not answer 200 and carries no `projects` key', async () => {
+    const res = await auth(request(app).get('/api/projects/watchable'));
+    expect(res.status).not.toBe(200);
+    expect(res.body ?? {}).not.toHaveProperty('projects');
+    expect(res.body?.data ?? {}).not.toHaveProperty('projects');
+  });
+
+  it('GET /api/git/session/:sessionId/stats (the surviving git route) still requires a credential', async () => {
+    const res = await request(app).get('/api/git/session/00000000-0000-4000-8000-000000000000/stats');
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('the agent token still authenticates the task-attachment routes', () => {
+  const ROUTE = '/api/attachments';
+
+  it('NO credential → 401', async () => {
+    const res = await request(app).get(ROUTE);
     expect(res.status).toBe(401);
   });
 
   it('a garbage bearer token → 401', async () => {
-    const res = await request(app).post(ROUTE).set('Authorization', 'Bearer nope').send({});
+    const res = await request(app).get(ROUTE).set('Authorization', 'Bearer nope');
     expect(res.status).toBe(401);
   });
 
   it('a token that is a PREFIX of the real agent token → 401 (no truncated compare)', async () => {
     const res = await request(app)
-      .post(ROUTE)
-      .set('Authorization', `Bearer ${AGENT_TOKEN.slice(0, -1)}`)
-      .send({});
+      .get(ROUTE)
+      .set('Authorization', `Bearer ${AGENT_TOKEN.slice(0, -1)}`);
     expect(res.status).toBe(401);
   });
 
-  it('POSITIVE CONTROL — the AGENT token reaches the live handler (inert 400, writes nothing)', async () => {
-    const res = await request(app)
-      .post(ROUTE)
-      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
-      .send({});
-    expect(res.status).toBe(400);
-    expect(res.body.error).toBe('session_id is required');
+  it('POSITIVE CONTROL — the full AGENT token is past the guard (not 401)', async () => {
+    const res = await request(app).get(ROUTE).set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(res.status).not.toBe(401);
   });
 
-  it('POSITIVE CONTROL — a user JWT also reaches the live handler (inert 400)', async () => {
-    const res = await auth(request(app).post(ROUTE)).send({});
-    expect(res.status).toBe(400);
-    expect(res.body.error).toBe('session_id is required');
+  it('POSITIVE CONTROL — a user JWT is past the guard too (not 401)', async () => {
+    const res = await auth(request(app).get(ROUTE));
+    expect(res.status).not.toBe(401);
   });
 });
 

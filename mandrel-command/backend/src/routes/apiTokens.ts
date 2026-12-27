@@ -29,7 +29,7 @@ import rateLimit from 'express-rate-limit';
 import { authenticateToken, requireAdmin } from '../middleware/auth';
 import { AuthenticatedRequest } from '../types/auth';
 import { API_TOKEN_CONFIG } from '../config/apiTokens';
-import { ApiTokenService, validateExpiresInDays, validateTokenName } from '../services/apiTokens';
+import { ApiTokenService, validateExpiresInDays, validateTokenName, validateTokenRole } from '../services/apiTokens';
 import { isValidUuid } from '../utils/uuid';
 import { logger } from '../config/logger';
 
@@ -136,6 +136,14 @@ router.get('/', requireAdmin, async (req: AuthenticatedRequest, res: Response, n
  *                 type: integer
  *                 minimum: 1
  *                 nullable: true
+ *               role:
+ *                 type: string
+ *                 enum: [full, worker, critic, read]
+ *                 default: full
+ *                 description: >
+ *                   Role scope. worker may write punch build evidence but not verdicts or
+ *                   moves to evidence/merged; critic may write verdicts but not build; read may call read operations only,
+ *                   and every write is refused.
  *     responses:
  *       201:
  *         description: Created. `plaintext` is the token; store it now.
@@ -154,7 +162,7 @@ router.get('/', requireAdmin, async (req: AuthenticatedRequest, res: Response, n
  *                     plaintext:
  *                       type: string
  *       400:
- *         description: Invalid name or expiry
+ *         description: Invalid name, expiry or role
  *       409:
  *         description: The per-user token limit is reached
  *       403:
@@ -176,7 +184,12 @@ router.post('/', requireAdmin, createLimiter, async (req: AuthenticatedRequest, 
       res.status(400).json({ success: false, error: 'Bad Request', message: expires.error });
       return;
     }
-    const result = await ApiTokenService.create(userId, name.value, expires.value);
+    const role = validateTokenRole(req.body?.role);
+    if (!role.ok) {
+      res.status(400).json({ success: false, error: 'Bad Request', message: role.error });
+      return;
+    }
+    const result = await ApiTokenService.create(userId, name.value, expires.value, role.value);
     if (!result.ok) {
       res.status(409).json({
         success: false,
@@ -186,7 +199,7 @@ router.post('/', requireAdmin, createLimiter, async (req: AuthenticatedRequest, 
       });
       return;
     }
-    logger.info('API token created', { userId, tokenId: result.token.id });
+    logger.info('API token created', { userId, tokenId: result.token.id, role: role.value });
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({ success: true, data: { token: result.token, plaintext: result.plaintext } });
   } catch (err) {

@@ -32,7 +32,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { validateToolArguments, validationSchemas } from '../middleware/validation.js';
-import { routeExecutor } from '../routes/index.js';
+import { routeExecutor } from './helpers/routeExecutorServiceCall.js';
 import { activeEmbedder, activeEmbeddingColumn } from '../config/embeddingConfig.js';
 
 const STAMP = Date.now();
@@ -68,16 +68,16 @@ async function newTask(title: string, type = 'general'): Promise<string> {
 function enumValues(schema: any): string[] {
   let node = schema;
   for (let i = 0; i < 8 && node?._def; i++) {
-    if (Array.isArray(node._def.values)) return [...node._def.values];
-    node = node._def.innerType ?? node._def.schema ?? node._def.type;
+    if (node._def.entries) return [...node.options];
+    node = node._def.innerType;
   }
   throw new Error('no enum values found on schema');
 }
 
-/** task_update is a ZodEffects (the "at least one field" refine) wrapping the object. */
+/** task_update is an object carrying (the "at least one field" refine) wrapping the object. */
 function updateShape(): Record<string, any> {
   const s: any = validationSchemas.task_update;
-  return (s.shape ?? s._def.schema.shape) as Record<string, any>;
+  return s.shape as Record<string, any>;
 }
 
 describe('task_update re-classifies a task (batch-5 lane K)', () => {
@@ -104,7 +104,7 @@ describe('task_update re-classifies a task (batch-5 lane K)', () => {
     expect(resp.isError).toBeFalsy();
     expect(resp.structuredContent.action).toBe('updated');
     const row = await db.query(`SELECT type FROM tasks WHERE id = $1`, [taskId]);
-    expect(row.rows[0].type).toBe('bugfix');
+    expect(row.rows[0].type).toBe('bug'); // coerced at the edge
   });
 
   test('an update that does not mention type leaves the column alone', async () => {

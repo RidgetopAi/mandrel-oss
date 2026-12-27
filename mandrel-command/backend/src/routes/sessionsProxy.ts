@@ -1,18 +1,16 @@
 import { Router, Request, Response , type RequestParamHandler } from 'express';
 import { SessionController } from '../controllers/session';
 import { authenticateToken } from '../middleware/auth';
-import { AuthenticatedRequest } from '../types/auth';
 import { validateUUIDParam } from '../middleware/validation';
 import { logger } from '../config/logger';
 import { McpService } from '../services/mcp';
-import { declareAnyAuthenticatedMayWrite } from '../middleware/authz';
 import { authorizeEntityPathParam } from '../services/entityProjectScope';
 
 /**
  * sessionsProxy — the `/api/v2/sessions/*` family (mounted at `/v2/sessions` in
- * routes/index.ts). This is the browser-facing session read + lifecycle surface: it
+ * routes/index.ts). This is the browser-facing session read surface: it
  * serves real session data (ids, project names, timestamps, modified files) and proxies
- * the lifecycle writes (start/end) to the mcp-server.
+ * the reads to the mcp-server.
  *
  * SECURITY: every route here returns/acts on real session data, so the
  * ENTIRE family is gated behind `authenticateToken` in ONE place — the `router.use(...)`
@@ -46,7 +44,7 @@ router.use(authenticateToken);
 /**
  * AUTHORIZE THE ENTITY PATH PARAM (an earlier task — the entity-detail half).
  *
- * Covers GET /:sessionId/files and the v2 session lifecycle proxy.
+ * Covers GET /:sessionId/files.
  * Registered as `router.param`, so it runs during ROUTING for every route on this router
  * that carries `:sessionId` — including ones nobody has written yet. That inheritance is the
  * whole point; the list-shaped alternative is what left these open while
@@ -115,73 +113,6 @@ router.get('/:sessionId/files', validateUUIDParam('sessionId'), async (req: Requ
 });
 
 /**
- * Proxy POST /api/v2/sessions/:sessionId/sync-files to MCP server
- */
-router.post(
-  '/:sessionId/sync-files',
-  declareAnyAuthenticatedMayWrite('syncing the file list of a session; additive'),
-  validateUUIDParam('sessionId'),
-  async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { sessionId } = req.params;
-    const url = `${MCP_BASE}/api/v2/sessions/${sessionId}/sync-files`;
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: mcpProxyHeaders(),
-      body: JSON.stringify(req.body),
-    });
-
-    const data = await response.json();
-    res.status(response.status).json(data);
-  } catch (error) {
-    logger.error('MCP proxy error (POST sync-files)', { error });
-    res.status(503).json({
-      success: false,
-      error: 'MCP service unavailable',
-      message: error instanceof Error ? error.message : 'Failed to proxy request to MCP server'
-    });
-  }
-});
-
-/**
- * Proxy POST /api/v2/sessions/start to MCP server.
- * Forwards to the (unauth) MCP REST endpoint; auth is enforced by the family gate above.
- */
-router.post(
-  '/start',
-  declareAnyAuthenticatedMayWrite('starting a session is ordinary user work'),
-  async (req: Request, res: Response): Promise<void> => {
-  try {
-    const url = `${MCP_BASE}/api/v2/sessions/start`;
-
-    // Sessions Foundation Phase 1: derive the ACTOR from the AUTHENTICATED user (the JWT
-    // principal the gate just verified) and forward it as X-Actor-ID — NEVER from client
-    // say-so. So the session the mcp-server creates is attributed to the logged-in human
-    // instead of `anonymous`.
-    const authedActor = (req as AuthenticatedRequest).user?.username;
-    const extra: Record<string, string> = {};
-    if (authedActor && authedActor.trim() !== '') extra['X-Actor-ID'] = authedActor.trim();
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: mcpProxyHeaders(extra),
-      body: JSON.stringify(req.body || {}),
-    });
-
-    const data = await response.json();
-    res.status(response.status).json(data);
-  } catch (error) {
-    logger.error('MCP proxy error (POST sessions/start)', { error });
-    res.status(503).json({
-      success: false,
-      error: 'MCP service unavailable',
-      message: error instanceof Error ? error.message : 'Failed to proxy request to MCP server'
-    });
-  }
-});
-
-/**
  * Proxy GET /api/v2/sessions/active to MCP server.
  */
 router.get('/active', async (_req: Request, res: Response): Promise<void> => {
@@ -197,36 +128,6 @@ router.get('/active', async (_req: Request, res: Response): Promise<void> => {
     res.status(response.status).json(data);
   } catch (error) {
     logger.error('MCP proxy error (GET sessions/active)', { error });
-    res.status(503).json({
-      success: false,
-      error: 'MCP service unavailable',
-      message: error instanceof Error ? error.message : 'Failed to proxy request to MCP server'
-    });
-  }
-});
-
-/**
- * Proxy POST /api/v2/sessions/:sessionId/end to MCP server.
- */
-router.post(
-  '/:sessionId/end',
-  declareAnyAuthenticatedMayWrite('ending a session is ordinary user work'),
-  validateUUIDParam('sessionId'),
-  async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { sessionId } = req.params;
-    const url = `${MCP_BASE}/api/v2/sessions/${sessionId}/end`;
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: mcpProxyHeaders(),
-      body: JSON.stringify(req.body || {}),
-    });
-
-    const data = await response.json();
-    res.status(response.status).json(data);
-  } catch (error) {
-    logger.error('MCP proxy error (POST sessions/end)', { error });
     res.status(503).json({
       success: false,
       error: 'MCP service unavailable',

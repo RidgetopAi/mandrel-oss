@@ -20,16 +20,12 @@ import {
   describeAdvertisedSurface,
   listAdvertisedOperations,
 } from '../config/advertisedSurface.js';
-import { OP_BY_ID } from '../config/opRegistry.js';
+import { OP_BY_ID } from '../config/opRegistry.js'; import { opCall, rewriteSnippet } from '../services/callerOpCall.js';
+import { CONTEXT_ARCHIVE_EXAMPLES } from '../config/contextArchiveExamples.js';
+import { BRANCH_PIN_EXAMPLES } from '../config/branchPinExamples.js';
 import {
-  CAPTURE_ABSENT_MEANING,
-  CAPTURE_EVIDENCE_KEY,
-  CAPTURE_METADATA_KEY,
-  CAPTURE_RECORD_SHAPES,
-  CAPTURE_STATUSES,
-  CAPTURE_STATUS_KEY,
-  CAPTURE_STATUS_MEANING,
-  statusRequiresEvidence,
+  CAPTURE_ABSENT_MEANING, CAPTURE_EVIDENCE_KEY, CAPTURE_METADATA_KEY, CAPTURE_RECORD_SHAPES,
+  CAPTURE_STATUSES, CAPTURE_STATUS_KEY, CAPTURE_STATUS_MEANING, statusRequiresEvidence,
 } from '../config/captureVocab.js';
 // THE GATE SHAPE. The capture contract already tells agents to record "the
 // gate and its exit code" (CAPTURE_RECORD_SHAPES, the REVIEW VERDICT shape) — and until this
@@ -227,27 +223,7 @@ class NavigationHandler {
 })`
       }
     ],
-    'context_delete': [
-      {
-        title: 'Soft-delete (archive) a context by short id',
-        example: `context_delete({
-  contextId: "a1b2c3d4"
-})`
-      }
-    ],
-    'context_restore': [
-      {
-        title: 'Restore a previously archived context',
-        example: `context_restore({
-  contextId: "a1b2c3d4"
-})`
-      },
-      {
-        title: 'See archived contexts first, then restore',
-        example: `context_search({ query: "old note", includeArchived: true })
-context_restore({ contextId: "a1b2c3d4" })`
-      }
-    ],
+    ...CONTEXT_ARCHIVE_EXAMPLES, ...BRANCH_PIN_EXAMPLES,
 
     // Project Management
     'project_list': [
@@ -672,6 +648,16 @@ link({ from: "a1b2c3d4", fromType: "context", to: "59823126", toType: "task", ed
     ],
     'branch_open': [
       {
+        title: 'Start a new branch from a purpose (writes a branch-charter context, names and opens it — no task)',
+        example: `branch_open({ name: "mandrel-branch-charters", purpose: "Start branches as charter contexts, not todo tasks" })`
+      },
+      {
+        title: 'Name a branch, then re-open it by name alone (rename keeps the old name as an alias)',
+        example: `branch_open({ id: "59823126", name: "mandrel-branch-naming" })   // names the spine and opens it
+branch_open({ name: "mandrel-branch-naming" })                  // opens it by name
+branch_open({ id: "59823126", name: "mandrel-named-branches" }) // rename; the old name still opens it`
+      },
+      {
         title: 'Stand on a branch — every write now stamps a declared edge to its spine',
         example: `branch_open({
   id: "59823126"
@@ -922,10 +908,10 @@ branch_close()`
     }
 
     helpText += '💡 **Quick Start:**\n';
-    helpText += '• `mandrel_explain <toolname>` - Get detailed help for any tool\n';
-    helpText += '• `mandrel_examples <toolname>` - See usage examples\n';
-    helpText += '• `mandrel_ping` - Test connectivity\n';
-    helpText += '• `project_current` - Check current project\n\n';
+    helpText += `• \`${opCall('mandrel_explain', { tool: '<toolname>' }, ' <toolname>')}\` - Get detailed help for any tool\n`;
+    helpText += `• \`${opCall('mandrel_examples', { tool: '<toolname>' }, ' <toolname>')}\` - See usage examples\n`;
+    helpText += `• \`${opCall('mandrel_ping')}\` - Test connectivity\n`;
+    helpText += `• \`${opCall('project_current')}\` - Check current project\n\n`;
     
     helpText += '🎯 **Popular Workflows:**\n';
     helpText += '• Context: store → search → get_recent\n';
@@ -982,7 +968,7 @@ branch_close()`
         content: [
           {
             type: 'text',
-            text: `❌ Tool "${toolName}" not found.\n\nUse \`mandrel_help\` to see all available tools.`
+            text: `❌ Tool "${toolName}" not found.\n\nUse \`${opCall('mandrel_help')}\` to see all available tools.`
           }
         ]
       };
@@ -1002,7 +988,7 @@ branch_close()`
       explanation += this.formatSchemaParameters(toolDef.inputSchema, requiredFields);
     }
 
-    explanation += `💡 **Quick Tip:** Use \`mandrel_examples ${toolName}\` to see usage examples.`;
+    explanation += `💡 **Quick Tip:** Use \`${opCall('mandrel_examples', { tool: toolName }, ` ${toolName}`)}\` to see usage examples.`;
 
     return {
       content: [
@@ -1044,7 +1030,7 @@ branch_close()`
         content: [
           {
             type: 'text',
-            text: `❌ Tool "${toolName}" not found.\n\n**Available tools:**\n${allTools.map(t => `• ${t}`).join('\n')}\n\nUse \`mandrel_help\` to see all tools organized by category.`
+            text: `❌ Tool "${toolName}" not found.\n\n**Available tools:**\n${allTools.map(t => `• ${t}`).join('\n')}\n\nUse \`${opCall('mandrel_help', {}, '')}\` to see all tools organized by category.`
           }
         ]
       };
@@ -1057,7 +1043,7 @@ branch_close()`
         content: [
           {
             type: 'text',
-            text: `📝 No examples available yet for "${toolName}".\n\nUse \`mandrel_explain ${toolName}\` for parameter documentation.`
+            text: `📝 No examples available yet for "${toolName}".\n\nUse \`${opCall('mandrel_explain', { tool: toolName }, ` ${toolName}`)}\` for parameter documentation.`
           }
         ],
         // DUAL-CHANNEL: a real, registered tool with no curated example
@@ -1071,13 +1057,13 @@ branch_close()`
     examples.forEach((example: any, index: number) => {
       exampleText += `### ${index + 1}. ${example.title}\n`;
       exampleText += '```javascript\n';
-      exampleText += example.example;
+      exampleText += rewriteSnippet(example.example);
       exampleText += '\n```\n\n';
     });
 
     exampleText += `💡 **Related Commands:**\n`;
-    exampleText += `• \`mandrel_explain ${toolName}\` - Get detailed parameter documentation\n`;
-    exampleText += `• \`mandrel_help\` - See all available tools by category`;
+    exampleText += `• \`${opCall('mandrel_explain', { tool: toolName }, ` ${toolName}`)}\` - Get detailed parameter documentation\n`;
+    exampleText += `• \`${opCall('mandrel_help')}\` - See all available tools by category`;
 
     return {
       content: [
@@ -1092,7 +1078,7 @@ branch_close()`
       structuredContent: {
         ok: true,
         tool: toolName,
-        examples: examples.map((e: any) => ({ title: e.title, example: e.example })),
+        examples: examples.map((e: any) => ({ title: e.title, example: rewriteSnippet(e.example) })),
       },
     };
   }

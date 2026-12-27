@@ -25,6 +25,7 @@ const Tasks = lazyWithRetry(() => import('./pages/Tasks'));
 const Punch = lazyWithRetry(() => import('./pages/Punch'));
 const Decisions = lazyWithRetry(() => import('./pages/Decisions'));
 const DecisionInbox = lazyWithRetry(() => import('./pages/DecisionInbox'));
+const Reports = lazyWithRetry(() => import('./pages/Reports'));
 const ResolveRedirectPage = lazyWithRetry(() => import('./pages/ResolveRedirectPage'));
 const Embedding = lazyWithRetry(() => import('./pages/Embedding'));
 const Projects = lazyWithRetry(() => import('./pages/Projects'));
@@ -125,6 +126,7 @@ const AppContent: React.FC = () => {
                           segment, so it ranks above the `:id` deep-link route below under
                           react-router v6's path-specificity scoring either way. */}
                       <Route path="decisions/inbox" element={<SectionErrorBoundary section="Decision Inbox"><DecisionInbox /></SectionErrorBoundary>} />
+                      <Route path="reports" element={<SectionErrorBoundary section="Reports"><Reports /></SectionErrorBoundary>} />
                       {/* The why-ledger Decisions screen IS the deep-link target: `:id`
                           pre-selects the reader pane (the /r/:id resolve flow lands here). */}
                       <Route path="decisions/:id" element={<SectionErrorBoundary section="Decision Detail"><Decisions /></SectionErrorBoundary>} />

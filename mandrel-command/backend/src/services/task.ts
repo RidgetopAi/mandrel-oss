@@ -1,9 +1,11 @@
 import { db as pool } from '../database/connection';
+import { taskPriorityRankCaseSql } from '@mandrel/contracts';
 import { logger } from '../config/logger';
 import { buildSearchPredicate } from '../utils/searchPredicates';
 import { LinkService } from './links';
 import { McpService } from './mcp';
 import { clampListLimit, parseOffset } from '../config/taskAnalytics';
+import { needsAttentionPredicate, ATTENTION_PICKER_TAGS } from '../config/taskAttention';
 import { DEFAULT_AGG_TIMEZONE } from '../config/analyticsTime';
 import {
   ALL_PROJECTS,
@@ -105,6 +107,22 @@ export class PunchIncompleteRequestError extends Error {
   }
 }
 
+/** Thrown by `deleteTask` when `task_delete` refuses because a LIVE claim holds the task (409). */
+export class TaskClaimHeldError extends Error {
+  readonly code = 'TASK_CLAIM_HELD';
+
+  constructor(
+    public readonly claimActor: string | null,
+    public readonly claimExpiresAt: string | null,
+  ) {
+    super(
+      `Task is held by a live claim ('${claimActor ?? 'unknown'}'` +
+      (claimExpiresAt ? ` until ${claimExpiresAt}` : '') + `) and was not deleted.`,
+    );
+    this.name = 'TaskClaimHeldError';
+  }
+}
+
 export interface TaskFilter {
   /**
    * The projects these rows may come from — REQUIRED, no default (an earlier task item 7).
@@ -127,6 +145,8 @@ export interface TaskFilter {
   priority?: string | string[];
   type?: string;
   tags?: string[];
+  /** Only parked / stuck punches — see config/taskAttention.ts. */
+  needsAttention?: boolean;
   search?: string;
   /** Page size — bounded server-side (clamped to TASK_LIST_CONFIG.maxLimit). */
   limit?: number;
@@ -349,7 +369,7 @@ export interface TaskLink {
  *      two surfaces' booleans; compare the row.
  *   2. MCP additionally carries `id`, and on archive `claimHeld` / `claimActor` /
  *      `claimExpiresAt` — it refuses to archive a task under a live claim and says so.
- *      This surface has no such outcome: see deleteTask's note on why it is not fenced.
+ *      Here that outcome is `TaskClaimHeldError`, thrown by deleteTask.
  *   3. MCP's archive/restore are PROJECT-SCOPED (`taskId` + `projectId`, so one project
  *      cannot archive another's task). These methods take an id ALONE and are scoped by
  *      the route's own auth instead. Hence `found` here means "the row exists", full stop.
@@ -535,6 +555,11 @@ export class TaskService {
         params.push(filter.tags);
       }
 
+      if (filter.needsAttention) {
+        query += ` AND ${needsAttentionPredicate(paramIndex++)}`;
+        params.push([...ATTENTION_PICKER_TAGS]);
+      }
+
       if (filter.search) {
         // Search matches title/description, id (full UUID or hex prefix), and
         // partial tags — all OR'd, via the shared predicate builder (mirrors
@@ -562,13 +587,8 @@ export class TaskService {
         CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END,
         -- QUEUE ORDER — evaluates to NULL (and is ignored) on a terminal row.
         CASE WHEN t.status <> 'completed' THEN
-          CASE t.priority
-            WHEN 'urgent' THEN 1
-            WHEN 'high' THEN 2
-            WHEN 'medium' THEN 3
-            WHEN 'low' THEN 4
-          END
-        END,
+          ${taskPriorityRankCaseSql('t.priority')}
+        END DESC,
         -- TERMINAL ORDER — evaluates to NULL (and is ignored) on a queue row. NULLS LAST so
         -- a legacy row with no completed_at stamp (migration 099 left 208 of these NULL
         -- rather than inventing a date) sorts to the BOTTOM of Done, not the top — we do
@@ -708,7 +728,7 @@ export class TaskService {
    * `actor` (the logged-in principal, `req.user?.username`) is forwarded as X-Actor-ID so the
    * task is attributed to the human who clicked — same pattern as the naming controller.
    */
-  static async createTask(taskData: CreateTaskRequest, actor?: string): Promise<Task> {
+  static async createTask(taskData: CreateTaskRequest, actor?: string, delegatedUser?: string): Promise<Task> {
     const {
       project_id, title, description, type,
       priority, assigned_to, dependencies,
@@ -740,7 +760,7 @@ export class TaskService {
     // mcp-write-scope: self-scoped — `toolArgs` is seeded above as `{ projectId: project_id,
     // title }`, and project_id is a REQUIRED field of the create DTO, so this write always
     // names its project. It was already correct before an earlier task; this states why.
-    const result = await McpService.callTool('task_create', toolArgs, actor);
+    const result = await McpService.callTool('task_create', toolArgs, actor, delegatedUser);
 
     // TOOL ERROR / isError → callTool sets success:false (makeRequest rejects on
     // isError || success===false and on non-200). Map to the SAME thrown error the raw
@@ -828,7 +848,7 @@ export class TaskService {
   static async updateTask(
     id: string,
     updates: UpdateTaskRequest,
-    actor?: string
+    actor?: string, delegatedUser?: string
   ): Promise<Task | null> {
     const current = await TaskService.getTaskById(id);
     if (current === null) return null;
@@ -890,7 +910,7 @@ export class TaskService {
     // mcp-write-scope: self-scoped — `toolArgs` is seeded above with the ROW's own
     // `project_id`, read from the record being written; an id-addressed update has no other
     // correct project, and it can never fall back to an ambient slot.
-    const result = await McpService.callTool('task_update', toolArgs, actor);
+    const result = await McpService.callTool('task_update', toolArgs, actor, delegatedUser);
 
     if (!result.success) {
       logger.error('Update task delegation failed', { id, error: result.error });
@@ -920,107 +940,91 @@ export class TaskService {
   }
 
   /**
-   * DELETE a task = SOFT-DELETE / ARCHIVE it.
-   *
-   * This used to be `DELETE FROM tasks WHERE id = $1` — the row was destroyed, with no
-   * undo, while MCP `task_delete` on the SAME table only set `archived_at`. A UI delete
-   * could therefore annihilate a record the MCP layer (and every typed edge pointing at
-   * it) believed was merely archived. One table, one meaning: set `archived_at = now()`.
-   *
-   * IDEMPOTENT and non-destructive — deleting an already-archived task is a no-op that
-   * reports `alreadyArchived: true` and leaves the ORIGINAL timestamp intact (a second
-   * delete must not rewrite when it was deleted). Returns `found: false` only when no
-   * such row exists at all, which is the caller's 404.
-   *
-   * NOT claim-fenced, unlike TasksHandler.archiveTask: claim fencing is an agent-
-   * coordination concern on the MCP surface and there is no `force` override on this
-   * HTTP route to escape it with. Named here so the difference is a decision on the
-   * record rather than an omission — see the report for an earlier task.
+   * DELETE a task = SOFT-DELETE / ARCHIVE it, DELEGATED to mcp-server's `task_delete` scoped to
+   * the row's OWN project. Idempotent (a repeat keeps the original timestamp); `found: false`
+   * is the caller's 404. CLAIM-FENCED like `updateTask`: no `force` is passed, so a live claim
+   * surfaces as `TaskClaimHeldError` (409). `actor` is forwarded as X-Actor-ID.
    */
-  static async deleteTask(id: string): Promise<TaskArchiveResult> {
-    try {
-      // task-write-path: raw-allowed — ARCHIVE, not a field edit. The tool that owns this
-      // operation is `task_delete`, not `task_update`, and delegating it is a separate
-      // change with its own claim-fencing decision (spelled out in the doc block above).
-      // Named here so this statement is a stated exception rather than an unnoticed one.
-      const updated = await pool.query(
-        `UPDATE tasks SET archived_at = now()
-         WHERE id = $1 AND archived_at IS NULL
-         RETURNING archived_at`,
-        [id]
-      );
-      if (updated.rows.length === 1) {
-        return { found: true, alreadyArchived: false, archivedAt: updated.rows[0].archived_at };
-      }
-      // Nothing updated → either already archived, or not there at all. Those are very
-      // different answers (200 vs 404), so probe rather than collapsing them.
-      const probe = await pool.query('SELECT archived_at FROM tasks WHERE id = $1', [id]);
-      if (probe.rows.length === 0) {
-        return { found: false, alreadyArchived: false, archivedAt: null };
-      }
-      return { found: true, alreadyArchived: true, archivedAt: probe.rows[0].archived_at };
-    } catch (error) {
-      logger.error('Delete task error', { error });
+  static async deleteTask(id: string, actor?: string, delegatedUser?: string): Promise<TaskArchiveResult> {
+    const current = await TaskService.getTaskById(id);
+    if (!current) {
+      return { found: false, alreadyArchived: false, archivedAt: null };
+    }
+
+    // mcp-write-scope: self-scoped — `projectId` is the ROW's own `project_id`, read above; no
+    // ambient fallback. No `force`: a live claim must refuse the delete.
+    const result = await McpService.callTool(
+      'task_delete',
+      { taskId: id, projectId: current.project_id },
+      actor, delegatedUser,
+    );
+    if (!result.success) {
+      logger.error('Delete task delegation failed', { id, error: result.error });
       throw new Error('Failed to delete task');
     }
+
+    // IN-BAND tool refusals arrive as a successful transport with `structuredContent.ok: false`.
+    if (result.data?.ok === false) {
+      if (result.data.reason === 'held') {
+        throw new TaskClaimHeldError(result.data.currentActor ?? null, result.data.expiresAt ?? null);
+      }
+      if (result.data.found === false) {
+        return { found: false, alreadyArchived: false, archivedAt: null };
+      }
+      logger.error('Delete task refused by task_delete', { id, data: result.data });
+      throw new Error('Failed to delete task');
+    }
+
+    const archived = result.data?.task;
+    if (!archived || !archived.id) {
+      logger.error('Delete task delegation returned no task record', { id, data: result.data });
+      throw new Error('Failed to delete task');
+    }
+    return {
+      found: true,
+      alreadyArchived: result.data.alreadyArchived === true,
+      archivedAt: archived.archivedAt ?? null,
+    };
   }
 
   /**
-   * RESTORE (un-archive) a task — the undo that a hard delete could never offer
-   *. Clears `archived_at` back to NULL, so the row returns to the
-   * default list/board/counts. Mirror of deleteTask: idempotent (restoring a live task
-   * reports `alreadyArchived: false` and changes nothing), `found: false` → 404.
-   *
-   * Deliberately does NOT touch `status`: archive and lifecycle status are orthogonal,
-   * so a cancelled task restores as cancelled, exactly as it was left.
-   *
-   * CLAIM AWARENESS — clears the atomic-claim lease, matching
-   * mcp-server/src/handlers/tasks.ts restoreTask (SPEC §6.8). A task coming
-   * back from the archive must NOT carry a stale lease: whoever held it moved on, and a
-   * resurrected claim fences the very people restoring the task — every subsequent MCP
-   * `task_update` is refused until the lease expires. This is LIVE, not theoretical:
-   * `MANDREL_TASK_CLAIM_ENABLED=true` in prod, while the CODE default is `false`, which is
-   * exactly what makes the omission easy to miss.
-   *
-   * Cleared UNCONDITIONALLY rather than behind a re-read of the claim flag. The flag lives
-   * in mcp-server's TASK_CLAIM_CONFIG, which this package cannot import, and a second copy
-   * of a config value is the drift this whole task is about. When claims are disabled these
-   * columns are already NULL, so the write is a no-op; when they are enabled it matches MCP.
-   * The one divergence is deliberate and safe: if claims were enabled and later turned off,
-   * MCP would leave a dead lease behind and we clear it — clearing a lease nothing can
-   * enforce cannot harm a caller.
-   *
-   * The column list is pinned to MCP's by a static reconcile assertion in
-   * taskSoftDelete.db.test.ts, so adding a claim column on one side and not the other is RED.
+   * RESTORE (un-archive) a task, DELEGATED to `task_restore` scoped to the row's OWN project.
+   * Idempotent; `found: false` → 404. Does NOT touch `status`. The tool also clears the claim
+   * lease when claims are enabled, so this package keeps no copy of that column list.
    */
-  static async restoreTask(id: string): Promise<TaskArchiveResult> {
-    try {
-      // task-write-path: raw-allowed — UN-ARCHIVE, not a field edit; the mirror of
-      // deleteTask above. Owned by `task_restore` on the MCP side, not `task_update`.
-      const updated = await pool.query(
-        `UPDATE tasks
-            SET archived_at = NULL,
-                claim_id = NULL,
-                claim_actor = NULL,
-                claim_expires_at = NULL
-         WHERE id = $1 AND archived_at IS NOT NULL
-         RETURNING id`,
-        [id]
-      );
-      if (updated.rows.length === 1) {
-        return { found: true, alreadyArchived: false, archivedAt: null };
-      }
-      const probe = await pool.query('SELECT id FROM tasks WHERE id = $1', [id]);
-      if (probe.rows.length === 0) {
-        return { found: false, alreadyArchived: false, archivedAt: null };
-      }
-      // Present and already live — nothing to restore. `alreadyArchived: false` reads as
-      // "it is not archived", which is the true end-state either way.
-      return { found: true, alreadyArchived: false, archivedAt: null };
-    } catch (error) {
-      logger.error('Restore task error', { error });
+  static async restoreTask(id: string, actor?: string, delegatedUser?: string): Promise<TaskArchiveResult> {
+    const current = await TaskService.getTaskById(id);
+    if (!current) {
+      return { found: false, alreadyArchived: false, archivedAt: null };
+    }
+
+    // mcp-write-scope: self-scoped — `projectId` is the ROW's own `project_id`, read above; no
+    // ambient fallback.
+    const result = await McpService.callTool(
+      'task_restore',
+      { taskId: id, projectId: current.project_id },
+      actor, delegatedUser,
+    );
+    if (!result.success) {
+      logger.error('Restore task delegation failed', { id, error: result.error });
       throw new Error('Failed to restore task');
     }
+
+    if (result.data?.ok === false) {
+      if (result.data.found === false) {
+        return { found: false, alreadyArchived: false, archivedAt: null };
+      }
+      logger.error('Restore task refused by task_restore', { id, data: result.data });
+      throw new Error('Failed to restore task');
+    }
+
+    const restored = result.data?.task;
+    if (!restored || !restored.id) {
+      logger.error('Restore task delegation returned no task record', { id, data: result.data });
+      throw new Error('Failed to restore task');
+    }
+    // `alreadyArchived: false` = "it is not archived" (the tool's flag has the opposite polarity).
+    return { found: true, alreadyArchived: false, archivedAt: null };
   }
 
   /**
@@ -1553,7 +1557,7 @@ export class TaskService {
   static async bulkUpdateStatus(
     updates: Array<{ id: string; status: string }>,
     scope: ProjectListScope,
-    actor?: string
+    actor?: string, delegatedUser?: string
   ): Promise<BulkStatusUpdateResult> {
     if (updates.length === 0) {
       return { tasks: [], skipped: [] };
@@ -1608,7 +1612,7 @@ export class TaskService {
       const result = await McpService.callTool(
         'task_bulk_update',
         { projectId: group.projectId, task_ids: group.ids, status: group.status },
-        actor
+        actor, delegatedUser
       );
 
       // A transport/auth refusal (success:false) and an in-band tool error (200 with
@@ -1704,7 +1708,7 @@ export class TaskService {
     ids: string[],
     project_id: string,
     scope: ProjectListScope,
-    actor?: string
+    actor?: string, delegatedUser?: string
   ): Promise<{ updated: number; skipped: string[]; errors: Array<{ id: string; reason: string }> }> {
     if (ids.length === 0) {
       return { updated: 0, skipped: [], errors: [] };
@@ -1740,7 +1744,7 @@ export class TaskService {
         const result = await McpService.callTool(
           'project_move_record',
           { recordType: 'task', recordId: id, toProject: project_id },
-          actor
+          actor, delegatedUser
         );
         // Transport refusal (success:false) and in-band tool error (ok:false) are the same
         // outcome for the caller: this row did not move. Report, never count.

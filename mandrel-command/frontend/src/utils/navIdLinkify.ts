@@ -26,6 +26,7 @@
  * page — never a silent wrong jump.
  */
 
+import { normalizeShortId } from '@mandrel/contracts';
 import { navLinksConfig } from '../config/navLinks';
 import type { HastNode, TextDecorator } from './rehypeDecorateText';
 import { rehypeDecorateText } from './rehypeDecorateText';
@@ -59,11 +60,6 @@ function createRegex(): RegExp {
   return new RegExp(PATTERN, 'gi');
 }
 
-/** Strip dashes + lowercase — mirrors the backend resolver's normalizeShortId. */
-function normalizeId(rawId: string): string {
-  return rawId.replace(/-/g, '').toLowerCase();
-}
-
 /**
  * The client-side landing href for a bare id: `${resolveRouteBase}/<normalized>`.
  * ResolveRedirectPage handles this route — it calls GET /api/resolve/<id> and then
@@ -72,7 +68,7 @@ function normalizeId(rawId: string): string {
  * backend re-normalizes anyway.
  */
 export function buildNavHref(rawId: string): string {
-  return `${BASE}/${normalizeId(rawId)}`;
+  return `${BASE}/${normalizeShortId(rawId)}`;
 }
 
 /** A slice of a decorated text string: plain text, or (when href is set) a link. */

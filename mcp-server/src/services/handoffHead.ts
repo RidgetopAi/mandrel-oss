@@ -74,6 +74,12 @@
 import type { Pool } from 'pg';
 import { db } from '../config/database.js';
 import { TRUNK_CONTEXT_TYPE } from './handoffSupersession.js';
+import {
+  readHandoffWalk,
+  readHandoffCandidates,
+  readHandoffSeeds,
+  type HandoffWalkDirection,
+} from '../repos/handoffReadsRepo.js';
 import { RESUME_POINTER_TAG } from '../config/handoffResumePointerConfig.js';
 import {
   HANDOFF_HEAD_EDGE_TYPE,
@@ -184,11 +190,7 @@ interface WalkRow {
  *
  * Whitelisted pairs, never interpolated from a caller — this is SQL text.
  */
-const WALK_DIRECTION = {
-  successors: { match: 'l.to_id', step: 'l.from_id' },
-  predecessors: { match: 'l.from_id', step: 'l.to_id' },
-} as const;
-type WalkDirection = keyof typeof WALK_DIRECTION;
+type WalkDirection = HandoffWalkDirection;
 
 /**
  * THE WALK. One recursive CTE, following DECLARED `supersedes` edges in one direction.
@@ -215,54 +217,14 @@ async function walk(
   pool: Pool,
   direction: WalkDirection,
 ): Promise<WalkRow[]> {
-  const { match, step } = WALK_DIRECTION[direction];
-  const rows = (
-    await pool.query(
-      `WITH RECURSIVE walk AS (
-         SELECT c.id AS node_id, 0 AS depth, ARRAY[c.id] AS path, false AS cycle
-           FROM contexts c
-          WHERE c.id = $1
-            AND c.project_id = $2
-            AND c.context_type = $3
-            AND c.archived_at IS NULL
-         UNION ALL
-         SELECT nxt.id, w.depth + 1, w.path || nxt.id, nxt.id = ANY(w.path)
-           FROM walk w
-           JOIN links l
-             ON ${match} = w.node_id
-            AND l.edge_type = $4
-            AND l.provenance_class = $5
-            AND l.project_id = $2
-           JOIN contexts nxt
-             ON nxt.id = ${step}
-            AND nxt.project_id = $2
-            AND nxt.context_type = $3
-            AND nxt.archived_at IS NULL
-          WHERE NOT w.cycle
-            AND w.depth < $6
-       )
-       SELECT w.node_id, w.depth, w.cycle,
-              (SELECT count(*)
-                 FROM links l2
-                 JOIN contexts s2 ON s2.id = l2.from_id
-                WHERE l2.to_id = w.node_id
-                  AND l2.edge_type = $4
-                  AND l2.provenance_class = $5
-                  AND l2.project_id = $2
-                  AND s2.project_id = $2
-                  AND s2.context_type = $3
-                  AND s2.archived_at IS NULL)::int AS successor_count
-         FROM walk w`,
-      [
-        seedId,
-        projectId,
-        TRUNK_CONTEXT_TYPE,
-        HANDOFF_HEAD_EDGE_TYPE,
-        HANDOFF_HEAD_REQUIRED_PROVENANCE_CLASS,
-        maxHops,
-      ],
-    )
-  ).rows;
+  const rows = await readHandoffWalk(pool, direction, [
+    seedId,
+    projectId,
+    TRUNK_CONTEXT_TYPE,
+    HANDOFF_HEAD_EDGE_TYPE,
+    HANDOFF_HEAD_REQUIRED_PROVENANCE_CLASS,
+    maxHops,
+  ]);
   return rows.map((r: any) => ({
     nodeId: r.node_id as string,
     depth: Number(r.depth),
@@ -332,15 +294,7 @@ async function loadCandidates(
 ): Promise<HandoffHeadCandidate[]> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return [];
-  const rows = (
-    await pool.query(
-      `SELECT id, content, created_at
-         FROM contexts
-        WHERE id = ANY($1::uuid[]) AND project_id = $2 AND archived_at IS NULL
-        ORDER BY created_at DESC, id DESC`,
-      [unique, projectId],
-    )
-  ).rows;
+  const rows = await readHandoffCandidates(pool, unique, projectId);
   return rows.map((r: any) => ({
     id: r.id as string,
     createdAt: r.created_at as Date,
@@ -367,19 +321,7 @@ export async function resolveHandoffHead(
   // caller-supplied `ref:resume` on any other type — and a `type:error` record carrying it
   // seeded a resolver for real. The read path gates by type too, so a mistagged record of
   // any other type is simply not a seed.
-  const seedRows = (
-    await pool.query(
-      `SELECT
-         (SELECT c.id FROM contexts c
-           WHERE c.project_id = $1 AND c.context_type = $2 AND c.archived_at IS NULL
-           ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS recency_id,
-         (SELECT c.id FROM contexts c
-           WHERE c.project_id = $1 AND c.context_type = $2 AND c.archived_at IS NULL
-             AND $3 = ANY(c.tags)
-           ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS tag_id`,
-      [projectId, TRUNK_CONTEXT_TYPE, RESUME_POINTER_TAG],
-    )
-  ).rows[0];
+  const seedRows = await readHandoffSeeds(pool, projectId, TRUNK_CONTEXT_TYPE, RESUME_POINTER_TAG);
 
   const seedIds: Record<HandoffHeadSeed, string | null> = {
     recency: (seedRows?.recency_id as string | null) ?? null,

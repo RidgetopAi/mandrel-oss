@@ -51,7 +51,7 @@ describe('gateway lazy tools/list token meter (o200k_base)', () => {
     expect(g.tokens).toBeLessThan(l.tokens);
   });
 
-  test('the token budget is a named config (default 1550), not a scattered literal', () => {
+  test('the token budget is a named config (default 1710), not a scattered literal', () => {
     // Default RAISED 1100→1400 (Phase 3): the lazy+core required-param lifting is a
     // measured, intentional trade (see toolSurfaceConfig getToolListTokenBudget doc) — not creep.
     // Then 1400→1450 (P3): `graph` gained branch_assign / branch_unassign, whose
@@ -63,12 +63,16 @@ describe('gateway lazy tools/list token meter (o200k_base)', () => {
     // and lazy+core lifted its three un-guessable required params, MEASURED 1425→1494 across
     // four progressively-removed steps (+7 description, +2 action name, +60 the lift). The
     // breakdown, and why the +60 has nothing in it to trim, is in that same docblock.
+    // Then 1550→1625 (task attachments): the `task` gateway gained attachment_put / _get /
+    // _delete, MEASURED 1512→1572 (+9 names and description, +51 lifting put's three params).
+    // Then 1625→1710 (feedback and branch pin): `discover` gained feedback and `graph` gained
+    // branch_pin, MEASURED 1616→1656 (+18 discover, +22 graph, each with its lifted required params).
     delete process.env.MANDREL_TOOLLIST_TOKEN_BUDGET;
-    expect(getToolListTokenBudget()).toBe(1550);
+    expect(getToolListTokenBudget()).toBe(1710);
     process.env.MANDREL_TOOLLIST_TOKEN_BUDGET = '900';
     expect(getToolListTokenBudget()).toBe(900);
     process.env.MANDREL_TOOLLIST_TOKEN_BUDGET = 'garbage';
-    expect(getToolListTokenBudget()).toBe(1550); // bad value → default (fail-safe)
+    expect(getToolListTokenBudget()).toBe(1710); // bad value → default (fail-safe)
     delete process.env.MANDREL_TOOLLIST_TOKEN_BUDGET;
   });
 });

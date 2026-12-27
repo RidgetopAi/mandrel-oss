@@ -22,7 +22,7 @@
 import type { McpResponse } from '../utils/mcpFormatter.js';
 import { formatMcpError } from '../utils/mcpFormatter.js';
 import { validateToolArguments } from '../middleware/validation.js';
-import { routeExecutor, type RouteContext } from '../routes/index.js';
+import { execute, refuseUnbuiltCall, type ExecuteContext } from '../routes/execute.js';
 import { OP_BY_ID } from '../config/opRegistry.js';
 import { buildInputSchema } from '../config/toolDefinitions.js';
 import { buildGatewayBranchSchema } from '../config/gatewaySurface.js';
@@ -44,7 +44,7 @@ import { navigationHandler } from './navigation.js';
 const JSON_SCHEMA_2020 = 'https://json-schema.org/draft/2020-12/schema';
 
 /** Entry point: fan a `discover` gateway call out to its action. */
-export async function dispatchDiscover(args: any, ctx?: RouteContext): Promise<McpResponse> {
+export async function dispatchDiscover(args: any, ctx?: ExecuteContext): Promise<McpResponse> {
   const action = args?.action;
   if (typeof action !== 'string' || action.length === 0) {
     return discoverActionError(action, 'missing');
@@ -279,7 +279,9 @@ async function discoverExamples(args: any): Promise<McpResponse> {
 
 /* ─────────────────────────── ping / status ─────────────────────────── */
 
-async function delegate(opId: string, args: any, ctx?: RouteContext): Promise<McpResponse> {
+async function delegate(opId: string, args: any, ctx: ExecuteContext | undefined): Promise<McpResponse> {
+  // The meta-actions that merely read the catalog need no context; these re-enter an op and do.
+  if (ctx === undefined) return refuseUnbuiltCall(opId);
   const branchArgs: Record<string, any> = { ...(args ?? {}) };
   delete branchArgs.action;
   let validated: any;
@@ -288,7 +290,7 @@ async function delegate(opId: string, args: any, ctx?: RouteContext): Promise<Mc
   } catch (err) {
     return formatMcpError(err as Error, opId);
   }
-  return routeExecutor(opId, validated, ctx);
+  return execute(opId, validated, ctx);
 }
 
 /* ─────────────────────────── errors ─────────────────────────── */

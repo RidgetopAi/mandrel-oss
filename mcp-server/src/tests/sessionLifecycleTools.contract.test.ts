@@ -32,7 +32,8 @@ import { describe, test, expect, afterAll, beforeAll } from 'vitest';
 
 import { db } from '../config/database.js';
 import { routeExecutor } from '../routes/index.js';
-import { projectHandler } from '../handlers/project.js';
+import { bindConnectionToProject } from './helpers/projectBinding.js';
+import { ensureTestPrincipal, principalCtx } from './helpers/principalCtx.js';
 import { ActiveSessionStore } from '../services/session/state/ActiveSessionStore.js';
 
 const STAMP = Date.now();
@@ -66,8 +67,14 @@ async function sessionRow(
 }
 
 /** Drive a tool through the real dispatcher for a given connection id. */
+const switched = new Set<string>();
 async function call(tool: string, args: any, connectionId: string) {
-  return routeExecutor(tool, args, { connectionId });
+  // A connection's project is the one its principal switched to; switch each connection once.
+  if (!switched.has(connectionId)) {
+    switched.add(connectionId);
+    await bindConnectionToProject(connectionId, projectName);
+  }
+  return routeExecutor(tool, args, principalCtx(connectionId));
 }
 
 async function cleanup(): Promise<void> {
@@ -91,8 +98,9 @@ describe('SR-2: explicit user-controlled session lifecycle tools', () => {
     altProjectId = (
       await db.query(`INSERT INTO projects (name, description) VALUES ($1, 'SR-2 alt') RETURNING id`, [altProjectName])
     ).rows[0].id;
-    // Pin the connection's current project so an unspecified-project start inherits it.
-    projectHandler.setCurrentProject(projectId, conn('start'));
+    await ensureTestPrincipal();
+    // Switch the connection to the project so an unspecified-project start inherits it.
+    await bindConnectionToProject(conn('start'), projectName);
   });
 
   afterAll(async () => {
@@ -180,7 +188,7 @@ describe('SR-2: explicit user-controlled session lifecycle tools', () => {
 
     // The NEXT content-producing action (context_store) must lazily AUTO-START a fresh
     // session — different id, open, attributed to this connection.
-    projectHandler.setCurrentProject(projectId, c);
+    await bindConnectionToProject(c, projectName);
     const stored = await call('context_store', { content: 'after end auto-start', type: 'milestone' }, c);
     expect(stored.isError).not.toBe(true);
     expect(await openRowsForConn(c)).toBe(1);

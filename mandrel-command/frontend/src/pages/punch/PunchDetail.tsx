@@ -13,8 +13,9 @@ import { Badge, Button, Input, Textarea, Field, Alert, Spinner, cx } from '../..
 import { apiErrorMessage } from '../../api/request';
 import { formatRelative, id8 } from '../tasks/parts';
 import { STATUS_LABEL, statusTone } from '../tasks/config';
-import { STAGE_COLUMNS, STAGE_LABEL, PROOF_OPTIONS, PUNCH_CONFIG, proofTint } from './config';
+import { STAGE_COLUMNS, STAGE_LABEL, PROOF_OPTIONS, PUNCH_CONFIG, ATTENTION_CONFIG, proofTint } from './config';
 import { effectiveStage, punchOf, stageIndex, missingPunchFields } from './stage';
+import { attentionOf } from './attention';
 import { doneWhenDisplayText } from './doneWhenClauses';
 import { punchIncompleteMissing } from './punchError';
 import { Segmented } from './Segmented';
@@ -81,6 +82,7 @@ export const PunchDetail: React.FC<PunchDetailProps> = ({ task, taskLoading, pro
   }
 
   const punch = punchOf(task);
+  const attention = attentionOf(task);
   const stage = effectiveStage(task);
   const at = stageIndex(stage);
   const flagged = new Set([...serverMissing, ...(editing ? missingPunchFields({ doneWhen: edit.doneWhen, proofKind: edit.proofKind }) : [])]);
@@ -134,6 +136,18 @@ export const PunchDetail: React.FC<PunchDetailProps> = ({ task, taskLoading, pro
         </div>
       </div>
 
+      {attention && (
+        <Alert
+          variant={attention.kind === 'needs-attention' ? 'error' : 'info'}
+          title={attention.kind === 'needs-attention' ? `${ATTENTION_CONFIG.bannerTitle} · ${attention.label}` : attention.label}
+          data-testid="attention-banner"
+        >
+          <span data-testid="attention-banner-reason">{attention.reason}</span>
+          {attention.notedAt && <> (noted {formatRelative(attention.notedAt)})</>}
+          <br />
+          <b>What to do:</b> {attention.action}
+        </Alert>
+      )}
       {update.isError && !punchIncompleteMissing(update.error) && (
         <Alert variant="error" title="Couldn't save">
           {apiErrorMessage(update.error, 'The request failed.')}

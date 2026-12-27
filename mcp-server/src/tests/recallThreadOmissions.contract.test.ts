@@ -46,6 +46,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { THREAD_CONFIG, formatClipAffordance } from '../config/threadConfig.js';
 import { recallRoutes } from '../routes/recall.routes.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `recall-omissions-conn-${STAMP}`;
@@ -60,7 +61,7 @@ const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function storeContext(content: string, tags?: string[]): Promise<string> {
@@ -113,14 +114,14 @@ describe('recall_thread — the honest partial: what the walk dropped, stated in
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
 
   // RUNS UNPOSITIONED, restored per case — auto-open would otherwise leave
   // this connection standing on a branch and every later write would pick up a positional
   // membership edge, changing the very node counts this suite reconciles.
   beforeEach(async () => {
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
   });
 
   afterAll(async () => {
@@ -259,7 +260,7 @@ describe('recall_thread — the honest partial: what the walk dropped, stated in
     const asked = THREAD_CONFIG.maxNodesCeiling + 400;
     const resp = await recallRoutes.handleRecallThread(
       { anchor: id8(a), altitude: 'headline', maxNodes: asked },
-      { connectionId: CONN }
+      principalCtx(CONN)
     );
     const text = responseText(resp);
     const sc: any = resp.structuredContent;

@@ -16,21 +16,20 @@
  * `groupByStatus` in sessions/parts.tsx for why that is not two groups.
  */
 import React from 'react';
-import { Heading, Text, Spinner, Empty, Alert, Button } from '../components/ui';
+import { Heading, Text, Spinner, Empty, Alert } from '../components/ui';
 import { SessionsToolbar } from './sessions/SessionsToolbar';
 import { StreamCard } from './sessions/StreamCard';
-import { SessionEditDrawer } from './sessions/SessionEditDrawer';
-import { NewSessionModal } from './sessions/NewSessionModal';
 import {
   SectionHead,
   deriveStatus,
   distinctActors,
   groupByStatus,
   liveWindowLabel,
+  liveRuleHint,
   type StatusedRow,
 } from './sessions/parts';
-import { PulseIcon, PlusIcon } from './sessions/icons';
-import { useSessions, type SessionListRow } from './sessions/hooks';
+import { PulseIcon } from './sessions/icons';
+import { useSessions } from './sessions/hooks';
 import { matchesSearch } from './sessions/search';
 import { usePageProject } from '../hooks/usePageProject';
 import type { StatusFilterValue } from './sessions/config';
@@ -41,8 +40,6 @@ const Sessions: React.FC = () => {
   const [status, setStatus] = React.useState<StatusFilterValue>('all');
   const [actor, setActor] = React.useState('all');
   const [search, setSearch] = React.useState('');
-  const [editing, setEditing] = React.useState<SessionListRow | null>(null);
-  const [startingOpen, setStartingOpen] = React.useState(false);
 
   // Scoped by the ONE switch in the topbar: one project at a time, opening
   // on the user's default. No "All projects" here (an earlier walkthrough F2).
@@ -106,11 +103,6 @@ const Sessions: React.FC = () => {
           <Text variant="data" tone="faintest">
             {rows.length} sessions · {project.projectName ?? '…'}
           </Text>
-          <div className={styles.headActions}>
-            <Button size="sm" onClick={() => setStartingOpen(true)}>
-              <PlusIcon size={15} /> New session
-            </Button>
-          </div>
         </div>
         <Text variant="body" tone="faint">
           Work streams in the selected project — expand a session to see its activity.
@@ -160,13 +152,13 @@ const Sessions: React.FC = () => {
               <SectionHead
                 live
                 count={live.length}
-                hint={`recorded activity in the last ${windowLabel}`}
+                hint={liveRuleHint()}
               >
                 Live now
               </SectionHead>
               <div className={styles.streams}>
                 {live.map(({ row, status: st }) => (
-                  <StreamCard key={row.id} row={row} status={st} onEdit={setEditing} />
+                  <StreamCard key={row.id} row={row} status={st} />
                 ))}
               </div>
             </section>
@@ -182,7 +174,7 @@ const Sessions: React.FC = () => {
               </SectionHead>
               <div className={styles.streams}>
                 {dormant.map(({ row, status: st }) => (
-                  <StreamCard key={row.id} row={row} status={st} onEdit={setEditing} />
+                  <StreamCard key={row.id} row={row} status={st} />
                 ))}
               </div>
             </section>
@@ -199,21 +191,13 @@ const Sessions: React.FC = () => {
               </SectionHead>
               <div className={styles.streams}>
                 {ended.map(({ row, status: st }) => (
-                  <StreamCard key={row.id} row={row} status={st} onEdit={setEditing} />
+                  <StreamCard key={row.id} row={row} status={st} />
                 ))}
               </div>
             </section>
           )}
         </>
       )}
-
-      <SessionEditDrawer session={editing} open={editing != null} onClose={() => setEditing(null)} />
-      <NewSessionModal
-        open={startingOpen}
-        onClose={() => setStartingOpen(false)}
-        defaultProjectId={project.projectId}
-        pageScope={project.scope}
-      />
     </div>
   );
 };

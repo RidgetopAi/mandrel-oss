@@ -35,6 +35,7 @@ import { routeExecutor } from '../routes/index.js';
 import { validateToolArguments } from '../middleware/validation.js';
 import { mintExplicitLinks } from '../services/links.js';
 import { MAX_LINKS_PER_WRITE } from '../config/linksConfig.js';
+import { principalCtx } from './helpers/principalCtx.js';
 
 const STAMP = Date.now();
 const CONN = `links-param-conn-${STAMP}`;
@@ -55,7 +56,7 @@ const id8 = (uuid: string) => uuid.replace(/-/g, '').slice(0, 8);
 /** Run a tool through the FULL public path: validate THEN routeExecutor. */
 async function viaTool(toolName: string, rawArgs: any): Promise<any> {
   const validated = validateToolArguments(toolName, rawArgs);
-  return routeExecutor(toolName, validated, { connectionId: CONN });
+  return routeExecutor(toolName, validated, principalCtx(CONN));
 }
 
 async function edgeCount(recordId: string): Promise<number> {
@@ -74,7 +75,7 @@ describe('first-class `links` write param (T5a)', () => {
         [PROJ_NAME]
       )
     ).rows[0].id;
-    await routeExecutor('project_switch', { project: projectId }, { connectionId: CONN });
+    await routeExecutor('project_switch', { project: projectId }, principalCtx(CONN));
   });
   // THIS SUITE RUNS UNPOSITIONED — restored explicitly, not assumed.
   // Auto-open means a task_create / decision_record in any earlier case leaves this shared
@@ -85,7 +86,7 @@ describe('first-class `links` write param (T5a)', () => {
   // again rather than re-baselining every count around a second mechanism.
   // Auto-open's own behaviour is contracted in autoOpenPositions.contract.test.ts.
   beforeEach(async () => {
-    await routeExecutor('branch_close', {}, { connectionId: CONN });
+    await routeExecutor('branch_close', {}, principalCtx(CONN));
   });
 
 
